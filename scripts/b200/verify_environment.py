@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 
-def verify(role):
+def verify(role, *, require_gpu=True):
     import torch
 
     lock = Path(__file__).resolve().parents[2] / f"environments/b200/{role}.txt"
@@ -26,10 +26,11 @@ def verify(role):
         mismatches.append("Requires Python 3.12.13")
     if torch.version.cuda != "13.0":
         mismatches.append(f"Requires a CUDA 13.0 PyTorch build, got {torch.version.cuda}")
-    if torch.cuda.device_count() != 1:
-        mismatches.append("Expose exactly one GPU with CUDA_VISIBLE_DEVICES")
-    elif "B200" not in torch.cuda.get_device_name(0) or torch.cuda.get_device_capability(0) != (10, 0):
-        mismatches.append("This experiment targets a B200 (SM100)")
+    if require_gpu:
+        if torch.cuda.device_count() != 1:
+            mismatches.append("Expose exactly one GPU with CUDA_VISIBLE_DEVICES")
+        elif "B200" not in torch.cuda.get_device_name(0) or torch.cuda.get_device_capability(0) != (10, 0):
+            mismatches.append("This experiment targets a B200 (SM100)")
     print(
         json.dumps(
             {
@@ -37,6 +38,7 @@ def verify(role):
                 "python": platform.python_version(),
                 "versions": versions,
                 "mismatches": mismatches,
+                "gpu_checked": require_gpu,
             },
             indent=2,
         )

@@ -1,0 +1,76 @@
+"""Offline image checks on a CPU builder; never grants native GPU acceptance."""
+
+import argparse
+import hashlib
+import importlib
+import json
+from pathlib import Path
+
+from experiment import MODEL, REVISION
+from verify_environment import verify
+
+
+def check(role):
+    if verify(role, require_gpu=False):
+        raise RuntimeError("Installed environment differs from the lock")
+    imports = {}
+    modules = ["transformer_engine.pytorch", "transformer_engine_torch"]
+    modules += ["megatron.bridge", "megatron.core"] if role == "learner" else ["vllm"]
+    for name in modules:
+        try:
+            importlib.import_module(name)
+        except (ImportError, OSError, RuntimeError) as exc:
+            # Driver libraries are injected at GPU container startup, not during CPU builds.
+            message = str(exc)
+            if "libcuda.so" not in message and "Found no NVIDIA driver" not in message:
+                raise
+            imports[name] = {"status": "pending_gpu_driver", "reason": message}
+        else:
+            imports[name] = {"status": "imported"}
+
+    from huggingface_hub import snapshot_download
+    from safetensors import safe_open
+    from transformers import AutoConfig, AutoTokenizer
+
+    snapshot = Path(snapshot_download(MODEL, revision=REVISION, local_files_only=True))
+    config = AutoConfig.from_pretrained(MODEL, revision=REVISION, local_files_only=True)
+    assert config.model_type == "qwen3" and config.num_hidden_layers > 25
+    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION, local_files_only=True)
+    assert tokenizer.encode("1 + 2 =")
+    indices = list(snapshot.glob("*.safetensors.index.json"))
+    expected = set()
+    for index in indices:
+        expected.update(json.loads(index.read_text())["weight_map"].values())
+    if not expected:
+        expected = {p.name for p in snapshot.glob("*.safetensors")}
+    if not expected:
+        raise RuntimeError("No model weights in the offline cache")
+    files = []
+    for name in sorted(expected):
+        path = snapshot / name
+        with safe_open(path, framework="pt", device="cpu") as weights:
+            if not list(weights.keys()):
+                raise RuntimeError(f"Empty model shard: {name}")
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        files.append({"name": name, "bytes": path.stat().st_size, "sha256": digest})
+    report = {
+        "scope": "cpu_image_readiness",
+        "native_gpu_acceptance": "pending",
+        "role": role,
+        "model": MODEL,
+        "model_revision": REVISION,
+        "offline_tokenizer_config": "passed",
+        "weights": files,
+        "imports": imports,
+    }
+    destination = Path("/opt/qorerl/build-evidence")
+    destination.mkdir(exist_ok=True)
+    (destination / f"{role}.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", choices=("learner", "rollout"), required=True)
+    check(parser.parse_args().role)
