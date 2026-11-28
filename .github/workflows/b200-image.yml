@@ -45,6 +45,9 @@ jobs:
             "$IMAGE" scripts/b200/check_image.py --role rollout
           id=$(docker create "$IMAGE")
           docker cp "$id:/opt/qorerl/build-evidence/." build-evidence/
+          for report in learner-freeze.txt rollout-freeze.txt nvcc.txt lock-sha256.txt os-packages.txt; do
+            docker cp "$id:/opt/qorerl/envs/$report" "build-evidence/$report"
+          done
           docker rm "$id"
           docker inspect "$IMAGE" > build-evidence/image.json
       - name: Check the interactive entrypoint and SSH after restart

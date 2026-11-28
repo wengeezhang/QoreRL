@@ -14,11 +14,18 @@ def check(role):
     if verify(role, require_gpu=False):
         raise RuntimeError("Installed environment differs from the lock")
     imports = {}
-    modules = ["transformer_engine.pytorch", "transformer_engine_torch"]
-    modules += ["megatron.bridge", "megatron.core"] if role == "learner" else ["vllm"]
-    for name in modules:
+    modules = {"transformer_engine.pytorch": (), "transformer_engine_torch": ()}
+    modules.update(
+        {"megatron.bridge": ("AutoBridge",), "megatron.core": ()}
+        if role == "learner"
+        else {"vllm": ("LLM", "SamplingParams")}
+    )
+    for name, symbols in modules.items():
         try:
-            importlib.import_module(name)
+            module = importlib.import_module(name)
+            for symbol in symbols:
+                # vLLM's top-level module is lazy; resolve the actual engine entrypoints.
+                getattr(module, symbol)
         except (ImportError, OSError, RuntimeError) as exc:
             # Driver libraries are injected at GPU container startup, not during CPU builds.
             message = str(exc)
