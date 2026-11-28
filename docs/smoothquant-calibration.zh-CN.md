@@ -92,6 +92,10 @@ driver 在本批训练更新和常规权重发布后，调用 `crosses_interval(
 
 ### 局部模式：从刚训练完的 batch 收集输入
 
+![局部 SmoothQuant 校准：按当前 recipe 重放、拟合候选因子，并逐投影与局部 BF16 参考比较](assets/social/smoothquant-calibration/local-projection.png)
+
+*图 1：每个投影使用同一份采集输入和当前权重进行比较。输入仍包含上游量化影响；逐层通过的改动没有经过组合验证。[SVG 源文件](assets/social/smoothquant-calibration/local-projection.svg)。*
+
 `SingleRankGRPOLearner.prepare_candidate(batch)` 先检查样本策略，再采集输入，最后通过 `RecipeSpec.candidate_handler` 调用具体 recipe。SmoothQuant 自己实现拟合和应用，driver 不计算 S。
 
 learner 用更新后的模型重放**已经采样出的 token**，不会让 rollout 再生成新回答。`_calibration_prefixes` 从 `prompt_ids + response_ids[:-1]` 构造上下文，去掉重复的因果前缀，并限制新增 token 行数。`_sample_calibration_inputs` 在 `no_grad` 下逐条重放无 padding 的序列，每个观测投影最多保留 `max_rows` 行。
@@ -166,6 +170,10 @@ outlier 分数描述本层各输入通道幅度的不均衡程度，不是 outli
 
 ### 整模型 logits 模式：BF16 输入拟合，完整组合验证
 
+![整模型 SmoothQuant 校准：从 BF16 激活拟合，并将当前方案和完整候选组合的 logits 与 BF16 参考比较](assets/social/smoothquant-calibration/model-logits.png)
+
+*图 2：完整候选进入模型前向，上游层的改动会在评估时影响下游输入。整组方案必须通过 logits 联合比较，才进入审核与发布。[SVG 源文件](assets/social/smoothquant-calibration/model-logits.svg)。*
+
 用以下配置显式开启，并移除局部模式的误差上限：
 
 ```json
@@ -181,24 +189,6 @@ outlier 分数描述本层各输入通道幅度的不均衡程度，不是 outli
 ```
 
 `max_logits_relative_l2` 可选，用于限制整组候选的 logits 相对误差；不能与只适用于局部模式的 `max_activation_relative_l2` 混用。层范围、SmoothQuant 扩展权限和批准方式保持原语义。只发现不调整仍使用 `local`；整模型评估需要 recipe 支持候选。
-
-```mermaid
-flowchart TD
-    A[固定当前原始权重和记录的 token 上下文] --> B[整模型 BF16 重放]
-    B --> C[采集授权范围内的 down_proj 输入<br/>发现 outlier · 拟合一组 S]
-    B --> R[保留留出位置的 BF16 logits]
-    A --> D[当前低精度方案完整重放<br/>使用当前 S]
-    C --> E[整组候选一起进入低精度模型重放<br/>使用全部候选 S]
-    R --> F{整组候选是否降低 logits 相对 L2<br/>并满足配置条件？}
-    D --> F
-    E --> F
-    F -->|是| G[记录联合证据 · 审核 · 发布]
-    F -->|否| H[记录原因 · 保留当前方案]
-    classDef replay fill:#edf4fb,stroke:#7192ae,color:#18323b
-    classDef decision fill:#e7f4f0,stroke:#4b9a8b,color:#18323b
-    class A,B,C,D,E,R replay
-    class F,G,H decision
-```
 
 1. **参考与发现。** `CalibrationReplay` 用去重、限量后的上下文重放，临时绕过全部已安装的低精度投影。原生适配器调用保存的原始 BF16 forward，使用原始 W；即使某个低精度投影不允许更新 SmoothQuant，也会在参考重放中被绕过。只采集授权目标，前半不同 token 行用于拟合，后半位置用于保留 BF16 logits。
 2. **拟合整组方案。** `smoothquant_model._fit_joint_factors` 在 BF16 路径的拟合行上发现 outlier，给选中层拟合 S，其他层保留原状态。**不会先按局部投影误差筛掉某一层。** 没有改变的因子不进入候选。

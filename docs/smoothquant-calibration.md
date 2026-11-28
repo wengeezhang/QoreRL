@@ -92,6 +92,10 @@ Relevant code: [configuration and shared discovery](../qorerl/recipes/calibratio
 
 ### Local mode: collect inputs from the just-consumed batch
 
+![Local SmoothQuant calibration: replay the current recipe, fit candidate factors and compare each projection against a local BF16 reference](assets/social/smoothquant-calibration/local-projection.png)
+
+*Figure 1. Each projection is compared on the same captured input and current weights. Upstream quantization effects remain in the input; locally qualifying changes are not jointly validated. [SVG source](assets/social/smoothquant-calibration/local-projection.svg).*
+
 `SingleRankGRPOLearner.prepare_candidate(batch)` validates the sample policy, collects inputs and dispatches to `RecipeSpec.candidate_handler`. SmoothQuant owns the fitting and application functions; the driver does not calculate S.
 
 The learner replays **recorded tokens** using its updated model. It does not ask rollout to sample another set of responses. `_calibration_prefixes` builds contexts from `prompt_ids + response_ids[:-1]`, deduplicates shared causal prefixes and bounds the total number of new token rows. `_sample_calibration_inputs` replays one unpadded sequence at a time under `no_grad` and captures up to `max_rows` per observed projection.
@@ -166,6 +170,10 @@ The `model_logits` mode below evaluates the complete combination before review. 
 
 ### Model-logits mode: fit on BF16 inputs, evaluate the complete combination
 
+![Full-model SmoothQuant calibration: fit from BF16 activations and compare current and complete candidate recipes against BF16 logits](assets/social/smoothquant-calibration/model-logits.png)
+
+*Figure 2. The complete candidate runs through the model, so changes to upstream layers affect downstream inputs during evaluation. The whole set must pass the joint logits comparison before review and publication. [SVG source](assets/social/smoothquant-calibration/model-logits.svg).*
+
 Replace the local error cap with an explicit model-level scope:
 
 ```json
@@ -181,24 +189,6 @@ Replace the local error cap with an explicit model-level scope:
 ```
 
 `max_logits_relative_l2` optionally caps the candidate's joint logits error. It cannot be combined with the local-only `max_activation_relative_l2`. Scope, overlay expansion and approval permissions remain unchanged. Discovery-only uses `local`; joint evaluation requires a candidate-capable recipe.
-
-```mermaid
-flowchart TD
-    A[Freeze current canonical weights and recorded token contexts] --> B[Full-model BF16 replay]
-    B --> C[Capture authorized down_proj inputs<br/>Discover outliers and fit one set of factors]
-    B --> R[Retain BF16 logits at held-out token positions]
-    A --> D[Replay current low-precision recipe<br/>with current factors]
-    C --> E[Replay low-precision model<br/>with all proposed factors together]
-    R --> F{Does the whole candidate reduce<br/>logits relative L2 and satisfy limits?}
-    D --> F
-    E --> F
-    F -->|Yes| G[Record joint evidence · review · publish]
-    F -->|No| H[Record failure · keep current recipe]
-    classDef replay fill:#edf4fb,stroke:#7192ae,color:#18323b
-    classDef decision fill:#e7f4f0,stroke:#4b9a8b,color:#18323b
-    class A,B,C,D,E,R replay
-    class F,G,H decision
-```
 
 1. **Reference and discovery.** `CalibrationReplay` replays the bounded, deduplicated contexts with all installed low-precision projections bypassed. The native adapter calls the original BF16 forwards using canonical W. This also bypasses low-precision projections outside the editable SmoothQuant overlay; only authorized targets are captured. Fitting uses the first half of the distinct input rows, while the remaining positions supply BF16 reference logits.
 2. **Fit the whole proposal.** `smoothquant_model._fit_joint_factors` discovers outliers on those BF16-path fitting rows and fits S for selected targets. It retains existing factors elsewhere. It does **not** discard a layer based on local projection error before testing the combination. Factors that do not change are omitted.
