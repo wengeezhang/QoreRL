@@ -1,0 +1,50 @@
+"""Fail before model loading if the B200 environment differs from its lock."""
+
+import argparse
+import importlib.metadata
+import json
+import platform
+import re
+from pathlib import Path
+
+
+def verify(role):
+    import torch
+
+    lock = Path(__file__).resolve().parents[2] / f"environments/b200/{role}.txt"
+    mismatches = []
+    versions = {}
+    for name, expected in re.findall(r"^([a-zA-Z0-9-]+)==([^\s]+)", lock.read_text(), re.MULTILINE):
+        try:
+            installed = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            installed = None
+        versions[name] = installed
+        if installed != expected:
+            mismatches.append(f"{name}: expected {expected}, got {installed}")
+    if platform.python_version() != "3.12.13":
+        mismatches.append("Requires Python 3.12.13")
+    if torch.version.cuda != "13.0":
+        mismatches.append(f"Requires a CUDA 13.0 PyTorch build, got {torch.version.cuda}")
+    if torch.cuda.device_count() != 1:
+        mismatches.append("Expose exactly one GPU with CUDA_VISIBLE_DEVICES")
+    elif "B200" not in torch.cuda.get_device_name(0) or torch.cuda.get_device_capability(0) != (10, 0):
+        mismatches.append("This experiment targets a B200 (SM100)")
+    print(
+        json.dumps(
+            {
+                "role": role,
+                "python": platform.python_version(),
+                "versions": versions,
+                "mismatches": mismatches,
+            },
+            indent=2,
+        )
+    )
+    return 1 if mismatches else 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", choices=("learner", "rollout"), required=True)
+    raise SystemExit(verify(parser.parse_args().role))

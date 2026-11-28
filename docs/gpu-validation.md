@@ -4,6 +4,8 @@
 
 The tools below prepare an experiment and audit its saved evidence. Their implementation is locally tested; **native GPU execution remains pending**. A passed smoke audit establishes a limited execution check. It does not certify recovery correctness, convergence, or a SmoothQuant benefit.
 
+For the first single-B200 Qwen3-1.7B run, use the [pinned environment and staged experiment runbook](b200-experiments.md): BF16 → direct MXFP8 → dynamic SmoothQuant, with explicit execution and acceptance commands and a cost allowance.
+
 ## Choose the hardware and configuration
 
 | Experiment | Configuration | Hardware for the current adapters |

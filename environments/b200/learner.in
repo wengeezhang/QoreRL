@@ -1,0 +1,7 @@
+-r common.in
+megatron-bridge==0.6.2
+megatron-core==0.19.2
+transformers==5.12.1
+flashinfer-python==0.6.8.post1
+flashinfer-cubin==0.6.8.post1
+fast-hadamard-transform==1.1.0

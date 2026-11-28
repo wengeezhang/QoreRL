@@ -142,6 +142,8 @@ QoreRL 复用现有训练与推理基础设施，首期工程集中在精度配�
 
 ### 首个里程碑：训练可运行、可观测、可恢复
 
+[B200 实验手册](docs/b200-experiments.zh-CN.md) 提供固定版本的 learner/rollout 环境，以及 Qwen3-1.7B 的逐阶段验收流程：BF16 → 直接 MXFP8 → 动态 SmoothQuant。原生执行仍待验证。
+
 - [x] 实现基于 Ray 的 GRPO 训练循环，记录轨迹版本并等待权重发布确认。
 - [x] 实现 Megatron/vLLM 适配和明确用于 CPU 集成测试的引擎。
 - [x] 在本地验证分组、loss 归一化、优化器更新，以及相同配置下的检查点与续训。

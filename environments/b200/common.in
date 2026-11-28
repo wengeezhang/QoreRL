@@ -1,0 +1,20 @@
+# Shared serialization/runtime and native operator ABI.
+torch==2.13.0
+# Keep JIT/compiler components on the same CUDA minor as the image and PyTorch.
+cuda-python==13.0.3
+cuda-bindings==13.0.3
+nvidia-cuda-nvcc==13.0.88
+nvidia-cuda-crt==13.0.88
+nvidia-nvvm==13.0.88
+nvidia-nvjitlink==13.0.88
+nvidia-cuda-cccl==13.0.85
+ray[default]==2.49.2
+transformer-engine[core_cu13,pytorch]==2.18.0
+setuptools==80.9.0
+wheel==0.45.1
+pip==25.1.1
+packaging==25.0
+ninja==1.13.0
+cmake==3.31.6
+pybind11==2.13.6
+hatchling==1.27.0

@@ -144,6 +144,8 @@ QoreRL will reuse existing training and inference infrastructure. Its initial en
 
 ### First milestone: usable, observable, recoverable training
 
+The [B200 experiment runbook](docs/b200-experiments.md) provides pinned learner/rollout environments and a gated Qwen3-1.7B sequence: BF16 → direct MXFP8 → dynamic SmoothQuant. Native execution is still pending.
+
 - [x] Implement a Ray GRPO loop with versioned trajectories and acknowledged weight publication.
 - [x] Implement Megatron/vLLM adapters and explicit CPU integration engines.
 - [x] Verify grouping, loss normalization, optimizer updates, and same-configuration checkpoint/resume locally.

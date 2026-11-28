@@ -1,0 +1,11 @@
+# Source-only CUDA extension metadata from the pinned PyPI release.
+# Allows cross-platform resolution without building CUDA code on the host.
+[[dependency-metadata]]
+name = "transformer-engine-torch"
+version = "2.18.0"
+requires-dist = ["torch>=2.1", "einops", "onnxscript", "onnx", "packaging", "pydantic", "nvdlfw-inspect", "nvidia-cudnn-frontend>=1.25.0", "transformer_engine_cu13==2.18.0"]
+
+[[dependency-metadata]]
+name = "fast-hadamard-transform"
+version = "1.1.0"
+requires-dist = ["torch", "packaging", "ninja"]

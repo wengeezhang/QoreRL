@@ -1,0 +1,13 @@
+# Only the native environment and application enter the build context.
+**
+!pyproject.toml
+!qorerl/
+!qorerl/**
+!environments/
+!environments/b200/
+!environments/b200/**
+!scripts/
+!scripts/b200/
+!scripts/b200/**
+**/__pycache__
+**/*.pyc

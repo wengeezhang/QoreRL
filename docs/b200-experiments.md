@@ -1,0 +1,159 @@
+# B200 experiment: Qwen3-1.7B, from BF16 to dynamic SmoothQuant
+
+**English** · [简体中文](b200-experiments.zh-CN.md)
+
+This is the first **native integration and numerical smoke experiment**, not a speedup or convergence benchmark. Run BF16 → direct MXFP8 → dynamic SmoothQuant on one B200. Each stage starts independently from the same pinned base checkpoint; the previous stage's trained weights are not reused. The scripts stop at a failed or incomplete acceptance gate.
+
+**Preparation status:** Linux dependency resolution and local orchestration tests are checked. The container build, CUDA extension compilation, backend API compatibility, memory fit and GPU experiments still need execution on the target machine. No GPU is rented by these scripts.
+
+## 1. Build the environment before renting the GPU when possible
+
+The [Dockerfile](../environments/b200/Dockerfile) uses the digest-pinned `nvidia/cuda:13.0.2-devel-ubuntu24.04` image, Python **3.12.13**, and uv **0.12.3**. Build on **Linux x86_64** with adequate RAM and disk; CUDA compilation does not need a GPU. An ARM Mac emulating this build is not the intended build host. The runtime host needs an NVIDIA driver compatible with CUDA 13, normally **R580 or newer**, plus the NVIDIA container runtime. Check the actual driver against [NVIDIA's CUDA compatibility documentation](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
+
+| Dependency | Learner / driver | Rollout |
+| --- | --- | --- |
+| PyTorch | 2.13.0, CUDA 13.0 | 2.13.0, CUDA 13.0 |
+| Ray | 2.49.2 | 2.49.2 |
+| Transformer Engine, CUDA library and PyTorch extension | 2.18.0 | 2.18.0 |
+| Megatron Bridge / Core | 0.6.2 / 0.19.2 | — |
+| vLLM | — | 0.32.0 |
+| Transformers | 5.12.1 | 5.19.0 |
+| FlashInfer | 0.6.8.post1 | 0.7.0.post1 |
+
+Bridge and vLLM have incompatible Transformers and FlashInfer requirements. Keep them in **two virtual environments**; Ray's `runtime_env.py_executable` selects each actor's interpreter. Both environments use the same Python, PyTorch, Ray and cloudpickle versions. See the release metadata for [Bridge](https://pypi.org/pypi/megatron-bridge/0.6.2/json) and [vLLM](https://pypi.org/pypi/vllm/0.32.0/json).
+
+[`learner.txt`](../environments/b200/learner.txt) and [`rollout.txt`](../environments/b200/rollout.txt) pin all resolved Python dependencies and distribution hashes. The `.in` files record direct choices. `uv.toml` supplies the pinned releases' published metadata for source-only CUDA extensions, so lock resolution can run without compiling CUDA on a Mac. Installation first installs pinned build tools and PyTorch dependencies, then builds the CUDA extensions with build isolation disabled. `uv pip check` must pass. Do not use the repository's CPU `uv.lock` to upgrade these environments.
+
+```bash
+# From the repository root on a Linux amd64 build host:
+docker build --platform linux/amd64 \
+  --build-arg SOURCE_REVISION="$(git rev-parse HEAD)" \
+  -f environments/b200/Dockerfile -t qorerl-b200:pilot .
+```
+
+For Runpod, push this built image to your own registry and select its **image digest** when creating a Pod. Use `sleep infinity` as the Pod's start command, then connect through the provider's terminal/SSH. Building an image is separate from starting paid GPU compute. If already inside the exact CUDA development image, `bash scripts/b200/install.sh /opt/qorerl/envs` installs the two environments; then install this repository into each with `uv pip install --python …/bin/python --no-deps --no-build-isolation -e .`.
+
+Suggested first-run resources: **1 B200, at least 128 GB host RAM (192 GB or more preferred), 500 GB free writable storage**, and a sufficiently large `/dev/shm` for Ray. A local Docker launch is:
+
+```bash
+mkdir -p workspace
+docker run --gpus 'device=0' --shm-size=32g --rm -it \
+  -v "$PWD/workspace:/workspace" qorerl-b200:pilot
+```
+
+The learners retain BF16 parameters, FP32 master parameters and Adam state. A full 1.7B checkpoint can approach **24 GB** before other state; this is an estimate, not a measured artifact size. The suite saves initial/final checkpoints, and SmoothQuant additionally saves before/after accepted changes. Retaining all evidence can consume hundreds of GB. Check `df -h /workspace /dev/shm`; do not delete the evidence needed by acceptance or resume. GPU memory sharing is logical placement, not VRAM partitioning or offload.
+
+## 2. Pin the model and prepare the three stages
+
+Inside the container:
+
+```bash
+cd /opt/QoreRL
+export CUDA_VISIBLE_DEVICES=0
+export HF_HOME=/workspace/cache/huggingface
+export PY=/opt/qorerl/envs/learner/bin/python
+export SUITE=/workspace/results/b200-1p7b-001
+
+# Network download once, before timed training; revision is pinned in the script.
+$PY scripts/b200/experiment.py download
+
+$PY scripts/b200/experiment.py prepare --suite "$SUITE" \
+  --steps 60 --calibration-every 20 --evaluation-scope model_logits \
+  --approval auto --max-logprob-gap 0.1
+```
+
+Model: `Qwen/Qwen3-1.7B`, revision **`70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`**. All stages use seed 42, 4 prompts × 4 responses, microbatch 1, one update epoch, learning rate `1e-6`, response limit 64, context limit 512, one learner and one rollout colocated on the GPU, and vLLM memory fraction 0.2. Training uses the shared cache offline, preventing a model update between stages.
+
+| Stage | Low-precision scope | SmoothQuant behavior |
+| --- | --- | --- |
+| `bf16` | None | None |
+| `mxfp8` | `mlp.down_proj` in layers `[7, 15, 20, 25]` | None |
+| `smoothquant` | Exactly the same four layers | S initially enabled on `[7, 15, 20]`; may extend to 25 only |
+
+Layer indices are zero-based. Other projections remain BF16. With no offline artifact, initial factors are ones; this run tests **learning S during training**, not a pre-calibrated baseline. The first two runs cannot be resumed into the third because their recipe identities differ.
+
+`--approval auto` explicitly chooses automatic approval of qualifying candidates for this pilot. The default is manual. A candidate must reduce held-out full-model logits relative L2 against the complete BF16 replay by at least **1% relative**, using the same weights and token positions. `0.1` is a **provisional smoke stop threshold** for the maximum absolute sampled-token learner/rollout log-prob gap, not a universal numerical-quality criterion. Record changes to it in a new suite; do not loosen it after a failed run merely to obtain a pass. There is no absolute logits-error cap in this pilot.
+
+Preparation creates the three resolved configs and `experiment.json`, recording model revision, source revision, config hashes, dependency-lock hashes and the selected log-prob bound. Changing a config requires a new suite. To compare local candidate selection later, prepare a separate suite with `--evaluation-scope local` and the same workload; that does not replace joint logits validation.
+
+## 3. Run in order and inspect the acceptance gates
+
+```bash
+$PY scripts/b200/experiment.py run --suite "$SUITE" --stage bf16
+$PY scripts/b200/experiment.py run --suite "$SUITE" --stage mxfp8
+$PY scripts/b200/experiment.py run --suite "$SUITE" --stage smoothquant
+# Alternatively, --stage all performs the same ordered, gated sequence.
+```
+
+Each stage checks installed versions and the visible B200, preflights learner and rollout separately, trains, then runs the existing auditor with `--min-updates 2 --check-checkpoints --max-logprob-gap 0.1`. SmoothQuant additionally requires `--require-calibration`. No stage overwrites an existing output directory. A failed stage stops the sequence; diagnose and prepare a new suite instead of reusing old acceptance results.
+
+```text
+$SUITE/
+  experiment.json, bf16.json, mxfp8.json, smoothquant.json
+  01-bf16/                  # 02-mxfp8/ and 03-smoothquant/ have the same structure
+    environment-*.log       # exact installed versions, hardware checks
+    preflight-*/            # report.json + report.md, one per role
+    train.log               # native execution; inspect this while waiting
+    *.command.json          # argv, duration, return code
+    gpu.csv                 # device-wide memory, utilization and power every 2 seconds
+    run/                    # config, metrics, trajectories, checkpoints, publications, summary
+    audit/                  # report.json + report.md
+  03-smoothquant/calibration.html
+```
+
+In another shell, follow progress with `tail -f "$SUITE/01-bf16/train.log"` and inspect `gpu.csv`. Device samples include other processes and may miss sub-second peaks. Keep the GPU dedicated to this experiment and also retain the per-process allocator peaks in the native reports.
+
+| Gate | Required evidence |
+| --- | --- |
+| BF16 | Native run completed; at least two real optimizer updates; finite/changed checkpoint parameters and optimizer state; acknowledgments and sampled policy identities agree; log-prob gap is within the declared bound |
+| Direct MXFP8 | The same checks, plus native TE format/API preflight and successful training through the selected low-precision projections |
+| Dynamic SmoothQuant | The same checks, plus linked calibration evidence, a qualifying joint candidate, apply/publication with changed recipe identity, and subsequent sampling from that identity |
+
+Exit `0` means smoke acceptance passed, `1` failed, `2` incomplete. A training command can itself exit `0` while **awaiting manual review**; the stage only passes after its audit. If arithmetic responses all get identical rewards, advantages are zero and Adam does not update. Calibration counts **actual optimizer updates**, so 60 batches need not reach three calibration windows. Investigate task difficulty/reward variation; do not treat skipped updates as progress. Likewise `no_gain` is a valid numerical result, but cannot satisfy the “applied candidate” gate. A candidate applied only at the final batch has no subsequent rollout evidence and is insufficient on its own.
+
+The explicit audit command, including reruns after diagnosing a failure, is:
+
+```bash
+$PY -m qorerl.cli validate-run --run "$SUITE/03-smoothquant/run" \
+  --out "$SUITE/sq-audit-002" --min-updates 2 --check-checkpoints \
+  --max-logprob-gap 0.1 --require-calibration
+```
+
+For BF16/MXFP8, use the corresponding run path and omit `--require-calibration`. Every audit output directory must be new. See [the audit's limitations](gpu-validation.md#what-remains-outside-this-audit): passing does not establish reward improvement, recovery equivalence, independent refit correctness, or a speedup. The three independently trained policies also generate different samples; their losses or calibration errors are not a matched-input causal comparison. The **within-window** current/candidate/BF16 logits comparison is matched.
+
+## 4. View calibration and optionally review manually
+
+```bash
+$PY -m qorerl.cli inspect --run "$SUITE/03-smoothquant/run" --view calibration --port 8765
+$PY -m qorerl.cli report --run "$SUITE/03-smoothquant/run" --view calibration \
+  --out "$SUITE/smoothquant.html"
+```
+
+Use an SSH tunnel to view port 8765. HTML/SVG/PNG exports reuse `calibration.jsonl`; they never rerun the GPU. Check each window's full-model `current_relative_l2`, `candidate_relative_l2`, targets, decision and published recipe identity. [Calibration implementation and reference semantics](smoothquant-calibration.md).
+
+For manual approval, prepare with `--approval manual`. Read `summary.json`'s `checkpoint` and `candidate_id`, inspect `candidate.json`, then explicitly resume:
+
+```bash
+$PY -m qorerl.cli train --config "$SUITE/smoothquant.json" \
+  --resume CHECKPOINT_PATH --accept-candidate CANDIDATE_ID \
+  --out "$SUITE/sq-resumed"
+$PY -m qorerl.cli validate-run --run "$SUITE/sq-resumed" \
+  --related-run "$SUITE/03-smoothquant/run" --out "$SUITE/sq-resumed-audit" \
+  --min-updates 2 --check-checkpoints --max-logprob-gap 0.1 --require-calibration
+```
+
+Use `--reject-candidate` to decline. Later proposals may pause again; supply all relevant earlier segments with repeated `--related-run` for auditing/viewing. The resumed segment itself needs at least two updates. The runner never accepts a pending manual candidate for you.
+
+## 5. Budget the first session
+
+Using the quoted **$8.99/GPU-hour**:
+
+| Activity | Planning allowance | GPU charge if done on the rented Pod |
+| --- | ---: | ---: |
+| Image/environment setup and model download | 1–2 h | $8.99–17.98 |
+| First native integration/debugging | 2–4 h | $17.98–35.96 |
+| Three stages, calibration, audit and evidence capture | 1–2 h | $8.99–17.98 |
+| One retry / contingency | 2 h | $17.98 |
+| **First-session allowance** | **6–10 h** | **$53.94–89.90** |
+
+These are scheduling allowances, **not measured training times**. This first native run can uncover compiler, backend API or refit problems and exceed the allowance. Start with **$100** (about **11.1 GPU-hours**, before storage and other charges); $150 gives about 16.7 GPU-hours if more debugging is needed. Building on a separate CPU host and downloading before GPU rental reduce paid GPU idle time but may have their own costs. Storage/network charges and taxes are not included. Save the evidence and stop the GPU instance when finished; an idle Pod can continue billing. No recharge or instance creation is performed by this preparation.
