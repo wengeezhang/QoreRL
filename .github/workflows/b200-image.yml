@@ -29,11 +29,27 @@ jobs:
           docker image prune --all --force
           df -h /
           free -h
-      - name: Build both pinned environments and preload the model
+      - name: Authenticate the image registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and cache the pinned dependencies on CPU
+        run: |
+          fingerprint=$(sha256sum environments/b200/* scripts/b200/install.sh scripts/b200/split_lock.py | sha256sum | cut -c1-24)
+          DEPS="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/qorerl-b200:deps-$fingerprint"
+          echo "DEPS=$DEPS" >> "$GITHUB_ENV"
+          docker pull "$DEPS" || true
+          docker build --platform linux/amd64 --progress=plain --target dependencies \
+            --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from "$DEPS" \
+            -f environments/b200/Dockerfile -t "$DEPS" .
+          docker push "$DEPS"
+          mkdir -p build-evidence
+          docker inspect --format '{{index .RepoDigests 0}}' "$DEPS" > build-evidence/dependency-image-digest.txt
+      - name: Build the application and preload the model
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/qorerl-b200:${GITHUB_SHA}"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          docker build --platform linux/amd64 --progress=plain \
+          docker build --platform linux/amd64 --progress=plain --cache-from "$DEPS" \
             --build-arg SOURCE_REVISION="$GITHUB_SHA" \
             -f environments/b200/Dockerfile -t "$IMAGE" .
       - name: Verify the finished image without network or GPU
@@ -53,10 +69,7 @@ jobs:
       - name: Check the interactive entrypoint and SSH after restart
         run: bash scripts/b200/check_ssh.sh "$IMAGE" | tee build-evidence/ssh.txt
       - name: Publish the checked image
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$IMAGE"
           docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | tee build-evidence/image-digest.txt
           {
@@ -66,6 +79,7 @@ jobs:
             echo 'Native B200 execution remains pending. No GPU was rented.'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Save small readiness reports
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: b200-image-readiness

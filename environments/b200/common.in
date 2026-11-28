@@ -18,3 +18,4 @@ ninja==1.13.0
 cmake==3.31.6
 pybind11==2.13.6
 hatchling==1.27.0
+editables==0.6
