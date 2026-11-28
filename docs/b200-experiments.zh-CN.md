@@ -6,7 +6,9 @@
 
 **当前状态：**已完成 Linux 依赖解析和本地编排测试。容器构建、CUDA 扩展编译、后端 API 兼容性、显存共存以及 GPU 实验仍待目标机器验证。这些脚本不会创建或租用 GPU。
 
-## 1. 尽量在租卡前构建环境
+## 1. 先在 CPU 上构建，再租 GPU
+
+手动触发的 [CPU 构建工作流](../.github/workflows/b200-image.yml) 使用公开仓库的 GitHub 标准 Linux x86_64 runner，编译两套环境、预下载模型，检查包版本以及配置/tokenizer/权重的离线可用性，通过后才发布带代码版本标签的 GHCR 镜像和 digest。本机 Mac 只负责操作，不执行模拟构建，也不租 GPU。需要 NVIDIA 驱动注入才能完成的原生模块导入会记为待验证，CPU 构建不等于通过 GPU 验收。
 
 [Dockerfile](../environments/b200/Dockerfile) 固定了 `nvidia/cuda:13.0.2-devel-ubuntu24.04` 的镜像 digest、Python **3.12.13** 和 uv **0.12.3**。在 **Linux x86_64** 上构建；编译 CUDA 扩展不需要 GPU，但需要足够的 CPU、内存和磁盘。不建议用 ARM Mac 模拟整个构建。运行主机需要支持 CUDA 13 的 NVIDIA 驱动，通常为 **R580 或更新版本**，以及 NVIDIA 容器运行时；具体兼容关系参见 [NVIDIA 文档](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。
 
@@ -50,17 +52,19 @@ docker run --gpus 'device=0' --shm-size=32g --rm -it \
 ```bash
 cd /opt/QoreRL
 export CUDA_VISIBLE_DEVICES=0
-export HF_HOME=/workspace/cache/huggingface
+export HF_HOME=/opt/qorerl/model-cache
 export PY=/opt/qorerl/envs/learner/bin/python
 export SUITE=/workspace/results/b200-1p7b-001
 
-# 只下载一次；训练阶段离线读取同一个缓存。
-$PY scripts/b200/experiment.py download
+# CPU 构建已包含模型；这里离线检查缓存，不再下载。
+HF_HUB_OFFLINE=1 $PY scripts/b200/experiment.py download
 
 $PY scripts/b200/experiment.py prepare --suite "$SUITE" \
-  --steps 60 --calibration-every 20 --evaluation-scope model_logits \
+  --steps 10 --calibration-every 5 --evaluation-scope model_logits \
   --approval auto --max-logprob-gap 0.1
 ```
+
+首次试跑配置为 **10 个训练批次，只启动 BF16**，先测加载和逐批耗时。校准间隔 5 只用于生成尚不运行的 SmoothQuant 模板；完整三组实验前另建 60 批的 suite。
 
 模型固定为 `Qwen/Qwen3-1.7B`，revision 为 **`70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`**。三组统一使用 seed 42、4 个 prompt × 每个 4 个回答、microbatch 1、每批 1 次更新 epoch、学习率 `1e-6`、回答上限 64 token、上下文上限 512、一个 learner 和一个 rollout 共置，vLLM 显存比例 0.2。
 
@@ -80,9 +84,18 @@ $PY scripts/b200/experiment.py prepare --suite "$SUITE" \
 
 ```bash
 $PY scripts/b200/experiment.py run --suite "$SUITE" --stage bf16
-$PY scripts/b200/experiment.py run --suite "$SUITE" --stage mxfp8
-$PY scripts/b200/experiment.py run --suite "$SUITE" --stage smoothquant
-# 或 --stage all，执行同样的顺序和验收关卡。
+```
+
+BF16 试跑后，查看 `01-bf16/run/summary.json` 的 `seconds`（包含初始化和 checkpoint），以及 `metrics.jsonl` 中的 `rollout_seconds`、`train_seconds`、`sync_seconds`。分开看第一批与后续批次的耗时，按实测决定后续预算。第一批可能有编译/初始化开销，不能直接当成稳定吞吐；三个逐批耗时字段之和也不包括启动和 checkpoint 开销。
+
+准备完整对照时，新建另一组实验：
+
+```bash
+export SUITE=/workspace/results/b200-1p7b-full-001
+$PY scripts/b200/experiment.py prepare --suite "$SUITE" \
+  --steps 60 --calibration-every 20 --evaluation-scope model_logits \
+  --approval auto --max-logprob-gap 0.1
+$PY scripts/b200/experiment.py run --suite "$SUITE" --stage all
 ```
 
 每组先核对已安装版本和 B200，再分别预检两个环境，执行训练，最后调用现有验收工具：`--min-updates 2 --check-checkpoints --max-logprob-gap 0.1`。SmoothQuant 额外要求 `--require-calibration`。输出目录不能已存在；前一阶段未通过就不会运行下一阶段。失败后先诊断，再准备新 suite，避免沿用旧验收结果。
@@ -144,16 +157,10 @@ $PY -m qorerl.cli validate-run --run "$SUITE/sq-resumed" \
 
 拒绝时换成 `--reject-candidate`。后续候选可能再次暂停；验收和展示时用多个 `--related-run` 关联所需历史。恢复后的这一段本身也需要至少两次更新；脚本不会替你批准等待人工确认的候选。
 
-## 5. 首轮预算
+## 5. 先用 BF16 实测决定预算
 
-按提供的 **$8.99 / GPU 小时**计算：
+先在 CPU 上完成镜像构建和检查，再租 B200。公开仓库使用 GitHub 标准 runner 的计算免费，此工作流不使用收费的大型 runner。[GitHub 官方规则](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)。
 
-| 工作 | 计划预留 | 如果全在租用 Pod 上完成的 GPU 费用 |
-| --- | ---: | ---: |
-| 镜像/环境准备、模型下载 | 1–2 小时 | $8.99–17.98 |
-| 首次原生后端联调 | 2–4 小时 | $17.98–35.96 |
-| 三组运行、校准、验收和收集证据 | 1–2 小时 | $8.99–17.98 |
-| 一次重跑/机动 | 2 小时 | $17.98 |
-| **首轮合计** | **6–10 小时** | **$53.94–89.90** |
+按 **$8.99 / GPU 小时**，首轮先预留 **2–3 个 GPU 小时，即 $17.98–26.97**，从 10 批 BF16 试跑开始。先充 **$30–50** 即可起步，另计磁盘等费用。这是开销预留，不保证所有阶段或首次兼容性问题都能在其中完成；随后依据实际加载、逐批训练、checkpoint 和同步耗时再调整预算。
 
-这是**工作时间预算，不是已测吞吐推算**。第一次原生验证可能暴露编译、API 或权重回填问题，超出预留时间。建议先充 **$100**，仅按 GPU 单价约够 **11.1 小时**；希望留更多联调余量可准备 $150，约 16.7 小时。提前在 CPU 主机构建和下载可以减少 GPU 空转，但可能有其他计算费用。以上不含磁盘、网络和税费。结束后保存证据并停止 GPU 实例，空闲 Pod 也可能继续计费。本次准备不执行充值或开机。
+先前的 6–10 小时包含环境准备、可能的联调和重跑，不是实测训练耗时，也不应视为必须租用 GPU 的时长。镜像拉取、首次模型加载和 GPU 专属内核初始化仍需要时间。若排查问题要花较长时间修改代码，先保存证据并停止实例，避免让卡空转。本次准备不执行充值或租用 GPU。

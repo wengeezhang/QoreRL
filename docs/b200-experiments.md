@@ -6,7 +6,9 @@ This is the first **native integration and numerical smoke experiment**, not a s
 
 **Preparation status:** Linux dependency resolution and local orchestration tests are checked. The container build, CUDA extension compilation, backend API compatibility, memory fit and GPU experiments still need execution on the target machine. No GPU is rented by these scripts.
 
-## 1. Build the environment before renting the GPU when possible
+## 1. Build the environment on CPU before renting the GPU
+
+The manually dispatched [CPU build workflow](../.github/workflows/b200-image.yml) runs on a standard GitHub-hosted Linux x86_64 runner for this public repository. It compiles both environments, preloads the model, checks package versions and offline model/config/tokenizer access, and only then publishes a revision-tagged GHCR image and digest. Your Mac is only the control terminal. The workflow does not rent a GPU. Native imports that require the injected NVIDIA driver are recorded as pending; GPU execution is not certified by this build.
 
 The [Dockerfile](../environments/b200/Dockerfile) uses the digest-pinned `nvidia/cuda:13.0.2-devel-ubuntu24.04` image, Python **3.12.13**, and uv **0.12.3**. Build on **Linux x86_64** with adequate RAM and disk; CUDA compilation does not need a GPU. An ARM Mac emulating this build is not the intended build host. The runtime host needs an NVIDIA driver compatible with CUDA 13, normally **R580 or newer**, plus the NVIDIA container runtime. Check the actual driver against [NVIDIA's CUDA compatibility documentation](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
 
@@ -50,17 +52,19 @@ Inside the container:
 ```bash
 cd /opt/QoreRL
 export CUDA_VISIBLE_DEVICES=0
-export HF_HOME=/workspace/cache/huggingface
+export HF_HOME=/opt/qorerl/model-cache
 export PY=/opt/qorerl/envs/learner/bin/python
 export SUITE=/workspace/results/b200-1p7b-001
 
-# Network download once, before timed training; revision is pinned in the script.
-$PY scripts/b200/experiment.py download
+# The CPU build already included these files. Verify the cache without a download.
+HF_HUB_OFFLINE=1 $PY scripts/b200/experiment.py download
 
 $PY scripts/b200/experiment.py prepare --suite "$SUITE" \
-  --steps 60 --calibration-every 20 --evaluation-scope model_logits \
+  --steps 10 --calibration-every 5 --evaluation-scope model_logits \
   --approval auto --max-logprob-gap 0.1
 ```
+
+The initial pilot has **10 batches**; only run its BF16 stage to measure load time and batch time. The calibration interval of 5 only configures the unused SmoothQuant template. Prepare a fresh 60-batch suite before the full three-stage experiment.
 
 Model: `Qwen/Qwen3-1.7B`, revision **`70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`**. All stages use seed 42, 4 prompts × 4 responses, microbatch 1, one update epoch, learning rate `1e-6`, response limit 64, context limit 512, one learner and one rollout colocated on the GPU, and vLLM memory fraction 0.2. Training uses the shared cache offline, preventing a model update between stages.
 
@@ -80,9 +84,18 @@ Preparation creates the three resolved configs and `experiment.json`, recording 
 
 ```bash
 $PY scripts/b200/experiment.py run --suite "$SUITE" --stage bf16
-$PY scripts/b200/experiment.py run --suite "$SUITE" --stage mxfp8
-$PY scripts/b200/experiment.py run --suite "$SUITE" --stage smoothquant
-# Alternatively, --stage all performs the same ordered, gated sequence.
+```
+
+After the BF16 pilot, inspect `01-bf16/run/summary.json` (`seconds`, including initialization and checkpoints) and `metrics.jsonl` (`rollout_seconds`, `train_seconds`, `sync_seconds`). Compare first-batch time with later batches. These measured durations determine the next GPU budget; do not extrapolate the first compilation-heavy batch as steady throughput. Checkpoint and initialization costs are not included in the sum of those three per-batch timing fields.
+
+When ready for the full matched experiment, create a **new** suite:
+
+```bash
+export SUITE=/workspace/results/b200-1p7b-full-001
+$PY scripts/b200/experiment.py prepare --suite "$SUITE" \
+  --steps 60 --calibration-every 20 --evaluation-scope model_logits \
+  --approval auto --max-logprob-gap 0.1
+$PY scripts/b200/experiment.py run --suite "$SUITE" --stage all
 ```
 
 Each stage checks installed versions and the visible B200, preflights learner and rollout separately, trains, then runs the existing auditor with `--min-updates 2 --check-checkpoints --max-logprob-gap 0.1`. SmoothQuant additionally requires `--require-calibration`. No stage overwrites an existing output directory. A failed stage stops the sequence; diagnose and prepare a new suite instead of reusing old acceptance results.
@@ -144,16 +157,10 @@ $PY -m qorerl.cli validate-run --run "$SUITE/sq-resumed" \
 
 Use `--reject-candidate` to decline. Later proposals may pause again; supply all relevant earlier segments with repeated `--related-run` for auditing/viewing. The resumed segment itself needs at least two updates. The runner never accepts a pending manual candidate for you.
 
-## 5. Budget the first session
+## 5. Budget from the BF16 pilot
 
-Using the quoted **$8.99/GPU-hour**:
+Build and verify the image on CPU first. Standard GitHub-hosted runner compute is free for public repositories; the workflow does not use paid larger runners. [GitHub runner pricing rules](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories). The CPU build and model download must finish before booking the B200.
 
-| Activity | Planning allowance | GPU charge if done on the rented Pod |
-| --- | ---: | ---: |
-| Image/environment setup and model download | 1–2 h | $8.99–17.98 |
-| First native integration/debugging | 2–4 h | $17.98–35.96 |
-| Three stages, calibration, audit and evidence capture | 1–2 h | $8.99–17.98 |
-| One retry / contingency | 2 h | $17.98 |
-| **First-session allowance** | **6–10 h** | **$53.94–89.90** |
+At the quoted **$8.99/GPU-hour**, reserve **2–3 GPU-hours ($17.98–26.97)** for the first session, starting with the 10-batch BF16 pilot. An initial **$30–50** balance is enough to begin, subject to storage and other charges. This is a spending allowance, not a promise that all stages or first-time integration issues will fit in it. Use observed load, batch, checkpoint and synchronization times to revise the budget before continuing.
 
-These are scheduling allowances, **not measured training times**. This first native run can uncover compiler, backend API or refit problems and exceed the allowance. Start with **$100** (about **11.1 GPU-hours**, before storage and other charges); $150 gives about 16.7 GPU-hours if more debugging is needed. Building on a separate CPU host and downloading before GPU rental reduce paid GPU idle time but may have their own costs. Storage/network charges and taxes are not included. Save the evidence and stop the GPU instance when finished; an idle Pod can continue billing. No recharge or instance creation is performed by this preparation.
+The earlier 6–10 hour allowance combined image setup, possible debugging and retries; it was not a measured training-duration estimate and should not be interpreted as required GPU time. Image pulling, initial model loading and GPU-specific kernel initialization still take time after rental. If debugging requires a lengthy code change, preserve evidence and stop the instance instead of leaving the GPU idle. No recharge or GPU instance creation is performed by this preparation.
