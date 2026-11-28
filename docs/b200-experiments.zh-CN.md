@@ -4,11 +4,25 @@
 
 第一轮验证的是**原生链路能否运行，以及数值行为是否符合预期**。顺序为 BF16 → 直接 MXFP8 → 动态 SmoothQuant，每组独立从同一个固定版本的 base model 开始，不继承上一组训练后的权重。前一组验收失败或证据不足，脚本就停止。
 
-**当前状态：**已完成 Linux 依赖解析和本地编排测试。容器构建、CUDA 扩展编译、后端 API 兼容性、显存共存以及 GPU 实验仍待目标机器验证。这些脚本不会创建或租用 GPU。
+**当前状态：**Linux amd64 镜像已通过 CPU 构建与检查：两套固定依赖环境、CUDA 扩展编译、Qwen3-1.7B 配置/tokenizer/权重离线读取、SSH 登录及同一容器重启均通过。需要 NVIDIA 驱动的原生模块导入、后端实际执行、显存共存以及 BF16/MXFP8/SmoothQuant 实验仍待 B200 验证。本次准备没有租用 GPU。
 
 ## 1. 先在 CPU 上构建，再租 GPU
 
-手动触发的 [CPU 构建工作流](../.github/workflows/b200-image.yml) 使用公开仓库的 GitHub 标准 Linux x86_64 runner，编译两套环境、预下载模型，检查包版本以及配置/tokenizer/权重的离线可用性，通过后才发布带代码版本标签的 GHCR 镜像和 digest。本机 Mac 只负责操作，不执行模拟构建，也不租 GPU。需要 NVIDIA 驱动注入才能完成的原生模块导入会记为待验证，CPU 构建不等于通过 GPU 验收。
+### 首次试跑可用的已检查镜像
+
+代码版本 `fafc6f0650498d539c103de2412b5e3c9c9fac42` 已[通过 CPU 构建与检查](https://github.com/wengeezhang/QoreRL/actions/runs/46169688794)。在 Runpod 中使用这个固定镜像地址：
+
+```text
+ghcr.io/wengeezhang/qorerl-b200@sha256:1efb6181ccd2e7e697d11fd78362d3ceb41523be3d2ddf5034da0245e8cf3a2a
+```
+
+已验证 registry 可匿名访问。镜像**压缩后约 14.7 GiB，解包后约 28.2 GiB**，包含固定版本的 Qwen3-1.7B 快照。Pod 启动时仍需要拉取、解包和初始化模型；依赖安装及 CUDA 扩展编译已提前完成。[保留的 CPU 验收记录](experiments/b200-cpu-image.json) 包含镜像、源码、模型身份，依赖锁及权重分片哈希，以及实际导入检查结果。vLLM 入口导入成功；TE 和 Megatron 因 CPU runner 没有 `libcuda.so.1`，导入仍待 GPU 验证。开始训练前必须通过 GPU preflight。
+
+先执行**第 2–3 节的 10 批 BF16 试跑**，用实际初始化和逐批耗时决定后续完整三组实验的预算。
+
+### 环境或应用变化后重新构建
+
+手动触发的 [CPU 构建工作流](../.github/workflows/b200-image.yml) 使用公开仓库的 GitHub 标准 Linux x86_64 runner，编译两套环境、预下载固定版本的完整模型快照，检查包版本以及配置/tokenizer/权重的离线可用性，并测试真实 SSH 登录和重启，通过后才发布带代码版本标签的 GHCR 镜像和 digest。编译后的依赖层单独缓存，后续只修改应用时可以复用。本机 Mac 只负责操作，不执行模拟构建，也不租 GPU。需要 NVIDIA 驱动注入才能完成的原生模块导入会记为待验证，CPU 构建不等于通过 GPU 验收。
 
 [Dockerfile](../environments/b200/Dockerfile) 固定了 `nvidia/cuda:13.0.2-devel-ubuntu24.04` 的镜像 digest、Python **3.12.13** 和 uv **0.12.3**。在 **Linux x86_64** 上构建；编译 CUDA 扩展不需要 GPU，但需要足够的 CPU、内存和磁盘。不建议用 ARM Mac 模拟整个构建。运行主机需要支持 CUDA 13 的 NVIDIA 驱动，通常为 **R580 或更新版本**，以及 NVIDIA 容器运行时；具体兼容关系参见 [NVIDIA 文档](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html)。
 

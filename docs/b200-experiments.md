@@ -4,11 +4,25 @@
 
 This is the first **native integration and numerical smoke experiment**, not a speedup or convergence benchmark. Run BF16 → direct MXFP8 → dynamic SmoothQuant on one B200. Each stage starts independently from the same pinned base checkpoint; the previous stage's trained weights are not reused. The scripts stop at a failed or incomplete acceptance gate.
 
-**Preparation status:** Linux dependency resolution and local orchestration tests are checked. The container build, CUDA extension compilation, backend API compatibility, memory fit and GPU experiments still need execution on the target machine. No GPU is rented by these scripts.
+**Preparation status:** The Linux amd64 image has passed CPU construction and checks: both pinned environments, CUDA extension compilation, offline Qwen3-1.7B config/tokenizer/weight access, SSH login and same-container restart. Native imports that need the NVIDIA driver, backend execution, GPU memory fit and the BF16/MXFP8/SmoothQuant experiments remain pending on B200. No GPU was rented for this preparation.
 
 ## 1. Build the environment on CPU before renting the GPU
 
-The manually dispatched [CPU build workflow](../.github/workflows/b200-image.yml) runs on a standard GitHub-hosted Linux x86_64 runner for this public repository. It compiles both environments, preloads the model, checks package versions and offline model/config/tokenizer access, and only then publishes a revision-tagged GHCR image and digest. Your Mac is only the control terminal. The workflow does not rent a GPU. Native imports that require the injected NVIDIA driver are recorded as pending; GPU execution is not certified by this build.
+### Checked image for the first pilot
+
+[CPU build and checks passed](https://github.com/wengeezhang/QoreRL/actions/runs/46169688794) for source revision `fafc6f0650498d539c103de2412b5e3c9c9fac42`. Use this immutable image reference in Runpod:
+
+```text
+ghcr.io/wengeezhang/qorerl-b200@sha256:1efb6181ccd2e7e697d11fd78362d3ceb41523be3d2ddf5034da0245e8cf3a2a
+```
+
+Anonymous registry access was verified. The image is **14.7 GiB compressed / 28.2 GiB unpacked**, including the pinned Qwen3-1.7B snapshot. Pulling/unpacking and model initialization still take time at Pod startup; dependency installation and CUDA extension compilation have already been done. [Retained CPU evidence](experiments/b200-cpu-image.json) records the image, source and model identities, lock hashes, weight shard hashes and exact import-check results. vLLM's entrypoints imported successfully; TE and Megatron imports remain pending because the CPU runner has no `libcuda.so.1`. GPU preflight must pass before training.
+
+Start with the **10-batch BF16 pilot in sections 2–3**. Its measured initialization and batch times determine whether to continue with the full three-stage suite.
+
+### Rebuild when the environment or application changes
+
+The manually dispatched [CPU build workflow](../.github/workflows/b200-image.yml) runs on a standard GitHub-hosted Linux x86_64 runner for this public repository. It compiles both environments, preloads the complete pinned model snapshot, checks package versions and offline model/config/tokenizer access, tests real SSH login and restart, and only then publishes a revision-tagged GHCR image and digest. Compiled dependency layers are cached separately so application-only fixes can reuse them. Your Mac is only the control terminal. The workflow does not rent a GPU. Native imports that require the injected NVIDIA driver are recorded as pending; GPU execution is not certified by this build.
 
 The [Dockerfile](../environments/b200/Dockerfile) uses the digest-pinned `nvidia/cuda:13.0.2-devel-ubuntu24.04` image, Python **3.12.13**, and uv **0.12.3**. Build on **Linux x86_64** with adequate RAM and disk; CUDA compilation does not need a GPU. An ARM Mac emulating this build is not the intended build host. The runtime host needs an NVIDIA driver compatible with CUDA 13, normally **R580 or newer**, plus the NVIDIA container runtime. Check the actual driver against [NVIDIA's CUDA compatibility documentation](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html).
 

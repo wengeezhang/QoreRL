@@ -1,0 +1,99 @@
+{
+  "scope": "cpu_image_readiness",
+  "native_gpu_acceptance": "pending",
+  "source_revision": "fafc6f0650498d539c103de2412b5e3c9c9fac42",
+  "workflow_run": "https://github.com/wengeezhang/QoreRL/actions/runs/46169688794",
+  "image": "ghcr.io/wengeezhang/qorerl-b200@sha256:1efb6181ccd2e7e697d11fd78362d3ceb41523be3d2ddf5034da0245e8cf3a2a",
+  "dependency_image": "ghcr.io/wengeezhang/qorerl-b200@sha256:5c3c03d89302ae3208c2770d5aeb7dc2e3123a3554406bded2e1e699ecf33ede",
+  "platform": "linux/amd64",
+  "image_size_bytes": 30323158173,
+  "registry": {
+    "anonymous_registry_access": "passed",
+    "compressed_bytes": 15765344437,
+    "largest_layer_bytes": 4338970254
+  },
+  "dependency_lock_sha256": {
+    "environments/b200/learner.txt": "dcfe6a95451203576f8823a83175b72041cdadf901615eda31912a8c10b17b3a",
+    "environments/b200/rollout.txt": "c99344232f0082a5355888f4ffd6cbf11737a06bf0af4527251d3e8c70d95014"
+  },
+  "checks": {
+    "environment_versions": "passed",
+    "offline_model_access": "passed",
+    "ssh_login": "passed",
+    "same_container_restart": "passed",
+    "runpod_connectivity": "pending"
+  },
+  "roles": {
+    "learner": {
+      "scope": "cpu_image_readiness",
+      "native_gpu_acceptance": "pending",
+      "role": "learner",
+      "model": "Qwen/Qwen3-1.7B",
+      "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "offline_tokenizer_config": "passed",
+      "weights": [
+        {
+          "name": "model-00001-of-00002.safetensors",
+          "bytes": 3441185608,
+          "sha256": "169ad53ec313c3a34b06c0809216e4fc072cce444a5d4ff2b59690d064130ed5"
+        },
+        {
+          "name": "model-00002-of-00002.safetensors",
+          "bytes": 622329984,
+          "sha256": "912becff8d60672aa8628ef08c05898d9adf17c2ad4ae3caf99b065622fdeff9"
+        }
+      ],
+      "imports": {
+        "transformer_engine.pytorch": {
+          "status": "pending_gpu_driver",
+          "reason": "libcuda.so.1: cannot open shared object file: No such file or directory"
+        },
+        "megatron.bridge": {
+          "status": "pending_gpu_driver",
+          "reason": "libcuda.so.1: cannot open shared object file: No such file or directory"
+        },
+        "megatron.core": {
+          "status": "pending_gpu_driver",
+          "reason": "libcuda.so.1: cannot open shared object file: No such file or directory"
+        }
+      },
+      "compiled_extension": {
+        "path": "/opt/qorerl/envs/learner/lib/python3.12/site-packages/transformer_engine/wheel_lib/transformer_engine_torch.cpython-312-x86_64-linux-gnu.so",
+        "bytes": 3243888
+      }
+    },
+    "rollout": {
+      "scope": "cpu_image_readiness",
+      "native_gpu_acceptance": "pending",
+      "role": "rollout",
+      "model": "Qwen/Qwen3-1.7B",
+      "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+      "offline_tokenizer_config": "passed",
+      "weights": [
+        {
+          "name": "model-00001-of-00002.safetensors",
+          "bytes": 3441185608,
+          "sha256": "169ad53ec313c3a34b06c0809216e4fc072cce444a5d4ff2b59690d064130ed5"
+        },
+        {
+          "name": "model-00002-of-00002.safetensors",
+          "bytes": 622329984,
+          "sha256": "912becff8d60672aa8628ef08c05898d9adf17c2ad4ae3caf99b065622fdeff9"
+        }
+      ],
+      "imports": {
+        "transformer_engine.pytorch": {
+          "status": "pending_gpu_driver",
+          "reason": "libcuda.so.1: cannot open shared object file: No such file or directory"
+        },
+        "vllm": {
+          "status": "imported"
+        }
+      },
+      "compiled_extension": {
+        "path": "/opt/qorerl/envs/rollout/lib/python3.12/site-packages/transformer_engine/wheel_lib/transformer_engine_torch.cpython-312-x86_64-linux-gnu.so",
+        "bytes": 3243888
+      }
+    }
+  }
+}
