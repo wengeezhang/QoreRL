@@ -283,7 +283,6 @@ def main():
             snapshot_download(
                 MODEL,
                 revision=REVISION,
-                allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "LICENSE*", "*.md"],
             )
         )
     else:
