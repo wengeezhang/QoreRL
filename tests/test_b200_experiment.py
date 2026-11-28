@@ -126,7 +126,7 @@ def test_split_locks_preserve_every_package_and_hash(tmp_path):
         parts = [p.read_text() for p in target.glob("*.txt")]
 
         def packages(text):
-            return re.findall(r"^([a-z0-9-]+)==([^\s]+)", text, re.MULTILINE)
+            return re.findall(r"^([a-z0-9-]+)(?:==|\s+@\s+)([^\s]+)", text, re.MULTILINE)
 
         locks[role] = dict(packages(original))
         assert sorted(packages(original)) == sorted(packages("\n".join(parts)))
@@ -139,6 +139,12 @@ def test_split_locks_preserve_every_package_and_hash(tmp_path):
     for name in ("torch", "ray", "cloudpickle", "transformer-engine", "transformer-engine-torch"):
         assert locks["learner"][name] == locks["rollout"][name]
     assert locks["learner"]["transformers"] != locks["rollout"]["transformers"]
+    learner_extensions = (tmp_path / "learner/extensions.txt").read_text()
+    assert "fast-hadamard-transform @ https://" in learner_extensions
+    verifier = load_script("verify_environment")
+    assert (
+        verifier.locked_versions(ROOT / "environments/b200/learner.txt")["fast-hadamard-transform"] == "1.1.0"
+    )
 
 
 def test_zero_training_exit_still_requires_audit(suite, monkeypatch):

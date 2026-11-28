@@ -5,7 +5,19 @@ import importlib.metadata
 import json
 import platform
 import re
+import tomllib
 from pathlib import Path
+
+
+def locked_versions(lock):
+    text = lock.read_text()
+    versions = dict(re.findall(r"^([a-zA-Z0-9-]+)==([^\s]+)", text, re.MULTILINE))
+    metadata = tomllib.loads((lock.parent / "uv.toml").read_text())["dependency-metadata"]
+    source_versions = {item["name"]: item["version"] for item in metadata}
+    for name in re.findall(r"^([a-zA-Z0-9-]+)\s+@\s+", text, re.MULTILINE):
+        # URL archives are hash-pinned in the lock; also check their installed version.
+        versions[name] = source_versions[name]
+    return versions
 
 
 def verify(role, *, require_gpu=True):
@@ -14,7 +26,7 @@ def verify(role, *, require_gpu=True):
     lock = Path(__file__).resolve().parents[2] / f"environments/b200/{role}.txt"
     mismatches = []
     versions = {}
-    for name, expected in re.findall(r"^([a-zA-Z0-9-]+)==([^\s]+)", lock.read_text(), re.MULTILINE):
+    for name, expected in locked_versions(lock).items():
         try:
             installed = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:

@@ -10,7 +10,7 @@ CUDA_EXTENSIONS = {"transformer-engine-torch", "fast-hadamard-transform"}
 def split_lock(source, destination):
     groups = {"tools": [], "packages": [], "extensions": []}
     for entry in re.split(r"\n(?=[a-zA-Z0-9])", Path(source).read_text()):
-        match = re.match(r"([a-zA-Z0-9-]+)==", entry)
+        match = re.match(r"([a-zA-Z0-9-]+)(?:==|\s+@\s+)", entry)
         if not match:
             continue
         name = match[1]

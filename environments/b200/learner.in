@@ -4,4 +4,5 @@ megatron-core==0.19.2
 transformers==5.12.1
 flashinfer-python==0.6.8.post1
 flashinfer-cubin==0.6.8.post1
-fast-hadamard-transform==1.1.0
+# The PyPI 1.1.0 sdist omits csrc; use the same release's complete source archive.
+fast-hadamard-transform @ https://github.com/Dao-AILab/fast-hadamard-transform/archive/1cc807efbd6cc001df359822d60bf6052dd66859.tar.gz#sha256=8dc76ada97e109cd36980cd9c26b00ec9445cc601256118bd4e2538b0497e2ca

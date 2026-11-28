@@ -892,8 +892,7 @@ emerging-optimizers==0.5.0 \
 everett==3.1.0 \
     --hash=sha256:46175da5bcb06c193aa129e59714bca981344ff067c3a8bc2e625bc0b3dc01f6 \
     --hash=sha256:db13891b849e45e54faea93ee79881d12458c5378f5b9b7f806eeff03ce1de3c
-fast-hadamard-transform==1.1.0 \
-    --hash=sha256:7c03daf825dc74c7200605a5b758f2d5a3bc47ef3b817bf02e97b24076a83906
+fast-hadamard-transform @ https://github.com/Dao-AILab/fast-hadamard-transform/archive/1cc807efbd6cc001df359822d60bf6052dd66859.tar.gz#sha256=8dc76ada97e109cd36980cd9c26b00ec9445cc601256118bd4e2538b0497e2ca
 fastapi==0.141.1 \
     --hash=sha256:bfb91aa2d334c61cb35ba9a116fc123b3d3df31640b801cf57a7a78ec3f603b3 \
     --hash=sha256:e8822fc40db1e1858054d7a949a888695bc9bdce70139178e33bd2871a453ca1
