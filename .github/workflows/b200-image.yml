@@ -11,6 +11,10 @@ concurrency:
   group: b200-image
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     if: github.event.repository.private == false
@@ -43,6 +47,8 @@ jobs:
           docker cp "$id:/opt/qorerl/build-evidence/." build-evidence/
           docker rm "$id"
           docker inspect "$IMAGE" > build-evidence/image.json
+      - name: Check the interactive entrypoint and SSH after restart
+        run: bash scripts/b200/check_ssh.sh "$IMAGE" | tee build-evidence/ssh.txt
       - name: Publish the checked image
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}

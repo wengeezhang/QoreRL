@@ -20,7 +20,7 @@ uv python install 3.12.13
 export NVTE_FRAMEWORK=pytorch NVTE_CUDA_ARCHS=100 FAST_HADAMARD_TRANSFORM_FORCE_BUILD=TRUE
 # The CUDA devel image has toolkit headers, while cuDNN/NCCL come from pinned wheels.
 # TE otherwise assumes every CUDA dependency is installed under CUDA_HOME.
-export NVTE_BUILD_USE_NVIDIA_WHEELS=1
+export NVTE_BUILD_USE_NVIDIA_WHEELS=1 NVTE_PYTORCH_FORCE_BUILD=TRUE
 export MAX_JOBS=${MAX_JOBS:-4} NVCC_THREADS=${NVCC_THREADS:-2}
 for role in "${roles[@]}"; do
     uv venv --python 3.12.13 --managed-python "$env_root/$role"

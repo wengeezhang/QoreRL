@@ -11,8 +11,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_LINK_MODE=copy \
     HF_HOME=/opt/qorerl/model-cache
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git build-essential python3 python3-venv libnuma1 libsndfile1 \
-    && rm -rf /var/lib/apt/lists/*
+    ca-certificates curl git build-essential python3 python3-venv libnuma1 libsndfile1 openssh-server \
+    && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
 RUN python3 -m venv /opt/bootstrap \
     && /opt/bootstrap/bin/pip install --no-cache-dir uv==0.12.3
 ENV PATH=/opt/bootstrap/bin:${PATH}
@@ -30,9 +30,11 @@ COPY qorerl /opt/QoreRL/qorerl
 COPY scripts/b200 /opt/QoreRL/scripts/b200
 RUN uv pip install --python /opt/qorerl/envs/learner/bin/python --no-deps --no-build-isolation -e . \
     && uv pip install --python /opt/qorerl/envs/rollout/bin/python --no-deps --no-build-isolation -e . \
-    && dpkg-query -W > /opt/qorerl/envs/os-packages.txt
+    && dpkg-query -W > /opt/qorerl/envs/os-packages.txt \
+    && printf '%s\n' "$SOURCE_REVISION" > /opt/QoreRL/.source-revision
 RUN /opt/qorerl/envs/learner/bin/python scripts/b200/experiment.py download
 # This must work without network or a GPU. /workspace mounts cannot hide the model cache.
 RUN --network=none /opt/qorerl/envs/learner/bin/python scripts/b200/check_image.py --role learner \
     && /opt/qorerl/envs/rollout/bin/python scripts/b200/check_image.py --role rollout
-CMD ["bash"]
+EXPOSE 22
+CMD ["bash", "/opt/QoreRL/scripts/b200/start.sh"]

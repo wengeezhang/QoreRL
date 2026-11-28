@@ -27,6 +27,8 @@ def write_json(path, value):
 def source_revision():
     if (REPO / ".git").exists():
         return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
+    if (REPO / ".source-revision").exists():
+        return (REPO / ".source-revision").read_text().strip()
     return os.environ.get("QORERL_SOURCE_REVISION", "unknown")
 
 

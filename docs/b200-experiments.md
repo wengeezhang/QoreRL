@@ -33,14 +33,16 @@ docker build --platform linux/amd64 \
   -f environments/b200/Dockerfile -t qorerl-b200:pilot .
 ```
 
-For Runpod, push this built image to your own registry and select its **image digest** when creating a Pod. Use `sleep infinity` as the Pod's start command, then connect through the provider's terminal/SSH. Building an image is separate from starting paid GPU compute. If already inside the exact CUDA development image, `bash scripts/b200/install.sh /opt/qorerl/envs` installs the two environments; then install this repository into each with `uv pip install --python …/bin/python --no-deps --no-build-isolation -e .`.
+For Runpod, select the published **image digest**, expose **TCP 22**, select a host with a public IP, and supply your SSH public key in `PUBLIC_KEY`. Keep the image's default command (or explicitly use `bash /opt/QoreRL/scripts/b200/start.sh`). It starts an SSH daemon with password login disabled and leaves training to your explicit command. Copy the **SSH over exposed TCP** command from Runpod's Connect panel; use that connection for SCP and visualization tunnels. [Runpod SSH requirements](https://docs.runpod.io/pods/configuration/use-ssh). This image does not include Jupyter or an HTTP terminal. The CPU workflow checks real SSH login and same-container restart; Runpod networking is still untested until deployment. If GHCR marks the new package private, configure a registry read credential or make this public-source image public before renting the GPU.
+
+Building an image is separate from starting paid GPU compute. If already inside the exact CUDA development image, `bash scripts/b200/install.sh /opt/qorerl/envs` installs the two environments; then install this repository into each with `uv pip install --python …/bin/python --no-deps --no-build-isolation -e .`. Fast Hadamard 1.1.0 is built from its hash-pinned upstream release commit because the PyPI source archive omits its C++ sources. Transformer Engine uses headers from the pinned NVIDIA wheels, including cuDNN.
 
 Suggested first-run resources: **1 B200, at least 128 GB host RAM (192 GB or more preferred), 500 GB free writable storage**, and a sufficiently large `/dev/shm` for Ray. A local Docker launch is:
 
 ```bash
 mkdir -p workspace
 docker run --gpus 'device=0' --shm-size=32g --rm -it \
-  -v "$PWD/workspace:/workspace" qorerl-b200:pilot
+  -v "$PWD/workspace:/workspace" qorerl-b200:pilot bash
 ```
 
 The learners retain BF16 parameters, FP32 master parameters and Adam state. A full 1.7B checkpoint can approach **24 GB** before other state; this is an estimate, not a measured artifact size. The suite saves initial/final checkpoints, and SmoothQuant additionally saves before/after accepted changes. Retaining all evidence can consume hundreds of GB. Check `df -h /workspace /dev/shm`; do not delete the evidence needed by acceptance or resume. GPU memory sharing is logical placement, not VRAM partitioning or offload.

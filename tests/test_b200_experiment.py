@@ -63,6 +63,14 @@ def test_refuses_overwrite(suite):
         experiment.prepare(args)
 
 
+def test_source_revision_survives_ssh_environment_filtering(tmp_path, monkeypatch):
+    experiment = load_script("experiment")
+    monkeypatch.setattr(experiment, "REPO", tmp_path)
+    monkeypatch.delenv("QORERL_SOURCE_REVISION", raising=False)
+    (tmp_path / ".source-revision").write_text("a" * 40 + "\n")
+    assert experiment.source_revision() == "a" * 40
+
+
 @pytest.mark.parametrize("gap", [float("nan"), float("inf"), -1])
 def test_rejects_invalid_numerical_budget(suite, gap):
     experiment, args, _, _ = suite

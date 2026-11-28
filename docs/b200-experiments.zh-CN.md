@@ -33,14 +33,16 @@ docker build --platform linux/amd64 \
   -f environments/b200/Dockerfile -t qorerl-b200:pilot .
 ```
 
-使用 Runpod 时，将构建好的镜像推到自己的 registry，创建 Pod 时指定其**镜像 digest**。启动命令可设为 `sleep infinity`，然后通过平台终端或 SSH 连接。构建镜像与启动付费 GPU 是两个步骤。如果已经在对应 CUDA 开发镜像内，可执行 `bash scripts/b200/install.sh /opt/qorerl/envs`，再分别用 `uv pip install --python …/bin/python --no-deps --no-build-isolation -e .` 把仓库装入两个环境。
+使用 Runpod 时，选择已发布的**镜像 digest**，开放 **TCP 22**，选择有公网 IP 的主机，并通过 `PUBLIC_KEY` 提供自己的 SSH 公钥。保留镜像默认启动命令，或显式设置 `bash /opt/QoreRL/scripts/b200/start.sh`。它启动仅允许公钥登录的 SSH 服务，训练由你另行执行命令启动。使用 Runpod Connect 面板中的 **SSH over exposed TCP** 连接，可用于 SCP 和可视化隧道。[Runpod SSH 要求](https://docs.runpod.io/pods/configuration/use-ssh)。镜像不包含 Jupyter 或 HTTP 终端。CPU 工作流会检查真实 SSH 登录及同一容器重启后的连接；Runpod 网络仍需部署后验证。如果 GHCR 将新镜像包设为私有，先配置 registry 读取凭证或将这个公开源码镜像设为公开，再租 GPU。
+
+构建镜像与启动付费 GPU 是两个步骤。如果已经在对应 CUDA 开发镜像内，可执行 `bash scripts/b200/install.sh /opt/qorerl/envs`，再分别用 `uv pip install --python …/bin/python --no-deps --no-build-isolation -e .` 把仓库装入两个环境。Fast Hadamard 1.1.0 使用固定提交和哈希的上游完整源码编译，因为 PyPI 源码包漏掉了 C++ 文件。Transformer Engine 从固定版本的 NVIDIA wheel 中读取 cuDNN 等头文件。
 
 第一轮建议资源：**1 张 B200、至少 128 GB 主机内存（优先 192 GB 以上）、500 GB 可写空闲磁盘**，并给 Ray 足够的 `/dev/shm`。本地 Docker 启动示例：
 
 ```bash
 mkdir -p workspace
 docker run --gpus 'device=0' --shm-size=32g --rm -it \
-  -v "$PWD/workspace:/workspace" qorerl-b200:pilot
+  -v "$PWD/workspace:/workspace" qorerl-b200:pilot bash
 ```
 
 这里训练仍保存 BF16 参数、FP32 master 参数和 Adam 状态。一个 1.7B 完整 checkpoint 仅这些张量就可能接近 **24 GB**，这是估算，尚未实测。脚本只定期保留初始/最终 checkpoint，SmoothQuant 接受候选时还会保存修改前后的 checkpoint；完整证据可能占用数百 GB。运行前检查 `df -h /workspace /dev/shm`，不要删除验收或恢复所需的证据。单卡共置只是调度资源共享，没有切分显存，也没有自动卸载模型。
