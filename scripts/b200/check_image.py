@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import importlib
 import json
+from importlib.metadata import distribution
 from pathlib import Path
 
 from experiment import MODEL, REVISION
@@ -14,7 +15,19 @@ def check(role):
     if verify(role, require_gpu=False):
         raise RuntimeError("Installed environment differs from the lock")
     imports = {}
-    modules = {"transformer_engine.pytorch": (), "transformer_engine_torch": ()}
+    # TE registers transformer_engine_torch through its own loader. Without a
+    # driver, that loader may stop before registration; a direct import would
+    # then incorrectly report a missing installation. Check the built artifact
+    # separately and use the supported frontend to exercise the loader.
+    extension = distribution("transformer-engine-torch")
+    binaries = [
+        extension.locate_file(path)
+        for path in extension.files or ()
+        if path.name.startswith("transformer_engine_torch") and path.suffix == ".so"
+    ]
+    if len(binaries) != 1 or not binaries[0].is_file() or not binaries[0].stat().st_size:
+        raise RuntimeError("Expected one compiled Transformer Engine PyTorch extension")
+    modules = {"transformer_engine.pytorch": ("Linear", "MXFP8Quantizer")}
     modules.update(
         {"megatron.bridge": ("AutoBridge",), "megatron.core": ()}
         if role == "learner"
@@ -70,6 +83,7 @@ def check(role):
         "offline_tokenizer_config": "passed",
         "weights": files,
         "imports": imports,
+        "compiled_extension": {"path": str(binaries[0]), "bytes": binaries[0].stat().st_size},
     }
     destination = Path("/opt/qorerl/build-evidence")
     destination.mkdir(exist_ok=True)
