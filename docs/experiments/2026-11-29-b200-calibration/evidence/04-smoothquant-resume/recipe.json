@@ -1,0 +1,22 @@
+{
+  "schema": 2,
+  "name": "mxfp8-smoothquant-mlp-down-v1",
+  "scope": "mlp.down_proj",
+  "layers": [
+    7,
+    15,
+    20,
+    25
+  ],
+  "hadamard_block_size": null,
+  "seed": 0,
+  "transform": "smoothquant-input-channel-v1",
+  "quantization": "e4m3-e8m0-block32",
+  "allow_layer_expansion": true,
+  "smoothquant_layers": [
+    7,
+    15,
+    20
+  ],
+  "identity": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07"
+}

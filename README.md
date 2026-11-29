@@ -21,7 +21,9 @@ Recipe Insights makes each recipe's costs and numerical effects visible, layer b
 
 <img src="docs/assets/recipe-insights-demo.png" alt="Recipe Insights interface preview with explicitly synthetic data: paired per-layer operator latency and output error, observed-layer coverage, and sample provenance. Not measured training results." width="1440">
 
-*Interface preview with synthetic data. Native GPU measurements and training benefits remain unvalidated.*
+*Interface preview with synthetic data; the measured calibration report is linked below.*
+
+**Measured GPU evidence:** [B200 SmoothQuant calibration](docs/experiments/2026-11-29-b200-calibration/README.md) includes three real candidate comparisons and `inspect` data. All candidates worsened logits error and were rejected; BF16 cross-engine acceptance remains unresolved.
 
 ## Recipe catalog and roadmap
 

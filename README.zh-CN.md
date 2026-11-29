@@ -21,7 +21,9 @@ Recipe Insights 逐层展示每种方案的开销和数值效果。启用探针�
 
 <img src="docs/assets/recipe-insights-demo.png" alt="Recipe Insights 界面预览，使用合成数据展示逐层算子耗时、输出误差、观测覆盖范围和样本来源。" width="1440">
 
-*此图使用合成数据演示界面。原生 GPU 数据及训练收益仍待验证。*
+*此图使用合成数据演示界面；真实校准报告见下方链接。*
+
+**真实 GPU 记录：** [B200 上的 SmoothQuant 校准](docs/experiments/2026-11-29-b200-calibration/README.zh-CN.md)已提供三次真实候选对比与 `inspect` 数据。三次候选均无收益并被拒绝；BF16 跨引擎验收仍未通过。
 
 ## Recipe 目录与路线图
 

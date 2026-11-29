@@ -1,0 +1,28 @@
+{
+  "identity": "6-24-2",
+  "position": 0,
+  "token": 16,
+  "learner_token_logit": 41.0,
+  "rollout_token_logit": 41.75,
+  "learner_logsumexp": 43.81196975708008,
+  "rollout_logsumexp": 43.451416015625,
+  "token_logit_delta": -0.75,
+  "normalizer_delta": 0.3605537414550781,
+  "logprob_delta": -1.1105537414550781,
+  "logits_relative_l2": 0.029861610382795334,
+  "logits_max_abs": 0.75,
+  "learner_top_tokens": [
+    22,
+    16,
+    23,
+    21,
+    17
+  ],
+  "rollout_top_tokens": [
+    22,
+    16,
+    23,
+    21,
+    17
+  ]
+}

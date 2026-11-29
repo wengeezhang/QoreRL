@@ -1,0 +1,4 @@
+{"policy": {"weight_version": 0, "recipe_id": "bf16-baseline-v1"}, "acknowledged": [{"weight_version": 0, "recipe_id": "bf16-baseline-v1"}]}
+{"policy": {"weight_version": 1, "recipe_id": "bf16-baseline-v1"}, "acknowledged": [{"weight_version": 1, "recipe_id": "bf16-baseline-v1"}]}
+{"policy": {"weight_version": 2, "recipe_id": "bf16-baseline-v1"}, "acknowledged": [{"weight_version": 2, "recipe_id": "bf16-baseline-v1"}]}
+{"policy": {"weight_version": 3, "recipe_id": "bf16-baseline-v1"}, "acknowledged": [{"weight_version": 3, "recipe_id": "bf16-baseline-v1"}]}

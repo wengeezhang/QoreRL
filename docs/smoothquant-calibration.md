@@ -13,6 +13,12 @@ Two evaluation scopes share the same review and publication workflow:
 | `local` (default) | Captured under the active recipe | Each projection compared with its own local BF16 output; a diagnostic tool |
 | `model_logits` (opt-in) | Captured during full-model BF16 replay | The complete fitted combination compared with the current recipe, both against full-model BF16 logits |
 
+## Native B200 evidence
+
+On 2026-11-29, Qwen3-1.7B completed ten native batches across a checkpoint resume, seven optimizer updates, and three full-model calibration windows. Candidate logits error increased by 0.84%, 5.16% and 29.62%; all three groups were rejected and the current recipe was retained. The BF16 cross-engine numerical gate still fails, and application of nontrivial replacement factors remains unvalidated. Native execution is not evidence of a benefit.
+
+[Configuration, measured charts and inspect commands](experiments/2026-11-29-b200-calibration/README.md). The workflow examples below remain CPU demonstrations, separate from this native evidence.
+
 ## 1. The complete path
 
 ```mermaid

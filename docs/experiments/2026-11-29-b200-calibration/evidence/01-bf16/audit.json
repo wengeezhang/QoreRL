@@ -1,0 +1,154 @@
+{
+  "schema": 1,
+  "scope": "native_smoke_acceptance",
+  "result": "failed",
+  "run": "/workspace/results/b200-calibration-diagnostic-20261129/01-bf16/run",
+  "checks": [
+    {
+      "name": "native_execution",
+      "status": "pass",
+      "detail": "Requires native backends and an execution summary; CPU fixtures cannot pass."
+    },
+    {
+      "name": "completed",
+      "status": "pass",
+      "detail": "Run status: completed."
+    },
+    {
+      "name": "incident",
+      "status": "pass",
+      "detail": "An incident.json means this segment stopped on an error."
+    },
+    {
+      "name": "placement",
+      "status": "pass",
+      "detail": "Worker node and assigned GPU IDs must match the requested placement."
+    },
+    {
+      "name": "environment_and_allocator_peaks",
+      "status": "pass",
+      "detail": "Need CUDA/device/package and allocator-peak evidence from both executing engines. Separate process peaks must not be summed into a simultaneous device peak."
+    },
+    {
+      "name": "finite_training_metrics",
+      "status": "pass",
+      "detail": "Need loss, gradients, actual update counts and same-snapshot mean/max log-prob gaps."
+    },
+    {
+      "name": "optimizer_updates",
+      "status": "pass",
+      "detail": "2 updates in this segment; require 2 with consistent counters."
+    },
+    {
+      "name": "same_snapshot_logprob_gap",
+      "status": "fail",
+      "detail": "Maximum absolute token log-prob gap: 0.6161676049232483; user-selected bound: 0.1. No universal default tolerance."
+    },
+    {
+      "name": "publication_acknowledgments",
+      "status": "pass",
+      "detail": "Every recorded publication requires matching acknowledgments from all replicas."
+    },
+    {
+      "name": "sampling_after_publication",
+      "status": "pass",
+      "detail": "Each batch must use the last acknowledged preceding policy and finite per-token log-probs; batch steps must be complete. This does not independently verify loaded tensor contents."
+    },
+    {
+      "name": "checkpoint_contents",
+      "status": "pass",
+      "detail": "173 model tensors changed; 2 actual updates; optimizer state present. This is not a resumed-vs-uninterrupted equivalence test."
+    },
+    {
+      "name": "complete_readable_artifacts",
+      "status": "pass",
+      "detail": "All available artifacts parsed within the validation read budget."
+    }
+  ],
+  "environment": [
+    {
+      "pid": 2724,
+      "python": "3.12.13",
+      "platform": "Linux-6.8.0-138-generic-x86_64-with-glibc2.39",
+      "packages": {
+        "torch": "2.13.0",
+        "ray": "2.49.2",
+        "transformers": "5.12.1",
+        "transformer_engine": "2.18.0",
+        "megatron-core": "0.19.2",
+        "megatron-bridge": "0.6.2",
+        "vllm": null
+      },
+      "cuda_build": "13.0",
+      "cuda_available": true,
+      "numerical_environment": {
+        "VLLM_BATCH_INVARIANT": null,
+        "NVTE_FLASH_ATTN": "1",
+        "NVTE_FUSED_ATTN": "1",
+        "NVTE_UNFUSED_ATTN": "1"
+      },
+      "devices": [
+        {
+          "index": 0,
+          "name": "NVIDIA B200",
+          "capability": [
+            10,
+            0
+          ],
+          "total_bytes": 191495471104,
+          "allocated_bytes": 24196302848,
+          "reserved_bytes": 42800775168,
+          "peak_allocated_bytes": 41406671872,
+          "peak_reserved_bytes": 42800775168
+        }
+      ],
+      "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+    },
+    {
+      "pid": 3075,
+      "python": "3.12.13",
+      "platform": "Linux-6.8.0-138-generic-x86_64-with-glibc2.39",
+      "packages": {
+        "torch": "2.13.0",
+        "ray": "2.49.2",
+        "transformers": "5.19.0",
+        "transformer_engine": "2.18.0",
+        "megatron-core": null,
+        "megatron-bridge": null,
+        "vllm": "0.32.0"
+      },
+      "cuda_build": "13.0",
+      "cuda_available": true,
+      "numerical_environment": {
+        "VLLM_BATCH_INVARIANT": "1",
+        "NVTE_FLASH_ATTN": null,
+        "NVTE_FUSED_ATTN": null,
+        "NVTE_UNFUSED_ATTN": null
+      },
+      "devices": [
+        {
+          "index": 0,
+          "name": "NVIDIA B200",
+          "capability": [
+            10,
+            0
+          ],
+          "total_bytes": 191495471104,
+          "allocated_bytes": 37187244544,
+          "reserved_bytes": 39638269952,
+          "peak_allocated_bytes": 38432956928,
+          "peak_reserved_bytes": 39638269952
+        }
+      ],
+      "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+    }
+  ],
+  "not_assessed": [
+    "Resumed-vs-uninterrupted optimizer and output equivalence",
+    "Injected publication failure and fail-closed serving",
+    "Simultaneous device-wide peak memory and non-PyTorch allocations",
+    "Gradient normalization across workloads; independent post-refit weight/output checks",
+    "Held-out task quality, multiple seeds and end-to-end cost benefit"
+  ],
+  "interpretation": "Passing this smoke audit is not full GPU validation or evidence that SmoothQuant improves RL."
+}

@@ -1,0 +1,25 @@
+{
+  "scope": "nvidia-smi device sample, 2-second interval; excludes time before monitor start",
+  "first_sample": {
+    "timestamp": "2026/11/29 09:23:58.149",
+    " index": " 0",
+    " memory.used [MiB]": " 50506 MiB",
+    " utilization.gpu [%]": " 0 %",
+    " power.draw [W]": " 241.75 W"
+  },
+  "last_sample": {
+    "timestamp": "2026/11/29 09:51:47.003",
+    " index": " 0",
+    " memory.used [MiB]": " 0 MiB",
+    " utilization.gpu [%]": " 0 %",
+    " power.draw [W]": " 189.91 W"
+  },
+  "peak_sample": {
+    "timestamp": "2026/11/29 09:41:56.645",
+    " index": " 0",
+    " memory.used [MiB]": " 80938 MiB",
+    " utilization.gpu [%]": " 4 %",
+    " power.draw [W]": " 243.01 W"
+  },
+  "samples": 835
+}
