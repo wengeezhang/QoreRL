@@ -4,19 +4,21 @@
 
 This is the first **native integration and numerical smoke experiment**, not a speedup or convergence benchmark. Run BF16 → direct MXFP8 → dynamic SmoothQuant on one B200. Each stage starts independently from the same pinned base checkpoint; the previous stage's trained weights are not reused. The scripts stop at a failed or incomplete acceptance gate.
 
-**Preparation status:** The Linux amd64 image has passed CPU construction and checks: both pinned environments, CUDA extension compilation, offline Qwen3-1.7B config/tokenizer/weight access, SSH login and same-container restart. Native imports that need the NVIDIA driver, backend execution, GPU memory fit and the BF16/MXFP8/SmoothQuant experiments remain pending on B200. No GPU was rented for this preparation.
+**GPU status (2026-11-29):** The first single-B200 BF16 pilot completed 10 batches and 2 optimizer updates, with a sampled peak of 79.60 GiB and 316.01 seconds of driver runtime. Both preflights and checkpoint checks passed, but same-snapshot token log-probability agreement failed (maximum 1.3100 versus the predeclared 0.1 bound). MXFP8 and SmoothQuant were not started. [Results, fixes and exact source](experiments/2026-11-29-b200-bf16-pilot/README.md).
 
 ## 1. Build the environment on CPU before renting the GPU
 
-### Checked image for the first pilot
+### Checked base image and required source fixes
 
-[CPU build and checks passed](https://github.com/wengeezhang/QoreRL/actions/runs/46169688794) for source revision `fafc6f0650498d539c103de2412b5e3c9c9fac42`. Use this immutable image reference in Runpod:
+[CPU build and checks passed](https://github.com/wengeezhang/QoreRL/actions/runs/46169688794) for source revision `fafc6f0650498d539c103de2412b5e3c9c9fac42`. The pilot used this immutable base image, then applied the source fixes below:
 
 ```text
 ghcr.io/wengeezhang/qorerl-b200@sha256:1efb6181ccd2e7e697d11fd78362d3ceb41523be3d2ddf5034da0245e8cf3a2a
 ```
 
-Anonymous registry access was verified. The image is **14.7 GiB compressed / 28.2 GiB unpacked**, including the pinned Qwen3-1.7B snapshot. Pulling/unpacking and model initialization still take time at Pod startup; dependency installation and CUDA extension compilation have already been done. [Retained CPU evidence](experiments/b200-cpu-image.json) records the image, source and model identities, lock hashes, weight shard hashes and exact import-check results. vLLM's entrypoints imported successfully; TE and Megatron imports remain pending because the CPU runner has no `libcuda.so.1`. GPU preflight must pass before training.
+Anonymous registry access was verified. The image is **14.7 GiB compressed / 28.2 GiB unpacked**, including the pinned Qwen3-1.7B snapshot. Pulling/unpacking and model initialization still take time at Pod startup; dependency installation and CUDA extension compilation have already been done. [Retained CPU evidence](experiments/b200-cpu-image.json) records the image, source and model identities, lock hashes, weight shard hashes and exact import-check results. The CPU report records TE/Megatron imports as pending because that runner had no `libcuda.so.1`; both backends subsequently executed in the B200 pilot. GPU preflight must still pass for each deployment.
+
+**The original image alone lacks four startup fixes.** Rebuild from source `682547a708784a3e01dd811878e49eed95011206` or later, or overlay that complete source archive under `/opt/QoreRL` and update `.source-revision`, as the [recorded pilot](experiments/2026-11-29-b200-bf16-pilot/README.md#reproduce-the-tested-source-and-commands) did. Do not repeat the old image unchanged.
 
 Start with the **10-batch BF16 pilot in sections 2–3**. Its measured initialization and batch times determine whether to continue with the full three-stage suite.
 
@@ -59,7 +61,7 @@ docker run --gpus 'device=0' --shm-size=32g --rm -it \
   -v "$PWD/workspace:/workspace" qorerl-b200:pilot bash
 ```
 
-The learners retain BF16 parameters, FP32 master parameters and Adam state. A full 1.7B checkpoint can approach **24 GB** before other state; this is an estimate, not a measured artifact size. The suite saves initial/final checkpoints, and SmoothQuant additionally saves before/after accepted changes. Retaining all evidence can consume hundreds of GB. Check `df -h /workspace /dev/shm`; do not delete the evidence needed by acceptance or resume. GPU memory sharing is logical placement, not VRAM partitioning or offload.
+The learners retain BF16 parameters, FP32 master parameters and Adam state. The BF16 pilot measured **10.324 GB initially and 24.088 GB after two optimizer updates** for a 1.7B checkpoint (decimal units). The suite saves initial/final checkpoints, and SmoothQuant additionally saves before/after accepted changes. Retaining all evidence can consume hundreds of GB. Check `df -h /workspace /dev/shm`; do not delete the evidence needed by acceptance or resume. GPU memory sharing is logical placement, not VRAM partitioning or offload.
 
 ## 2. Pin the model and prepare the three stages
 

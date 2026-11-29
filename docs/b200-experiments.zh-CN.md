@@ -4,19 +4,21 @@
 
 第一轮验证的是**原生链路能否运行，以及数值行为是否符合预期**。顺序为 BF16 → 直接 MXFP8 → 动态 SmoothQuant，每组独立从同一个固定版本的 base model 开始，不继承上一组训练后的权重。前一组验收失败或证据不足，脚本就停止。
 
-**当前状态：**Linux amd64 镜像已通过 CPU 构建与检查：两套固定依赖环境、CUDA 扩展编译、Qwen3-1.7B 配置/tokenizer/权重离线读取、SSH 登录及同一容器重启均通过。需要 NVIDIA 驱动的原生模块导入、后端实际执行、显存共存以及 BF16/MXFP8/SmoothQuant 实验仍待 B200 验证。本次准备没有租用 GPU。
+**GPU 状态（2026-11-29）：**首次单卡 B200 BF16 试跑完成 10 批、2 次真实优化器更新，设备显存采样峰值 79.60 GiB，driver 运行 316.01 秒。两端 preflight 和 checkpoint 检查通过，但同快照 token log-prob 一致性失败（最大差 1.3100，预设阈值 0.1）。未继续运行 MXFP8 和 SmoothQuant。[实测结果、修复与源码版本](experiments/2026-11-29-b200-bf16-pilot/README.zh-CN.md)。
 
 ## 1. 先在 CPU 上构建，再租 GPU
 
-### 首次试跑可用的已检查镜像
+### 已检查的基础镜像及必需的源码修复
 
-代码版本 `fafc6f0650498d539c103de2412b5e3c9c9fac42` 已[通过 CPU 构建与检查](https://github.com/wengeezhang/QoreRL/actions/runs/46169688794)。在 Runpod 中使用这个固定镜像地址：
+代码版本 `fafc6f0650498d539c103de2412b5e3c9c9fac42` 已[通过 CPU 构建与检查](https://github.com/wengeezhang/QoreRL/actions/runs/46169688794)。本轮使用以下固定基础镜像，然后应用下述源码修复：
 
 ```text
 ghcr.io/wengeezhang/qorerl-b200@sha256:1efb6181ccd2e7e697d11fd78362d3ceb41523be3d2ddf5034da0245e8cf3a2a
 ```
 
-已验证 registry 可匿名访问。镜像**压缩后约 14.7 GiB，解包后约 28.2 GiB**，包含固定版本的 Qwen3-1.7B 快照。Pod 启动时仍需要拉取、解包和初始化模型；依赖安装及 CUDA 扩展编译已提前完成。[保留的 CPU 验收记录](experiments/b200-cpu-image.json) 包含镜像、源码、模型身份，依赖锁及权重分片哈希，以及实际导入检查结果。vLLM 入口导入成功；TE 和 Megatron 因 CPU runner 没有 `libcuda.so.1`，导入仍待 GPU 验证。开始训练前必须通过 GPU preflight。
+已验证 registry 可匿名访问。镜像**压缩后约 14.7 GiB，解包后约 28.2 GiB**，包含固定版本的 Qwen3-1.7B 快照。Pod 启动时仍需要拉取、解包和初始化模型；依赖安装及 CUDA 扩展编译已提前完成。[保留的 CPU 验收记录](experiments/b200-cpu-image.json) 包含镜像、源码、模型身份，依赖锁及权重分片哈希，以及实际导入检查结果。CPU 记录中 TE 和 Megatron 因 runner 没有 `libcuda.so.1` 而标记待验证；随后两种后端已在 B200 试跑中实际执行。每次部署开始训练前仍必须通过 GPU preflight。
+
+**原镜像缺少本轮发现的四个启动修复。**请从 `682547a708784a3e01dd811878e49eed95011206` 或更新源码重建，或像[本轮试跑](experiments/2026-11-29-b200-bf16-pilot/README.zh-CN.md)一样覆盖完整源码归档到 `/opt/QoreRL`，并同步 `.source-revision`；不要原样重试旧镜像。
 
 先执行**第 2–3 节的 10 批 BF16 试跑**，用实际初始化和逐批耗时决定后续完整三组实验的预算。
 
@@ -59,7 +61,7 @@ docker run --gpus 'device=0' --shm-size=32g --rm -it \
   -v "$PWD/workspace:/workspace" qorerl-b200:pilot bash
 ```
 
-这里训练仍保存 BF16 参数、FP32 master 参数和 Adam 状态。一个 1.7B 完整 checkpoint 仅这些张量就可能接近 **24 GB**，这是估算，尚未实测。脚本只定期保留初始/最终 checkpoint，SmoothQuant 接受候选时还会保存修改前后的 checkpoint；完整证据可能占用数百 GB。运行前检查 `df -h /workspace /dev/shm`，不要删除验收或恢复所需的证据。单卡共置只是调度资源共享，没有切分显存，也没有自动卸载模型。
+这里训练仍保存 BF16 参数、FP32 master 参数和 Adam 状态。本轮 1.7B BF16 checkpoint 实测为：**初始 10.324 GB，完成两次优化器更新后 24.088 GB**（十进制）。脚本只定期保留初始/最终 checkpoint，SmoothQuant 接受候选时还会保存修改前后的 checkpoint；完整证据可能占用数百 GB。运行前检查 `df -h /workspace /dev/shm`，不要删除验收或恢复所需的证据。单卡共置只是调度资源共享，没有切分显存，也没有自动卸载模型。
 
 ## 2. 下载固定模型，生成三组配置
 

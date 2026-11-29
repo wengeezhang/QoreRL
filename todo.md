@@ -4,17 +4,20 @@ The checkboxes track implementation. Native GPU validation and evidence of a ben
 
 ## P0 · Validate the native BF16 baseline
 
-- [x] Add GPU environment preflight and a separate JSON/Markdown smoke audit for real updates, checkpoint tensor changes, publication acknowledgments and sampled-token log-prob gaps. Record executing-process versions and allocator peaks. Local tests cover acceptance logic; native execution, recovery and task quality remain unvalidated. [Runbook](docs/gpu-validation.md)
+- [x] Add GPU environment preflight and a separate JSON/Markdown smoke audit for real updates, checkpoint tensor changes, publication acknowledgments and sampled-token log-prob gaps. Record executing-process versions and allocator peaks. Local tests cover acceptance logic. Native BF16 execution was observed on 2026-11-29; numerical acceptance failed, while recovery and task quality remain unvalidated. [Runbook](docs/gpu-validation.md)
 
-- [x] Add explicit separate/collocated Ray placement, serialized collocated startup, a configurable vLLM memory budget, and placement changes on checkpoint resume. CPU workflow and logical-GPU scheduling tests cover the control path; CUDA coexistence remains unvalidated.
-- [ ] Run Megatron and vLLM on one NVIDIA host, using separate GPUs or single-GPU collocation. Measure both processes' peak memory after optimizer updates, weight refits and calibration. Record the GPU, CUDA, PyTorch, Transformer Engine (TE), Bridge, Megatron Core and vLLM versions, and the exact commands.
-- [ ] Score the same token sequences on both engines at the same snapshot. Check for non-finite log probabilities and inspect the tails of the differences. Measure policy changes due to an optimizer update separately.
-- [ ] Complete at least two real optimizer updates and refits with nonzero within-group advantages. Check that weight contents change, every target receives its update, and inference uses the new weights.
+- [x] Add explicit separate/collocated Ray placement, serialized collocated startup, a configurable vLLM memory budget, and placement changes on checkpoint resume. CPU workflow and logical-GPU scheduling tests cover the control path. The 2026-11-29 B200 BF16 pilot also exercised CUDA coexistence; other workloads remain unvalidated.
+- [x] Run the single-B200 BF16 pilot: 10 batches, 2 actual optimizer updates, both executing-process allocator peaks, sampled device peak, fixed environments and commands. [Evidence](docs/experiments/2026-11-29-b200-bf16-pilot/README.md). Calibration and low-precision measurements remain pending in P1.
+- [ ] Resolve the observed BF16 same-snapshot token log-probability discrepancy before MXFP8: the B200 pilot reached a maximum absolute gap of 1.3100 against the predeclared 0.1 bound. Replay offending saved tokens, inspect per-token tails and compare initial weights separately from optimizer-induced changes. Do not silently widen the gate.
+- [x] Complete two real BF16 optimizer updates and refits with nonzero within-group advantages; checkpoint comparison found 173 changed model tensors and all publications were acknowledged.
+- [ ] Independently read back rollout weight contents and verify resumed-versus-uninterrupted outputs on GPU; protocol acknowledgments alone do not prove these properties.
+- [ ] Profile and reduce CPU weight publication overhead (19.157 seconds per batch in the pilot) while retaining portable isolated-environment transport and publication identity checks.
+- [ ] Prepare a validation workload with enough nonzero within-group advantages: 8/10 pilot batches skipped optimization. SmoothQuant refresh intervals count actual optimizer updates, not batch versions.
 - [ ] Check loss and gradient normalization with EOS, length truncation, variable-length samples and different microbatch sizes.
 - [ ] Interrupt and resume training, then inject a publication failure. Verify optimizer, progress and version recovery, and that a partially updated replica stops serving. Measure reproducibility on GPU.
-- [ ] Publish a validation report. Record a completed native run as `native_gpu_executed`. Review the numerical and recovery checks separately before marking the baseline validated.
+- [x] Publish the [B200 pilot report](docs/experiments/2026-11-29-b200-bf16-pilot/README.md) with `native_gpu_executed: true` and `native_gpu_acceptance: failed`. Numerical agreement and recovery remain separate, outstanding gates.
 
-The [execution guide](docs/ray-grpo.md) gives the entry points and acceptance criteria. The native GPU run is pending.
+The [execution guide](docs/ray-grpo.md) gives the entry points and acceptance criteria. The first BF16 GPU run completed; its numerical acceptance gate failed. Low-precision GPU runs remain pending.
 
 ## P1 · Validate the first native low-precision recipe
 

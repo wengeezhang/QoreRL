@@ -1,0 +1,561 @@
+{
+  "schema": 1,
+  "date": "2026-11-29",
+  "scope": "single-B200 BF16 integration pilot; not convergence or low-precision validation",
+  "native_gpu_executed": true,
+  "native_gpu_acceptance": "failed",
+  "base_image": "ghcr.io/wengeezhang/qorerl-b200@sha256:1efb6181ccd2e7e697d11fd78362d3ceb41523be3d2ddf5034da0245e8cf3a2a",
+  "base_image_source": "fafc6f0650498d539c103de2412b5e3c9c9fac42",
+  "source_overlay": "682547a708784a3e01dd811878e49eed95011206",
+  "model": "Qwen/Qwen3-1.7B",
+  "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "lock_sha256": {
+    "learner": "dcfe6a95451203576f8823a83175b72041cdadf901615eda31912a8c10b17b3a",
+    "rollout": "c99344232f0082a5355888f4ffd6cbf11737a06bf0af4527251d3e8c70d95014"
+  },
+  "config": {
+    "learner_backend": "megatron",
+    "rollout_backend": "vllm",
+    "model": "Qwen/Qwen3-1.7B",
+    "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "seed": 42,
+    "steps": 10,
+    "prompts_per_step": 4,
+    "group_size": 4,
+    "micro_batch_size": 1,
+    "update_epochs": 1,
+    "learning_rate": 1e-06,
+    "clip_epsilon": 0.2,
+    "max_grad_norm": 1.0,
+    "max_new_tokens": 64,
+    "max_model_len": 512,
+    "rollout_workers": 1,
+    "worker_placement": "collocate",
+    "gpu_memory_utilization": 0.2,
+    "checkpoint_every": 10,
+    "rpc_timeout": 1800,
+    "recipe_id": "bf16-baseline-v1",
+    "recipe_options": {},
+    "recipe_observation": {},
+    "recipe_calibration": {},
+    "learner_runtime_env": {
+      "py_executable": "/opt/qorerl/envs/learner/bin/python",
+      "env_vars": {
+        "PATH": "/opt/qorerl/envs/learner/bin:/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      }
+    },
+    "rollout_runtime_env": {
+      "py_executable": "/opt/qorerl/envs/rollout/bin/python",
+      "env_vars": {
+        "PATH": "/opt/qorerl/envs/rollout/bin:/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      }
+    }
+  },
+  "run_status": "completed",
+  "batches": 10,
+  "optimizer_updates": 2,
+  "zero_advantage_batches": 8,
+  "timing": {
+    "pod_request_to_ssh_seconds": 329,
+    "jit_cache_warm": true,
+    "driver_summary_seconds": 316.0135866999626,
+    "train_command_seconds": 327.6977355480194,
+    "audit_seconds": 36.85772490501404,
+    "batch_loop_seconds": 202.67983901384287,
+    "initialization_checkpoint_and_other_seconds": 113.33374768611975,
+    "rollout_seconds": {
+      "sum": 2.1091995218303055,
+      "mean": 0.21091995218303056,
+      "median": 0.19437885750085115,
+      "min": 0.1422867049695924,
+      "max": 0.4090603629592806
+    },
+    "train_seconds": {
+      "sum": 9.000668336870149,
+      "mean": 0.9000668336870149,
+      "median": 0.5949846999719739,
+      "min": 0.5721305499318987,
+      "max": 2.0009968489175662
+    },
+    "sync_seconds": {
+      "sum": 191.5699711551424,
+      "mean": 19.15699711551424,
+      "median": 19.186624873487744,
+      "min": 18.848830710048787,
+      "max": 19.35439354996197
+    }
+  },
+  "memory": {
+    "device_sampled_peak_mib": 81508.0,
+    "device_sampled_peak_gib": 79.59765625,
+    "sampling_interval_seconds": 2,
+    "sample_count": 164,
+    "note": "Device sampling can miss short peaks. Per-process allocator peaks must not be summed as a simultaneous device peak."
+  },
+  "hardware": {
+    "gpu": "NVIDIA B200",
+    "compute_capability": [
+      10,
+      0
+    ],
+    "driver": "595.112.07",
+    "nvidia_smi_total_mib": 183359,
+    "allocated_vcpus": 28,
+    "allocated_host_memory_gb": 283
+  },
+  "environments": [
+    {
+      "role": "learner",
+      "python": "3.12.13",
+      "packages": {
+        "torch": "2.13.0",
+        "ray": "2.49.2",
+        "transformers": "5.12.1",
+        "transformer_engine": "2.18.0",
+        "megatron-core": "0.19.2",
+        "megatron-bridge": "0.6.2",
+        "vllm": null
+      },
+      "cuda_build": "13.0",
+      "cuda_available": true,
+      "devices": [
+        {
+          "index": 0,
+          "name": "NVIDIA B200",
+          "capability": [
+            10,
+            0
+          ],
+          "total_bytes": 191495471104,
+          "allocated_bytes": 31075932672,
+          "reserved_bytes": 42578477056,
+          "peak_allocated_bytes": 41400979968,
+          "peak_reserved_bytes": 42578477056
+        }
+      ],
+      "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+    },
+    {
+      "role": "rollout",
+      "python": "3.12.13",
+      "packages": {
+        "torch": "2.13.0",
+        "ray": "2.49.2",
+        "transformers": "5.19.0",
+        "transformer_engine": "2.18.0",
+        "megatron-core": null,
+        "megatron-bridge": null,
+        "vllm": "0.32.0"
+      },
+      "cuda_build": "13.0",
+      "cuda_available": true,
+      "devices": [
+        {
+          "index": 0,
+          "name": "NVIDIA B200",
+          "capability": [
+            10,
+            0
+          ],
+          "total_bytes": 191495471104,
+          "allocated_bytes": 38067926016,
+          "reserved_bytes": 40481325056,
+          "peak_allocated_bytes": 39313638400,
+          "peak_reserved_bytes": 40481325056
+        }
+      ],
+      "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+    }
+  ],
+  "preflight": {
+    "learner": "passed",
+    "rollout": "passed"
+  },
+  "audit": {
+    "schema": 1,
+    "scope": "native_smoke_acceptance",
+    "result": "failed",
+    "run": "/workspace/results/b200-1p7b-20261129-005/01-bf16/run",
+    "checks": [
+      {
+        "name": "native_execution",
+        "status": "pass",
+        "detail": "Requires native backends and an execution summary; CPU fixtures cannot pass."
+      },
+      {
+        "name": "completed",
+        "status": "pass",
+        "detail": "Run status: completed."
+      },
+      {
+        "name": "incident",
+        "status": "pass",
+        "detail": "An incident.json means this segment stopped on an error."
+      },
+      {
+        "name": "placement",
+        "status": "pass",
+        "detail": "Worker node and assigned GPU IDs must match the requested placement."
+      },
+      {
+        "name": "environment_and_allocator_peaks",
+        "status": "pass",
+        "detail": "Need CUDA/device/package and allocator-peak evidence from both executing engines. Separate process peaks must not be summed into a simultaneous device peak."
+      },
+      {
+        "name": "finite_training_metrics",
+        "status": "pass",
+        "detail": "Need loss, gradients, actual update counts and same-snapshot mean/max log-prob gaps."
+      },
+      {
+        "name": "optimizer_updates",
+        "status": "pass",
+        "detail": "2 updates in this segment; require 2 with consistent counters."
+      },
+      {
+        "name": "same_snapshot_logprob_gap",
+        "status": "fail",
+        "detail": "Maximum absolute token log-prob gap: 1.3100380897521973; user-selected bound: 0.1. No universal default tolerance."
+      },
+      {
+        "name": "publication_acknowledgments",
+        "status": "pass",
+        "detail": "Every recorded publication requires matching acknowledgments from all replicas."
+      },
+      {
+        "name": "sampling_after_publication",
+        "status": "pass",
+        "detail": "Each batch must use the last acknowledged preceding policy and finite per-token log-probs; batch steps must be complete. This does not independently verify loaded tensor contents."
+      },
+      {
+        "name": "checkpoint_contents",
+        "status": "pass",
+        "detail": "173 model tensors changed; 2 actual updates; optimizer state present. This is not a resumed-vs-uninterrupted equivalence test."
+      },
+      {
+        "name": "complete_readable_artifacts",
+        "status": "pass",
+        "detail": "All available artifacts parsed within the validation read budget."
+      }
+    ],
+    "environment": [
+      {
+        "pid": 7134,
+        "python": "3.12.13",
+        "platform": "Linux-6.8.0-138-generic-x86_64-with-glibc2.39",
+        "packages": {
+          "torch": "2.13.0",
+          "ray": "2.49.2",
+          "transformers": "5.12.1",
+          "transformer_engine": "2.18.0",
+          "megatron-core": "0.19.2",
+          "megatron-bridge": "0.6.2",
+          "vllm": null
+        },
+        "cuda_build": "13.0",
+        "cuda_available": true,
+        "devices": [
+          {
+            "index": 0,
+            "name": "NVIDIA B200",
+            "capability": [
+              10,
+              0
+            ],
+            "total_bytes": 191495471104,
+            "allocated_bytes": 31075932672,
+            "reserved_bytes": 42578477056,
+            "peak_allocated_bytes": 41400979968,
+            "peak_reserved_bytes": 42578477056
+          }
+        ],
+        "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+      },
+      {
+        "pid": 7473,
+        "python": "3.12.13",
+        "platform": "Linux-6.8.0-138-generic-x86_64-with-glibc2.39",
+        "packages": {
+          "torch": "2.13.0",
+          "ray": "2.49.2",
+          "transformers": "5.19.0",
+          "transformer_engine": "2.18.0",
+          "megatron-core": null,
+          "megatron-bridge": null,
+          "vllm": "0.32.0"
+        },
+        "cuda_build": "13.0",
+        "cuda_available": true,
+        "devices": [
+          {
+            "index": 0,
+            "name": "NVIDIA B200",
+            "capability": [
+              10,
+              0
+            ],
+            "total_bytes": 191495471104,
+            "allocated_bytes": 38067926016,
+            "reserved_bytes": 40481325056,
+            "peak_allocated_bytes": 39313638400,
+            "peak_reserved_bytes": 40481325056
+          }
+        ],
+        "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+      }
+    ],
+    "not_assessed": [
+      "Resumed-vs-uninterrupted optimizer and output equivalence",
+      "Injected publication failure and fail-closed serving",
+      "Simultaneous device-wide peak memory and non-PyTorch allocations",
+      "Gradient normalization across workloads; independent post-refit weight/output checks",
+      "Held-out task quality, multiple seeds and end-to-end cost benefit"
+    ],
+    "interpretation": "Passing this smoke audit is not full GPU validation or evidence that SmoothQuant improves RL."
+  },
+  "checkpoints": {
+    "step-000000_bytes": 10323645741,
+    "step-000010_bytes": 24088439026,
+    "changed_model_tensors": 173
+  },
+  "metrics": [
+    {
+      "loss": 0.0,
+      "ratio_mean": 0.9969205744126264,
+      "abs_log_ratio_mean": 0.004676261451095343,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 0.9969205744126264,
+      "pre_update_abs_log_ratio_mean": 0.004676261451095343,
+      "pre_update_abs_log_ratio_max": 0.24766778945922852,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 0,
+      "skipped_zero_advantage": true,
+      "weight_version": 1,
+      "step": 1,
+      "reward_mean": 0.75,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 5.3125,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.4090603629592806,
+      "train_seconds": 1.5753526190528646,
+      "sync_seconds": 19.35439354996197
+    },
+    {
+      "loss": 0.0,
+      "ratio_mean": 1.0000851324626379,
+      "abs_log_ratio_mean": 9.585120434556822e-05,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 1.0000851324626379,
+      "pre_update_abs_log_ratio_mean": 9.585120434556822e-05,
+      "pre_update_abs_log_ratio_max": 0.001257171854376793,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 0,
+      "skipped_zero_advantage": true,
+      "weight_version": 2,
+      "step": 2,
+      "reward_mean": 1.0,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 3.5,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.1422867049695924,
+      "train_seconds": 0.5870341069530696,
+      "sync_seconds": 19.173699500970542
+    },
+    {
+      "loss": 0.0,
+      "ratio_mean": 0.9916421749762127,
+      "abs_log_ratio_mean": 0.008971492186122174,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 0.9916421749762127,
+      "pre_update_abs_log_ratio_mean": 0.008971492186122174,
+      "pre_update_abs_log_ratio_max": 0.18549370765686035,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 0,
+      "skipped_zero_advantage": true,
+      "weight_version": 3,
+      "step": 3,
+      "reward_mean": 0.5,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 7.0,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.1754249269142747,
+      "train_seconds": 0.6428799270652235,
+      "sync_seconds": 18.848830710048787
+    },
+    {
+      "loss": 0.0,
+      "ratio_mean": 1.003032668944328,
+      "abs_log_ratio_mean": 0.0036812193422754774,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 1.003032668944328,
+      "pre_update_abs_log_ratio_mean": 0.0036812193422754774,
+      "pre_update_abs_log_ratio_max": 0.23448729515075684,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 0,
+      "skipped_zero_advantage": true,
+      "weight_version": 4,
+      "step": 4,
+      "reward_mean": 0.5,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 7.75,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.20946447795722634,
+      "train_seconds": 0.5993120189523324,
+      "sync_seconds": 19.199550246004947
+    },
+    {
+      "loss": 0.0,
+      "ratio_mean": 0.9967352455737544,
+      "abs_log_ratio_mean": 0.007810760934993524,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 0.9967352455737544,
+      "pre_update_abs_log_ratio_mean": 0.007810760934993524,
+      "pre_update_abs_log_ratio_max": 0.23442071676254272,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 0,
+      "skipped_zero_advantage": true,
+      "weight_version": 5,
+      "step": 5,
+      "reward_mean": 0.75,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 6.375,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.20090219797566533,
+      "train_seconds": 0.5906573809916154,
+      "sync_seconds": 19.027933930046856
+    },
+    {
+      "loss": 0.015790816396474838,
+      "ratio_mean": 0.9838315765812712,
+      "abs_log_ratio_mean": 0.0406359392888229,
+      "clip_fraction": 0.03773584905660377,
+      "pre_update_ratio_mean": 0.9838315765812712,
+      "pre_update_abs_log_ratio_mean": 0.0406359392888229,
+      "pre_update_abs_log_ratio_max": 1.3100380897521973,
+      "pre_update_clip_fraction": 0.03773584905660377,
+      "gradient_norm": 69.99640655517578,
+      "optimizer_steps": 1,
+      "skipped_zero_advantage": false,
+      "weight_version": 6,
+      "step": 6,
+      "reward_mean": 0.4375,
+      "nonzero_advantage_fraction": 0.5,
+      "response_length_mean": 6.625,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.22055692493449897,
+      "train_seconds": 2.0009968489175662,
+      "sync_seconds": 19.228093559038825
+    },
+    {
+      "loss": 0.0,
+      "ratio_mean": 0.9988395273685455,
+      "abs_log_ratio_mean": 0.0026833858857268447,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 0.9988395273685455,
+      "pre_update_abs_log_ratio_mean": 0.0026833858857268447,
+      "pre_update_abs_log_ratio_max": 0.09266281127929688,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 1,
+      "skipped_zero_advantage": true,
+      "weight_version": 7,
+      "step": 7,
+      "reward_mean": 0.75,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 6.0,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.2092709509888664,
+      "train_seconds": 0.5848437760723755,
+      "sync_seconds": 18.949193525942974
+    },
+    {
+      "loss": 0.0,
+      "ratio_mean": 1.00043044919553,
+      "abs_log_ratio_mean": 0.00045143193014867035,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 1.00043044919553,
+      "pre_update_abs_log_ratio_mean": 0.00045143193014867035,
+      "pre_update_abs_log_ratio_max": 0.013393554836511612,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 1,
+      "skipped_zero_advantage": true,
+      "weight_version": 8,
+      "step": 8,
+      "reward_mean": 0.75,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 5.75,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.17415410303510725,
+      "train_seconds": 0.5729282499523833,
+      "sync_seconds": 19.318731209030375
+    },
+    {
+      "loss": 0.0,
+      "ratio_mean": 1.0021763358797346,
+      "abs_log_ratio_mean": 0.009020437724843976,
+      "clip_fraction": 0.0,
+      "pre_update_ratio_mean": 1.0021763358797346,
+      "pre_update_abs_log_ratio_mean": 0.009020437724843976,
+      "pre_update_abs_log_ratio_max": 0.08888711035251617,
+      "pre_update_clip_fraction": 0.0,
+      "gradient_norm": 0.0,
+      "optimizer_steps": 1,
+      "skipped_zero_advantage": true,
+      "weight_version": 9,
+      "step": 9,
+      "reward_mean": 0.75,
+      "nonzero_advantage_fraction": 0.0,
+      "response_length_mean": 5.25,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.18785551702603698,
+      "train_seconds": 0.5721305499318987,
+      "sync_seconds": 19.155250378069468
+    },
+    {
+      "loss": -0.004793442785739899,
+      "ratio_mean": 1.01500253610208,
+      "abs_log_ratio_mean": 0.013823719427127287,
+      "clip_fraction": 0.04225352112676056,
+      "pre_update_ratio_mean": 1.01500253610208,
+      "pre_update_abs_log_ratio_mean": 0.013823719427127287,
+      "pre_update_abs_log_ratio_max": 0.25141841173171997,
+      "pre_update_clip_fraction": 0.04225352112676056,
+      "gradient_norm": 172.7053985595703,
+      "optimizer_steps": 2,
+      "skipped_zero_advantage": false,
+      "weight_version": 10,
+      "step": 10,
+      "reward_mean": 0.875,
+      "nonzero_advantage_fraction": 0.5,
+      "response_length_mean": 4.4375,
+      "truncated_fraction": 0.0,
+      "rollout_seconds": 0.1802233550697565,
+      "train_seconds": 1.2745328589808196,
+      "sync_seconds": 19.314294546027668
+    }
+  ],
+  "not_validated": [
+    "BF16 learner/rollout numerical agreement",
+    "GPU resume equivalence",
+    "MXFP8",
+    "NVFP4",
+    "SmoothQuant",
+    "quality or convergence gains"
+  ],
+  "tests": {
+    "command": "uv run pytest -q",
+    "passed": 405,
+    "skipped": 8,
+    "seconds": 326.81
+  },
+  "resource_cleanup": {
+    "gpu_pod": "deleted and empty pod list verified",
+    "checkpoint_storage": "retained on network volume"
+  }
+}
