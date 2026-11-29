@@ -25,7 +25,8 @@ class TERowParallelLinear(torch.nn.Linear):
         super().__init__(64, 64, bias=False, dtype=dtype)
 
     def forward(self, x):
-        return F.linear(x, self.weight, self.bias), None
+        bias = self.bias if self.bias is not None and self.bias.numel() else None
+        return F.linear(x, self.weight, bias), None
 
 
 class MLP(torch.nn.Module):
@@ -220,12 +221,40 @@ def test_unsupported_parallelism_or_moe_fails_before_patching(megatron_stubs, fi
     assert all("forward" not in vars(layer.mlp.linear_fc2) for layer in raw.decoder.layers)
 
 
-@pytest.mark.parametrize("failure", ["bias", "linear_type", "mlp_type", "dimensions"])
+def test_te_empty_bias_preserves_native_reference_and_canonical_parameters(megatron_stubs):
+    raw = GPTModel()
+    target = raw.decoder.layers[1].mlp.linear_fc2
+    del target.bias
+    target.bias = torch.empty(0, dtype=torch.bfloat16)
+    target.use_bias = False
+    parameters = dict(raw.named_parameters())
+    state_keys = set(raw.state_dict())
+    x = torch.randn(2, 64, dtype=torch.bfloat16, requires_grad=True)
+    expected = F.linear(x, target.weight)
+    installation = adapter.install(raw, resolve_recipe(MXFP8_MLP, {"layers": [1]}), num_layers=2)
+    output, bias = target(x)
+    torch.testing.assert_close(output, expected)
+    assert bias is None
+    output.float().sum().backward()
+    assert torch.isfinite(x.grad).all() and torch.isfinite(target.weight.grad).all()
+    installation.reference_mode = True
+    reference, bias = target(x)
+    torch.testing.assert_close(reference, expected)
+    assert bias is None
+    assert dict(raw.named_parameters()) == parameters
+    assert set(raw.state_dict()) == state_keys
+    assert target.bias.numel() == 0
+
+
+@pytest.mark.parametrize("failure", ["bias", "enabled_empty_bias", "linear_type", "mlp_type", "dimensions"])
 def test_all_targets_are_validated_before_any_projection_is_patched(megatron_stubs, failure):
     raw = GPTModel()
     second = raw.decoder.layers[1].mlp
     if failure == "bias":
         second.linear_fc2.bias = torch.nn.Parameter(torch.zeros(64, dtype=torch.bfloat16))
+    elif failure == "enabled_empty_bias":
+        second.linear_fc2.bias = torch.nn.Parameter(torch.empty(0, dtype=torch.bfloat16))
+        second.linear_fc2.use_bias = True
     elif failure == "linear_type":
         second.linear_fc2 = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
     elif failure == "mlp_type":

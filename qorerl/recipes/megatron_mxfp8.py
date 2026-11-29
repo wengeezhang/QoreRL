@@ -95,7 +95,12 @@ def install(model, recipe, num_layers):
             raise ValueError("Recipe requires standard MCore MLP with TERowParallelLinear fc2")
         if getattr(module, "_qorerl_recipe", None) is not None:
             raise ValueError("Recipe is already installed on this Megatron projection")
-        if getattr(module, "bias", None) is not None:
+        # TE 2.18 represents bias=False with an empty tensor, whereas torch
+        # Linear uses None. Neither has a bias term; a real bias remains unsupported.
+        bias = getattr(module, "bias", None)
+        if getattr(module, "use_bias", False) or (
+            bias is not None and (not isinstance(bias, torch.Tensor) or bias.numel() != 0)
+        ):
             raise ValueError("First MLP recipe requires bias-free down projections")
         _validate_native_weight(module.weight)
         targets.append((state.add_target(index, module.weight), module))
