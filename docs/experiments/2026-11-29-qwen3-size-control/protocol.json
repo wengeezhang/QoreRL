@@ -1,0 +1,32 @@
+{
+  "models": {
+    "1.7b": [
+      "Qwen/Qwen3-1.7B",
+      "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+    ],
+    "8b": [
+      "Qwen/Qwen3-8B",
+      "b968826d9c46dd6066d109eabc6255188de91218"
+    ]
+  },
+  "source_files": {
+    "/workspace/results/h200-bf16-diagnosis/arithmetic/learner-head-default.json": "5bc28ab730715c818327d341953ee819f40c0613d1464bd50c041eafb6d17f1c",
+    "/workspace/results/h200-bf16-diagnosis/gsm8k-samples-v2.json": "0d5f1418f59445de8eeb331a18d2b48f629f5f95ffe5bc546e4e85d4b792d340"
+  },
+  "input_sha256": "9b713025f2fe42fafc2d5fc06ce76b272d04e0dab32d45ce2db2a6e070d76e4e",
+  "tokenizer_vocab_equal": true,
+  "threshold": 0.1,
+  "sampling": "All 32 original arithmetic trajectories; first response per GSM8K group, at most 128 response tokens",
+  "weight_source": "Pinned pretrained snapshots; no optimizer updates",
+  "interpretation": "Cross-model control changes weights and geometry together; it cannot isolate parameter count alone",
+  "counts": {
+    "arithmetic": {
+      "sequences": 32,
+      "tokens": 162
+    },
+    "gsm8k": {
+      "sequences": 8,
+      "tokens": 885
+    }
+  }
+}

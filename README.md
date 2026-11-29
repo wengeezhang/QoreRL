@@ -25,6 +25,8 @@ Recipe Insights makes each recipe's costs and numerical effects visible, layer b
 
 **Measured GPU evidence:** [B200 SmoothQuant calibration](docs/experiments/2026-11-29-b200-calibration/README.md) includes three real candidate comparisons and `inspect` data. All candidates worsened logits error and were rejected; BF16 cross-engine acceptance remains unresolved.
 
+[What the experiments taught QoreRL](docs/experiment-lessons.md) connects measured results to recipe design and the next validation priorities.
+
 ## Recipe catalog and roadmap
 
 This catalog tracks quantization methods, error-mitigation techniques, and RL corrections available or planned for QoreRL recipes, along with research candidates. Status refers to **QoreRL integration**, not the maturity of the original paper. Last reviewed: **2026-11-18**.
@@ -140,13 +142,13 @@ Multiple observation batches improve coverage but do not guarantee an unbiased v
 
 ## Initial scope and roadmap
 
-The first native stack is **Megatron Core / Transformer Engine + vLLM**, targeting single-rank dense Qwen3. The default native recipe runs direct MXFP8 on selected MLP down projections. Set `recipe_id` to `bf16-baseline-v1` for a BF16 control. To try experimental NVFP4, set `recipe_options.precision` to `nvfp4` with `mlp-down-v1`, `hadamard-mlp-down-v1`, or `smoothquant-mlp-down-v1`. Native GPU validation is pending for both formats. Native MoE, model-parallel training, **SGLang**, and broader model coverage remain later work.
+The first native stack is **Megatron Core / Transformer Engine + vLLM**, targeting single-rank dense Qwen3. The default native recipe runs direct MXFP8 on selected MLP down projections. Set `recipe_id` to `bf16-baseline-v1` for a BF16 control. To try experimental NVFP4, set `recipe_options.precision` to `nvfp4` with `mlp-down-v1`, `hadamard-mlp-down-v1`, or `smoothquant-mlp-down-v1`. MXFP8 has native B200 execution evidence; numerical acceptance remains open. NVFP4 still awaits native GPU validation. Native MoE, model-parallel training, **SGLang**, and broader model coverage remain later work.
 
 QoreRL will reuse existing training and inference infrastructure. Its initial engineering focus is precision configuration, evidence collection, and recovery across those engines rather than rebuilding their execution or distributed scheduling systems.
 
 ### First milestone: usable, observable, recoverable training
 
-The [B200 experiment runbook](docs/b200-experiments.md) provides pinned learner/rollout environments and a gated Qwen3-1.7B sequence: BF16 → direct MXFP8 → dynamic SmoothQuant. Native execution is still pending.
+The [B200 experiment runbook](docs/b200-experiments.md) provides pinned learner/rollout environments and a gated Qwen3-1.7B sequence: BF16 → direct MXFP8 → dynamic SmoothQuant. Native execution has been observed; numerical acceptance and benefit validation remain open.
 
 - [x] Implement a Ray GRPO loop with versioned trajectories and acknowledged weight publication.
 - [x] Implement Megatron/vLLM adapters and explicit CPU integration engines.

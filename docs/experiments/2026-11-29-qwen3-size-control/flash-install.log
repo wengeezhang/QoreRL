@@ -1,0 +1,12 @@
+Using Python 3.12.13 environment at: /opt/qorerl/envs/learner
+Resolved 1 package in 4.01s
+Downloading flash-attn (231.4MiB)
+ Downloaded flash-attn
+Prepared 1 package in 3.53s
+Installed 1 package in 174ms
+ + flash-attn==2.8.3 (from https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3-cp312-cp312-linux_x86_64.whl)
+Using Python 3.12.13 environment at: /opt/qorerl/envs/learner
+Checked 277 packages in 6ms
+All installed packages are compatible
+{'torch': '2.13.0', 'transformer-engine': '2.18.0', 'flash-attn': '2.8.3'}
+{'cuda': '13.0', 'flash_attn_module': '/opt/qorerl/envs/learner/lib/python3.12/site-packages/flash_attn/__init__.py'}

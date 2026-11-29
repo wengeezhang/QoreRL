@@ -1,0 +1,18 @@
+{
+  "pod_id": "x89naq8dobzxf9",
+  "gpu": "H200 SXM",
+  "resumed_at_utc_approx": "2026-11-29T13:35:00Z",
+  "stopped_at_utc_approx": "2026-11-29T14:30:00Z",
+  "readback_desired_status": "EXITED",
+  "readback_runtime": null,
+  "network_volume_id": "pa9mt5r749",
+  "advertised_compute_usd_per_hour": 5.29,
+  "session_compute_estimate_usd": 4.85,
+  "cost_note": "Approximate 55 minute resumed session only; not an invoice, excludes retained storage and earlier sessions. No account top-up performed.",
+  "preservation": {
+    "full_captures": "Retained on network volume, /workspace/results/qwen3-size-control-20261129",
+    "local_worst_token_capture": "QoreRL-artifacts/qwen3-size-control-20261129/worst-token-captures.pt.gz",
+    "uncompressed_sha256": "7815016783d5984c55669a9f6d1da3714b291e73a0a8efe3f073f3ae62f2b083",
+    "scope": "Worst token per model/mode/dataset with full-vocabulary logits and first-response block outputs; all JSON records copied locally. The interrupted full local tensor archive was discarded, not represented as a complete backup."
+  }
+}

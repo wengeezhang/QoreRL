@@ -1,0 +1,5 @@
+# Optional learner overlay matching the local verl Megatron extra.
+# Linux x86_64 / CPython 3.12 / PyTorch 2.13.0 / CUDA 13.0.
+# Install without dependency resolution; preserve the base experiment environment.
+flash-attn @ https://github.com/verl-project/verl-wheelhouse/releases/download/flash-attention-v2.8.3-py3.12-torch2.13.0-cu130/flash_attn-2.8.3-cp312-cp312-linux_x86_64.whl \
+    --hash=sha256:ea61a750254b3f0b79171d58ee3fe4627d601411ee9801dd1705855c1ece6bf3

@@ -1,0 +1,34 @@
+{
+  "1.7b/auto/bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  },
+  "1.7b/auto/full-bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  },
+  "1.7b/flash/bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  },
+  "1.7b/flash/full-bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  },
+  "8b/auto/bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  },
+  "8b/auto/full-bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  },
+  "8b/flash/bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  },
+  "8b/flash/full-bshd": {
+    "token_count": 1047,
+    "max_abs_logprob_gap": 0.0
+  }
+}

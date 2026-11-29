@@ -47,7 +47,7 @@ def score(logits, tokens):
     return logits.float().log_softmax(-1).gather(-1, torch.tensor(tokens)[:, None]).squeeze(-1).tolist()
 
 
-def learner(args, items, cfg):
+def learner(args, items, cfg, *, restore_initial=True):
     from qorerl.engines.megatron import MegatronLearner
 
     if args.full_fp32 or args.learner_attention_backend or args.fp32_residuals:
@@ -77,17 +77,18 @@ def learner(args, items, cfg):
     else:
         engine = MegatronLearner(cfg)
     try:
-        checkpoint = args.run / "checkpoints/step-000000/learner.pt"
-        if args.full_fp32:
-            state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-            model_state = state["model"]
-            if set(model_state) != set(engine.model.state_dict()):
-                model_state = {name.removeprefix("module."): value for name, value in model_state.items()}
-            engine.model.load_state_dict(model_state, strict=True)
-            engine.optimizer_steps = state["optimizer_steps"]
-            del state, model_state
-        else:
-            engine.restore(checkpoint.read_bytes())
+        if restore_initial:
+            checkpoint = args.run / "checkpoints/step-000000/learner.pt"
+            if args.full_fp32:
+                state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+                model_state = state["model"]
+                if set(model_state) != set(engine.model.state_dict()):
+                    model_state = {name.removeprefix("module."): value for name, value in model_state.items()}
+                engine.model.load_state_dict(model_state, strict=True)
+                engine.optimizer_steps = state["optimizer_steps"]
+                del state, model_state
+            else:
+                engine.restore(checkpoint.read_bytes())
         if engine.optimizer_steps != 0:
             raise ValueError("Expected initial checkpoint before all optimizer updates")
         snapshot = engine.export_weights()
@@ -97,6 +98,9 @@ def learner(args, items, cfg):
             {
                 **engine.execution_report(),
                 "diagnostic_full_fp32_override": args.full_fp32,
+                "weight_source": "initial_checkpoint" if restore_initial else "pinned_pretrained_snapshot",
+                "model": cfg.model,
+                "model_revision": cfg.model_revision,
                 "diagnostic_attention_backend": args.learner_attention_backend,
                 "diagnostic_fp32_residuals": args.fp32_residuals,
                 "actual_parameter_dtypes": sorted({str(p.dtype) for p in engine.model.parameters()}),

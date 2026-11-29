@@ -25,6 +25,8 @@ Recipe Insights 逐层展示每种方案的开销和数值效果。启用探针�
 
 **真实 GPU 记录：** [B200 上的 SmoothQuant 校准](docs/experiments/2026-11-29-b200-calibration/README.zh-CN.md)已提供三次真实候选对比与 `inspect` 数据。三次候选均无收益并被拒绝；BF16 跨引擎验收仍未通过。
 
+[实验价值与设计收获](docs/experiment-lessons.zh-CN.md)总结哪些实测结果改变了 recipe 设计判断，以及下一步应该验证什么。
+
 ## Recipe 目录与路线图
 
 下表涵盖已实现、计划引入和研究中的量化方法、误差缓解技术和 RL 修正方法。状态描述的是 **QoreRL 的集成进度**。最近一次评估为 **2026-11-18**。
@@ -138,13 +140,13 @@ QoreRL 希望让这些实验可复现、可控制，并逐步积累支持自动�
 
 ## 初始范围与路线图
 
-首个原生组合是 **Megatron Core / Transformer Engine + vLLM**，目标模型为单 rank 的稠密 Qwen3。原生默认 recipe 在选定的 MLP 下投影上直接使用 MXFP8。将 `recipe_id` 设为 `bf16-baseline-v1` 可运行 BF16 对照。要尝试实验性的 NVFP4，在 `mlp-down-v1`、`hadamard-mlp-down-v1` 或 `smoothquant-mlp-down-v1` 中将 `recipe_options.precision` 设为 `nvfp4`。两种格式都在等待原生 GPU 验证。原生 MoE、模型并行训练、**SGLang** 和更多模型属于后续工作。
+首个原生组合是 **Megatron Core / Transformer Engine + vLLM**，目标模型为单 rank 的稠密 Qwen3。原生默认 recipe 在选定的 MLP 下投影上直接使用 MXFP8。将 `recipe_id` 设为 `bf16-baseline-v1` 可运行 BF16 对照。要尝试实验性的 NVFP4，在 `mlp-down-v1`、`hadamard-mlp-down-v1` 或 `smoothquant-mlp-down-v1` 中将 `recipe_options.precision` 设为 `nvfp4`。MXFP8 已有 B200 原生执行记录，数值验收仍未完成；NVFP4 仍待原生 GPU 验证。原生 MoE、模型并行训练、**SGLang** 和更多模型属于后续工作。
 
 QoreRL 复用现有训练与推理基础设施，首期工程集中在精度配置、证据收集和跨引擎恢复，底层计算与分布式调度交给已有引擎。
 
 ### 首个里程碑：训练可运行、可观测、可恢复
 
-[B200 实验手册](docs/b200-experiments.zh-CN.md) 提供固定版本的 learner/rollout 环境，以及 Qwen3-1.7B 的逐阶段验收流程：BF16 → 直接 MXFP8 → 动态 SmoothQuant。原生执行仍待验证。
+[B200 实验手册](docs/b200-experiments.zh-CN.md) 提供固定版本的 learner/rollout 环境，以及 Qwen3-1.7B 的逐阶段验收流程：BF16 → 直接 MXFP8 → 动态 SmoothQuant。原生执行已有实测记录，数值验收和收益验证仍未完成。
 
 - [x] 实现基于 Ray 的 GRPO 训练循环，记录轨迹版本并等待权重发布确认。
 - [x] 实现 Megatron/vLLM 适配和明确用于 CPU 集成测试的引擎。

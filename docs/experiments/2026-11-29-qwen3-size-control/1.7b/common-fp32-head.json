@@ -1,0 +1,85 @@
+{
+  "scope": "Only each mode/dataset's original worst token; not a full regression or BF16 fix",
+  "weight_source": "Qwen/Qwen3-1.7B@70d244cc86ccca08cf5af4e1e306ecf908b1ad5e:model.embed_tokens.weight",
+  "tf32": false,
+  "results": [
+    {
+      "mode": "ordinary",
+      "dataset": "arithmetic",
+      "id": "6-24-2",
+      "position": 0,
+      "token": 16,
+      "original_logprob_gap": 0.2167041301727295,
+      "common_fp32_head_logprob_gap": 0.0936819314956665,
+      "learner_hidden_logprob": -1.8820081949234009,
+      "rollout_hidden_logprob": -1.9756901264190674,
+      "hidden_max_abs": 1.25,
+      "hidden_relative_l2": 0.022026962867557516
+    },
+    {
+      "mode": "ordinary",
+      "dataset": "gsm8k",
+      "id": "1001-7-0",
+      "position": 85,
+      "token": 400,
+      "original_logprob_gap": 0.5645437240600586,
+      "common_fp32_head_logprob_gap": 0.4038577079772949,
+      "learner_hidden_logprob": -1.188378930091858,
+      "rollout_hidden_logprob": -1.5922366380691528,
+      "hidden_max_abs": 1.5,
+      "hidden_relative_l2": 0.029673767956860827
+    },
+    {
+      "mode": "batch-invariant",
+      "dataset": "arithmetic",
+      "id": "6-25-1",
+      "position": 0,
+      "token": 16,
+      "original_logprob_gap": 0.42551350593566895,
+      "common_fp32_head_logprob_gap": 0.575810432434082,
+      "learner_hidden_logprob": -1.576462984085083,
+      "rollout_hidden_logprob": -2.152273416519165,
+      "hidden_max_abs": 1.625,
+      "hidden_relative_l2": 0.029947812059416636
+    },
+    {
+      "mode": "batch-invariant",
+      "dataset": "gsm8k",
+      "id": "1001-5-0",
+      "position": 53,
+      "token": 23039,
+      "original_logprob_gap": 0.9538776874542236,
+      "common_fp32_head_logprob_gap": 0.7507874965667725,
+      "learner_hidden_logprob": -2.9139671325683594,
+      "rollout_hidden_logprob": -3.664754629135132,
+      "hidden_max_abs": 1.5,
+      "hidden_relative_l2": 0.014821717658018155
+    },
+    {
+      "mode": "aligned",
+      "dataset": "arithmetic",
+      "id": "6-25-1",
+      "position": 0,
+      "token": 16,
+      "original_logprob_gap": 0.875454843044281,
+      "common_fp32_head_logprob_gap": 0.716830849647522,
+      "learner_hidden_logprob": -1.576462984085083,
+      "rollout_hidden_logprob": -0.859632134437561,
+      "hidden_max_abs": 1.0,
+      "hidden_relative_l2": 0.030218079227226798
+    },
+    {
+      "mode": "aligned",
+      "dataset": "gsm8k",
+      "id": "1002-8-0",
+      "position": 0,
+      "token": 16,
+      "original_logprob_gap": 0.4017248749732971,
+      "common_fp32_head_logprob_gap": 0.41579675674438477,
+      "learner_hidden_logprob": -0.5319022536277771,
+      "rollout_hidden_logprob": -0.9476990103721619,
+      "hidden_max_abs": 0.625,
+      "hidden_relative_l2": 0.02687237723217169
+    }
+  ]
+}
