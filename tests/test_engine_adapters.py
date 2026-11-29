@@ -6,10 +6,35 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from qorerl.engines.megatron import MegatronLearner
+from qorerl.engines.megatron import MegatronLearner, _load_bridge_from_snapshot
 from qorerl.engines.vllm import VLLMRollout, WeightLoaderExtension
 from qorerl.training.config import TrainConfig
 from qorerl.training.contracts import PolicyVersion, Prompt, WeightSnapshot
+
+
+@pytest.mark.parametrize("local_model", [False, True])
+def test_bridge_lazy_weights_use_the_pinned_snapshot(monkeypatch, tmp_path, local_model):
+    snapshot = str(tmp_path)
+    downloads, loads = [], []
+
+    def download(model, *, revision):
+        downloads.append((model, revision))
+        return snapshot
+
+    bridge = object()
+
+    def load(path, **kwargs):
+        loads.append((path, kwargs))
+        return bridge
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=download))
+    monkeypatch.setitem(
+        sys.modules, "megatron.bridge", SimpleNamespace(AutoBridge=SimpleNamespace(from_hf_pretrained=load))
+    )
+    model = snapshot if local_model else "Qwen/Qwen3-1.7B"
+    assert _load_bridge_from_snapshot(model, "pinned-commit") is bridge
+    assert downloads == ([] if local_model else [(model, "pinned-commit")])
+    assert loads == [(snapshot, {"trust_remote_code": False})]
 
 
 @pytest.mark.parametrize("placement,budget", [("separate", 0.7), ("collocate", 0.2)])

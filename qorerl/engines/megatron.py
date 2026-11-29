@@ -7,6 +7,7 @@ No verl code or custom HF-to-Megatron weight mapping is embedded here.
 import os
 import tempfile
 from datetime import timedelta
+from pathlib import Path
 
 import torch
 
@@ -15,11 +16,21 @@ from qorerl.recipes.state import down_proj_name
 from qorerl.training.contracts import WeightSnapshot
 
 
+def _load_bridge_from_snapshot(model, revision):
+    from huggingface_hub import snapshot_download
+    from megatron.bridge import AutoBridge
+
+    # Bridge 0.6.2's lazy weight reader does not propagate the HF revision.
+    # Resolve it ourselves so config and weights come from the same snapshot,
+    # including when the model is cached and network access is disabled.
+    path = model if Path(model).is_dir() else snapshot_download(model, revision=revision)
+    return AutoBridge.from_hf_pretrained(path, trust_remote_code=False)
+
+
 class MegatronLearner(SingleRankGRPOLearner):
     def __init__(self, cfg):
         if not torch.cuda.is_available():
             raise RuntimeError("Megatron requires a Ray-assigned NVIDIA GPU; no CPU fallback")
-        from megatron.bridge import AutoBridge
         from transformers import AutoConfig, AutoTokenizer
 
         torch.cuda.set_device(0)  # Ray exposes this actor's assigned GPU as cuda:0.
@@ -41,9 +52,7 @@ class MegatronLearner(SingleRankGRPOLearner):
             world_size=1,
             timeout=timedelta(seconds=cfg.rpc_timeout),
         )
-        self.bridge = AutoBridge.from_hf_pretrained(
-            cfg.model, revision=cfg.model_revision, trust_remote_code=False
-        )
+        self.bridge = _load_bridge_from_snapshot(cfg.model, cfg.model_revision)
         provider = self.bridge.to_megatron_provider(load_weights=False)
         provider.apply_overrides_and_finalize(
             dtype=torch.bfloat16,
