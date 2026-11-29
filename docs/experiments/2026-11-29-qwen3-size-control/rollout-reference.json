@@ -1,0 +1,11 @@
+{
+  "verl_commit": "2ab35292039a51175a4b3d3b3b2d76e951a0d3e4",
+  "sources": {
+    "verl/workers/rollout/vllm_rollout/vllm_async_server.py": "32f1e3bc6fa1bccc7082a0a6901e12a713974dcf78f48129957cfea3679b21ac",
+    "verl/workers/rollout/vllm_rollout/utils.py": "71e6e1480d79df2681b9c66419ee6c51daec87a47743b7430fcb21c59733b79f",
+    "verl/workers/config/model.py": "60786c806febec57e42331110476977d2137745461825e4c23b16dc549a222d6",
+    "verl/workers/config/rollout.py": "f62e366c906a152a2fc61328afb33c711125f036e05d82b82189333c4ffc47b4"
+  },
+  "archive_sha256": "0d504825b0298c6e2d944a2ede94110b6cd9796fc7f5a25072ebc060e0138ecb",
+  "input_sha256": "9b713025f2fe42fafc2d5fc06ce76b272d04e0dab32d45ce2db2a6e070d76e4e"
+}

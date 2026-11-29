@@ -57,6 +57,14 @@
 
 ## 对照 verl，以及补齐 FlashAttention 后的结果
 
+这里的“verl 辅助函数”具体是 `verl/models/mcore/model_forward.py` 中的
+`gptmodel_forward_model_engine`，以及 `util.py` 中的输入／布局处理函数。
+`flash` 对照确实执行了 **Megatron → Transformer Engine → FlashAttention 2.8.3**
+的真实前向，不是只拿 verl 的概率计算函数来算一次。两条调用路径使用的是同一个
+由 QoreRL 构建的 Megatron 模型。因此，匹配 BSHD 条件下的 1,047 个位置完全一致，
+验证的是前向调用和输入处理；它没有验证 verl 独立构建模型、完整 learner 或 THD
+路径也完全等价。之前只说“与 verl 一致”容易把这个范围说大。
+
 参考本机 `verl-project/verl` 的提交 `2ab35292039a51175a4b3d3b3b2d76e951a0d3e4`。这里运行的是原始 forward／预处理辅助函数，**不是整个 verl trainer**：保留 QoreRL 的 Bridge 模型构建、权重和单 rank 设置，解析基础设施导入后执行参考函数。[复现协议](protocol.md#align-the-learners-flashattention-dependency-with-verl) 记录命令，比较文件记录参考源码哈希。
 
 需要把三个问题分开：
@@ -80,4 +88,57 @@
 
 这些实验缩小了范围：权重传递、采样概率读取、已测试的 forward 封装调用都有直接证据支持其正确性。差异仍在前向数值结果中；尚未找到能覆盖保留失败样本、批处理形态和更新后权重的**完整最小修复组合**。
 
-本次恢复后的 H200 会话约 55 分钟，按标价估算算力约 4.85 美元，不含存储和之前的会话费用。已停止 GPU，保留原 Pod 与网络卷。完整捕获留在网络卷；JSON 证据及经过 SHA256 校验的最差位置张量包已备份本机。8B canonical 权重副本校验后移到容器盘，可用保留的固定版本 HF 快照重建。[资源与备份记录](resource-session.json)。
+前一次补齐 FlashAttention 的 H200 会话约 55 分钟，按标价估算算力约 4.85 美元，不含存储和更早的会话费用。当时已停止 GPU，保留原 Pod 与网络卷。完整捕获留在网络卷；JSON 证据及经过 SHA256 校验的最差位置张量包已备份本机。8B canonical 权重副本校验后移到容器盘，可用保留的固定版本 HF 快照重建。[资源与备份记录](resource-session.json)。
+
+## 直接运行 QoreRL 与 verl 的真实 rollout 入口
+
+后续对照直接导入同一参考提交中的原版 `vLLMHttpServer`，调用真实的
+`launch_server()` 和 `generate()`；QoreRL 侧调用生产实现
+`VLLMRollout.install_weights()` 和 `generate()`。Worker extension 只增加诊断用的
+捕获／权重回读方法。两边使用同一张 H200、vLLM 0.32.0、冻结权重，以及相同的
+40 条序列／1,047 个回答位置。这里运行的是实际 server 方法，尚未包含完整 trainer
+和 verl 的分布式权重传输。
+
+| 模型 | Batch invariance | QoreRL 与 verl 的最大 log-prob 差 | 超过 0.1 的位置 | 每条路径精确通过回读的执行参数 |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3-1.7B | 开启 | **0** | 0 / 1,047 | 226 / 226 |
+| Qwen3-8B | 开启 | **0** | 0 / 1,047 | 291 / 291 |
+| Qwen3-1.7B | 关闭 | **0** | 0 / 1,047 | 226 / 226 |
+
+[1.7B 对照](1.7b/rollout-paths/batch-invariant/comparison.json) ·
+[8B 对照](8b/rollout-paths/batch-invariant/comparison.json) ·
+[1.7B 关闭 batch invariance](1.7b/rollout-paths/ordinary/comparison.json) ·
+[参考源码哈希](rollout-reference.json) ·
+[执行命令与控制条件](protocol.md#compare-the-actual-qorerl-and-verl-rollout-entry-points)
+
+捕获的所选 token logit 和全词表 FP32 logsumexp，在两条路径之间也完全相同。
+接口返回的 log-prob 与独立计算的 `selected_logit - logsumexp` 最大相差约
+**2.09e-6**。给 QoreRL 加上 verl 原版的词表尾部屏蔽，所有位置的分数仍不变。
+两种模型也都逐位复现了之前保存的 batch-invariant vLLM 分数。
+
+实验控制了温度、top-p/top-k、精度、eager 模式、prefix cache、调度上限和 token，
+保留两套封装原生的同步／异步入口以及 raw／processed log-prob 模式。每次固定重放
+一条保存的轨迹，不是重新采样一个 GRPO group。依赖补充通过 `uv pip check`，
+PyTorch、vLLM、Transformers 版本均未改变。QoreRL 发布后的权重校验只读回参数，
+不会先重新加载正确权重来掩盖发布问题。
+
+**换成 verl 的 rollout 入口，没有修复 learner／rollout 差异。** 将之前保存的
+verl FlashAttention 辅助函数输出，与这次新跑的 verl server 输出重新配对，BSHD
+加法／GSM8K 最大差仍为：1.7B 的 0.114910／0.719555，以及 8B 的
+0.125000／0.510104；THD 的失败也仍然存在。
+[带来源哈希的重新配对结果](rollout-entrypoint-crosscheck.json)。其中 learner 输出
+仍来自 QoreRL 构建的 Megatron 模型，不能把这个对照说成完整 verl 训练实验。
+
+这组证据排除了**已测试条件下** QoreRL rollout 封装或概率提取额外引入误差的解释。
+两个调用方得到同样的 vLLM 结果，不能证明 vLLM 数值绝对正确；与 Megatron 不一致，
+也不能直接判定 vLLM 有 bug。目前未解决的差异位于跨引擎前向计算中，仍需算子级
+因果实验找到修复范围，并通过原来的验收阈值。
+
+关闭 batch invariance 的补充对照只跑了 1.7B，这次没有重跑 8B 的 ordinary
+配对。完全一致的结论限于上面三组，不代表任意 batch、CUDA graph、硬件、更新后的
+权重或完整训练也都已经验证。
+
+这次后续对照使用 H200 约 30 分钟，按 5.29 美元／小时估算算力约 2.67 美元，
+不含存储。已停止 GPU，保留原 Pod 和网络卷；完整 JSON／日志压缩包已下载本机并
+核验 SHA256。相关本地测试 **33 个通过**，Ruff 和 rollout 依赖检查通过。
+[本次资源记录](rollout-resource-session.json)。

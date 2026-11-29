@@ -1,5 +1,67 @@
 # Frozen-weight model-size control: protocol
 
+## Compare the actual QoreRL and verl rollout entry points
+
+The rollout comparison imports the original `vLLMHttpServer` from verl commit
+`2ab35292039a51175a4b3d3b3b2d76e951a0d3e4`. It calls `launch_server()` and
+`generate()` directly. The diagnostic subclass only chooses an instrumented
+worker extension; the original server, request admission, sampling-parameter
+handling, vocabulary masking and token-probability extraction remain in use.
+This is not an execution of the full verl trainer or its distributed weight
+transfer. The QoreRL side calls `VLLMRollout.install_weights()` and `generate()`.
+Its readback does **not** reload weights, so it verifies the production refit.
+
+Both roles use pinned snapshots, the canonical frozen weights, one saved sequence
+at a time, the same forced response tokens, BF16, TP=1, eager execution, no prefix
+cache, 2,048 context tokens, and matching scheduler limits. Forced decode is a
+diagnostic replay, not a fresh GRPO rollout. QoreRL's usual group sampling is
+overridden to one saved trajectory. Each request overrides the response length.
+
+The native entry points retain their single-process versus multiprocess executor
+choice and raw versus processed log-probability mode. Temperature is 1, top-p is
+1, top-k is disabled and repetition penalty is 1. A second QoreRL pass installs
+verl's original vocabulary-tail mask to isolate that difference. The capture
+wraps the executing `compute_logits` after any mask, reads the selected logit
+and FP32 full-vocabulary logsumexp, and returns the original logits unchanged.
+
+Extract the pinned verl source into `/opt/verl-reference` and keep the numerical
+dependencies of the pinned rollout environment fixed:
+
+```bash
+export PATH=/opt/qorerl/envs/rollout/bin:/opt/bootstrap/bin:$PATH
+export PYTHONPATH=/opt/QoreRL:/opt/verl-reference
+export HF_HOME=/workspace/model-cache
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export OMP_NUM_THREADS=1 VERL_USE_EXTERNAL_PLUGINS=none
+
+# Remove local editable references from constraints, not version pins.
+uv pip freeze --python /opt/qorerl/envs/rollout/bin/python > /tmp/base-freeze.txt
+sed '/file:\/\/\//d' /tmp/base-freeze.txt > /tmp/base-constraints.txt
+uv pip install --python /opt/qorerl/envs/rollout/bin/python \
+  -c /tmp/base-constraints.txt -r environments/b200/verl-rollout-reference.txt
+uv pip check --python /opt/qorerl/envs/rollout/bin/python
+
+ROOT=/workspace/results/qwen3-size-control-20261129
+run_pair() {
+  for ROLE in qorerl verl summarize; do
+    python -m scripts.b200.compare_rollout_paths "$ROLE" --root "$ROOT" --size "$1" --mode "$2"
+  done
+}
+run_pair 1.7b batch-invariant
+run_pair 8b batch-invariant
+run_pair 1.7b ordinary
+```
+
+Run GPU roles sequentially. The 8B canonical file on container disk
+must be reconstructed from the pinned safetensors snapshot after a container
+restart; its existing network-volume symlink alone is insufficient.
+
+Outputs are under `<model>/rollout-paths/<mode>/`: per-token captures, independent
+log-probabilities, exact weight readbacks, engine configurations, manifests and
+comparison JSON. The unchanged `> 0.1` count is reported alongside the actual
+maximum, and incomplete records are rejected. No training setting or acceptance
+threshold is changed by this diagnostic.
+
 This diagnostic scores the same saved token contexts with Qwen3-1.7B and Qwen3-8B. It does not train either model, regenerate answers, or reinterpret 1.7B behavior probabilities as 8B probabilities.
 
 - GPU: one H200 SXM, reused Pod, $5.29/hour advertised compute rate.

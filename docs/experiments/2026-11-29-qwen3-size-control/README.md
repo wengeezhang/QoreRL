@@ -49,6 +49,14 @@ Hugging Face eager execution was also scored with the same canonical 8B weights.
 
 Reference checkout: `verl-project/verl` commit `2ab35292039a51175a4b3d3b3b2d76e951a0d3e4`. These are original forward/preprocessing helper replays, **not a run of the complete verl trainer**. The diagnostic keeps QoreRL's Bridge model construction, weights and single-rank setup, and executes the reference helper functions after resolving their infrastructure imports. The [protocol](protocol.md#align-the-learners-flashattention-dependency-with-verl) records the commands and the comparison files record source hashes.
 
+Specifically, the reference is `gptmodel_forward_model_engine` and its input/layout
+helpers in `verl/models/mcore/model_forward.py` and `util.py`. The `flash` control
+really executes Megatron attention through TE's FlashAttention 2.8.3 backend; it
+does not replace attention with a probability-only helper. Both dispatch paths
+receive the same QoreRL-constructed Megatron model. Exact equality in the matched
+BSHD control therefore checks forward dispatch and preprocessing, not independent
+verl model construction, its complete learner, or the THD control.
+
 Three different questions need separate answers:
 
 1. **Was the learner environment missing a backend? Yes.** The initial image had no TE-recognized FlashAttention package. Explicit `AttnBackend.flash` failed with no available backend. We installed the exact `flash-attn==2.8.3` wheel pinned by local verl for Python 3.12 / Torch 2.13 / CUDA 13. The only package change was that addition; TE remains 2.18.0. The [install log](flash-install.log), environment snapshots and [GPU smoke log](flash-backward-smoke.log) establish compatible dependencies, actual `FlashAttention (2.8.3)` selection, and finite BF16 forward/backward. This validation used H200, not B200.
@@ -70,6 +78,63 @@ There is also a separate **training-objective design difference**. In the inspec
 
 These controls narrow the issue: weight transfer, the sampled probability extraction, and the tested forward-wrapper dispatch have direct evidence against them. Floating-point execution differences remain in the forward outputs. A complete minimal repair across the preserved failures, batch shapes and updated weights has **not** been established.
 
+## Direct comparison of the actual rollout entry points
+
+The follow-up imports and runs the original verl `vLLMHttpServer`, using the same
+reference commit. It calls the actual `launch_server()` and `generate()` methods;
+QoreRL calls its production `VLLMRollout.install_weights()` and `generate()`.
+Only diagnostic capture/refit methods are added to worker extensions. Both use
+vLLM 0.32.0 on the same H200, frozen weights, and the same 40 sequences / 1,047
+response positions. This is a controlled server-method comparison, not a run of
+either full trainer or verl's distributed weight-transfer system.
+
+| Model | Batch invariance | QoreRL vs verl: maximum log-prob gap | Positions above 0.1 | Exact executable-parameter readbacks per path |
+| --- | --- | ---: | ---: | ---: |
+| Qwen3-1.7B | On | **0** | 0 / 1,047 | 226 / 226 |
+| Qwen3-8B | On | **0** | 0 / 1,047 | 291 / 291 |
+| Qwen3-1.7B | Off | **0** | 0 / 1,047 | 226 / 226 |
+
+[1.7B comparison](1.7b/rollout-paths/batch-invariant/comparison.json) ·
+[8B comparison](8b/rollout-paths/batch-invariant/comparison.json) ·
+[1.7B without batch invariance](1.7b/rollout-paths/ordinary/comparison.json) ·
+[Reference source hashes](rollout-reference.json) ·
+[Commands and controls](protocol.md#compare-the-actual-qorerl-and-verl-rollout-entry-points)
+
+The captured selected-token logits and full-vocabulary FP32 logsumexp values also
+match exactly between the paths. Returned log-probabilities agree with independent
+`selected_logit - logsumexp` recomputation within **2.09e-6**. Applying verl's
+vocabulary-tail mask to QoreRL changes none of these scores. Both QoreRL runs also
+reproduce their previously saved batch-invariant vLLM scores exactly. Temperature,
+top-p/top-k, precision, eager execution, prefix caching, scheduler limits and input
+tokens are controlled; sync/async entry points and raw/processed log-prob modes
+remain native to the respective wrappers. The import overlay passes `uv pip check`
+and leaves PyTorch, vLLM and Transformers unchanged.
+
+Replacing the rollout wrapper therefore does **not** repair the learner/rollout
+gap. Re-pairing the saved verl FlashAttention helper outputs with this newly run
+verl server gives the same previous failures: BSHD arithmetic/GSM8K maxima are
+0.114910 / 0.719555 for 1.7B and 0.125000 / 0.510104 for 8B. THD failures also
+remain. [Cross-check with source hashes](rollout-entrypoint-crosscheck.json).
+These learner outputs still come from the QoreRL-built Megatron model; this is
+not a claim about the full verl training stack.
+
+This rules against an additional QoreRL-specific rollout-wrapper or probability
+extraction error **under the tested conditions**. Agreement between two callers
+of vLLM does not prove vLLM numerically correct, nor does disagreement with
+Megatron prove a vLLM bug. The evidence places the unresolved gap in cross-engine
+forward execution. An operator-level causal repair, followed by the unchanged
+acceptance test, is still required.
+
+The ordinary-mode control was run on 1.7B; this follow-up did not rerun the 8B
+ordinary-mode pair. The exact equality is scoped to the three cases above, not
+arbitrary batching, CUDA graphs, hardware, updated weights or full training.
+
+The follow-up used approximately 30 minutes of H200 compute (about $2.67 at
+$5.29/hour, excluding storage). Compute is stopped; the same Pod and network
+volume are retained. The complete JSON/log archive was copied locally and its
+SHA256 verified. Related local tests: **33 passed**; Ruff and the rollout
+dependency check passed. [Follow-up resource record](rollout-resource-session.json).
+
 ## Conclusions and remaining work
 
 - Matching weights, tokens and probability extraction have been checked for these runs.
@@ -80,4 +145,4 @@ These controls narrow the issue: weight transfer, the sampled probability extrac
 
 See [experiment lessons](../../experiment-lessons.md) for how these results and the one-layer-versus-four-layer SmoothQuant control change QoreRL's design priorities.
 
-The resumed H200 session ran approximately 55 minutes (about $4.85 at the advertised compute rate, excluding storage and earlier sessions). GPU compute is stopped; the existing Pod and network volume are retained. Complete captures remain on the volume; JSON evidence and a SHA256-verified worst-token tensor bundle are backed up locally. The 8B canonical export was relocated to container disk after verification and can be reconstructed from the pinned HF snapshot. [Resource and backup record](resource-session.json).
+The earlier FlashAttention-installation H200 session ran approximately 55 minutes (about $4.85 at the advertised compute rate, excluding storage and earlier sessions). GPU compute is stopped; the existing Pod and network volume are retained. Complete captures remain on the volume; JSON evidence and a SHA256-verified worst-token tensor bundle are backed up locally. The 8B canonical export was relocated to container disk after verification and can be reconstructed from the pinned HF snapshot. [Resource and backup record](resource-session.json).

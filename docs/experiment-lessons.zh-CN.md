@@ -62,3 +62,10 @@ QoreRL 的实验价值，是把一个判断变成可复现的事实，发现原�
 具体记录见[B200 实验报告](experiments/2026-11-29-b200-calibration/README.zh-CN.md)和[SmoothQuant 系数诊断](experiments/2026-11-29-b200-calibration/factor-diagnosis/README.zh-CN.md)。账户充值不是实验花费；成本应按实际资源账单统计，并将计算与保留存储分开。
 
 随后对照 verl，确认并补齐了缺少的 TE 可识别 FlashAttention 依赖。相同条件下，QoreRL 与 verl 的 BSHD 辅助函数输出的所选 token 分数完全一致，但跨引擎失败依然存在。这区分了环境对齐、封装正确性与完整数值修复。另外，所查看的 verl 默认重算 learner 侧策略锚点；改变锚点属于训练目标设计，不能消除已记录的 rollout 差异。 [Evidence / 证据](experiments/2026-11-29-qwen3-size-control/README.md).
+
+再直接运行原版 verl vLLM server，与 QoreRL 真实 rollout adapter 对照：1.7B、8B
+开启 batch invariance，以及 1.7B 关闭该开关的三组实验，1,047 个位置均逐位完全
+一致，执行权重回读也一致。这排除了这些条件下 rollout 封装／概率提取额外引入
+误差的解释；它不能判定哪个后端更接近数学真值，也不能据此宣布 vLLM 有 bug。
+跨后端的算子级因果定位仍有必要。
+[入口对照证据](experiments/2026-11-29-qwen3-size-control/README.zh-CN.md#直接运行-qorerl-与-verl-的真实-rollout-入口)。

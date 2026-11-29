@@ -232,10 +232,11 @@ class DiagnosticWorker:
 
         replay_projections(self.model_runner.model, "rollout", inputs_path, output_path)
 
-    def diagnostic_load(self, path):
+    def diagnostic_load(self, path, *, reload_weights=True):
         tensors = torch.load(path, map_location="cpu", weights_only=True)
         model = self.model_runner.model
-        model.load_weights((name, value.to("cuda")) for name, value in tensors.items())
+        if reload_weights:
+            model.load_weights((name, value.to("cuda")) for name, value in tensors.items())
         comparisons = []
         for name, actual in model.named_parameters():
             if name in tensors:

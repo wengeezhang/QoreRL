@@ -1,0 +1,176 @@
+2026-11-29 15:01:03,546	INFO worker.py:1951 -- Started a local Ray instance.
+INFO:2026-11-29 15:01:04,212:ReferenceServer, replica_rank: 0, node_rank: 0, CUDA_VISIBLE_DEVICES: 0, master_address: 172.22.0.2, master_port: 43407, data_parallel_rpc_port: 41247, data_parallel_master_port: 41391
+INFO:2026-11-29 15:01:04,212:override_generation_config: {'temperature': 1.0, 'top_k': -1, 'top_p': 1.0, 'repetition_penalty': 1.0, 'max_new_tokens': 512}
+INFO:2026-11-29 15:01:04,213:enable_sleep_mode: False
+/opt/verl-reference/verl/plugin/platform/platform_cuda.py:99: FutureWarning: torch.cuda._set_allocator_settings is deprecated. Use torch._C._accelerator_setAllocatorSettings instead.
+  torch.cuda.memory._set_allocator_settings(settings)
+['serve',
+ '/workspace/model-cache/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218',
+ '--dtype',
+ 'bfloat16',
+ '--load_format',
+ 'auto',
+ '--distributed_executor_backend',
+ 'mp',
+ '--worker_extension_cls',
+ 'scripts.b200.verl_rollout_reference.ReferenceExtension',
+ '--max_model_len',
+ '2048',
+ '--max_num_seqs',
+ '256',
+ '--enable_chunked_prefill',
+ '--max_num_batched_tokens',
+ '8192',
+ '--no-enable_prefix_caching',
+ '--logprobs_mode',
+ 'processed_logprobs',
+ '--enforce_eager',
+ '--gpu_memory_utilization',
+ '0.55',
+ '--disable_log_stats',
+ '--tensor_parallel_size',
+ '1',
+ '--seed',
+ '42',
+ '--override_generation_config',
+ '{"temperature": 1.0, "top_k": -1, "top_p": 1.0, "repetition_penalty": 1.0, '
+ '"max_new_tokens": 512}',
+ '--hf_overrides',
+ '{}',
+ '--scheduling_policy',
+ 'fcfs',
+ '--compilation_config',
+ '{"cudagraph_mode": "FULL_AND_PIECEWISE"}',
+ '--enable_trace_replay']
+(MainProcess pid=7286) INFO 11-29 15:01:04 [model.py:733] Resolved architecture: Qwen3ForCausalLM
+(MainProcess pid=7286) INFO 11-29 15:01:04 [model.py:2152] Using max model len 2048
+(MainProcess pid=7286) INFO 11-29 15:01:04 [arg_utils.py:2326] Using ray runtime env (env vars redacted): {}
+(MainProcess pid=7286) INFO 11-29 15:01:04 [scheduler.py:307] Chunked prefill is enabled with max_num_batched_tokens=8192.
+(MainProcess pid=7286) WARNING 11-29 15:01:04 [vllm.py:1703] Enforce eager set, disabling torch.compile, CUDAGraphs, and JIT kernel warmup. This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none and --kernel_config.enable_jit_warmup=False
+(MainProcess pid=7286) WARNING 11-29 15:01:04 [vllm.py:1727] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+(MainProcess pid=7286) INFO 11-29 15:01:04 [kernel.py:467] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'])
+(MainProcess pid=7286) INFO 11-29 15:01:04 [vllm.py:1929] Cudagraph is disabled under eager mode
+(MainProcess pid=7286) INFO 11-29 15:01:04 [compilation.py:317] Enabled custom fusions: norm_quant, act_quant
+(MainProcess pid=7286) WARNING 11-29 15:01:08 [system_utils.py:153] We must use the `spawn` multiprocessing start method. Overriding VLLM_WORKER_MULTIPROC_METHOD to 'spawn'. See https://docs.vllm.ai/en/latest/usage/troubleshooting.html#python-multiprocessing for more information. Reasons: CUDA is initialized
+(EngineCore pid=8043) INFO 11-29 15:01:19 [core.py:133] Initializing a V1 LLM engine (v0.32.0) with config: model='/workspace/model-cache/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218', speculative_config=None, tokenizer='/workspace/model-cache/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218', skip_tokenizer_init=False, tokenizer_mode=auto, revision=None, tokenizer_revision=None, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=2048, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=None, quantization_config=None, enforce_eager=True, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=auto, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=42, served_model_name=/workspace/model-cache/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218, enable_prefix_caching=False, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.NONE: 0>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['all'], 'ir_enable_torch_wrap': False, 'splitting_ops': [], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [8192], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.NONE: 0>, 'cudagraph_num_of_warmups': 0, 'cudagraph_capture_sizes': [], 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': True, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 0, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native']), enable_flashinfer_autotune=True, enable_rocm_segmented_attn_autotune=False, enable_cutedsl_warmup=True, enable_jit_warmup=False, moe_backend='auto', sparse_indexer_topk_backend='auto', linear_backend='auto', linear_backend_per_quant=None)
+(EngineCore pid=8043) INFO 11-29 15:01:19 [multiproc_executor.py:153] DP group leader: node_rank=0, node_rank_within_dp=0, master_addr=127.0.0.1, mq_connect_ip=172.22.0.2 (local), world_size=1, local_world_size=1
+(VllmWorker-0 pid=8104) INFO 11-29 15:01:30 [worker_base.py:317] Injected <class 'scripts.b200.verl_rollout_reference.ReferenceExtension'> into <class 'vllm.v1.worker.gpu_worker.Worker'> for extended collective_rpc calls ['_apply_buffer_updates_all_models', '_get_draft_model_config', '_get_drafter_model', '_get_zmq_handle', '_iter_all_models', '_iter_all_models_with_config', '_update_weights', '_use_mtp_drafter_weight_sync', 'diagnostic_capture', 'diagnostic_finish', 'diagnostic_load', 'diagnostic_operator_finish', 'diagnostic_operator_replay', 'diagnostic_operator_start', 'diagnostic_separate_residual_norm', 'monkey_patch_model', 'path_capture_finish', 'path_capture_start', 'path_config', 'path_mask_oov', 'update_verl_delta_weights', 'update_weights_from_ipc']
+[W1129 15:01:30.231894234 Context.cpp:597] Warning: torch.backends.cuda.preferred_blas_library is an experimental feature. If you see any error or unexpected behavior when this flag is set please file an issue on GitHub. (function operator())
+(Worker pid=8104) INFO 11-29 15:01:30 [parallel_state.py:1906] world_size=1 rank=0 local_rank=0 distributed_init_method=file:///tmp/vllm_dist_42ac1f496f014c849af95b1418791dd2 backend=nccl
+(Worker pid=8104) INFO 11-29 15:01:30 [parallel_state.py:2350] rank 0 in world size 1 is assigned as DP rank 0, PP rank 0, PCP rank 0, TP rank 0, ETP rank 0, EP rank N/A, EPLB rank N/A
+(Worker pid=8104) INFO 11-29 15:01:30 [gpu_worker.py:518] Using V2 Model Runner
+(Worker pid=8104) WARNING 11-29 15:01:30 [flashinfer.py:143] FlashInfer's precompiled kernels are missing or do not match flashinfer-python 0.7.0.post1 (flashinfer-cubin not installed, flashinfer-jit-cache not installed). FlashInfer then downloads and compiles kernels at startup, which can take several minutes, or fails to import mismatched ones. Run `vllm download-kernels` in this Python environment to install them.
+(Worker pid=8104) INFO 11-29 15:01:31 [model_runner.py:392] Loading model from scratch...
+(Worker pid=8104) INFO 11-29 15:01:32 [cuda.py:506] Using FLASH_ATTN attention backend out of potential backends: ['FLASH_ATTN', 'TRITON_ATTN', 'FLEX_ATTENTION'].
+(Worker pid=8104) INFO 11-29 15:01:32 [flash_attn.py:1117] Using FlashAttention version 3
+(Worker pid=8104) INFO 11-29 15:01:33 [base_loader.py:82] Initializing model took 1.372402 seconds
+(Worker pid=8104) INFO 11-29 15:01:33 [weight_utils.py:1108] Filesystem type for checkpoints: FUSE. Checkpoint size: 15.26 GiB. Available RAM: 214.08 GiB.
+(Worker pid=8104) INFO 11-29 15:01:33 [weight_utils.py:1131] Auto-prefetch is disabled because the filesystem (FUSE) is not a recognized network FS (NFS/Lustre). If you want to force prefetching, start vLLM with --safetensors-load-strategy=prefetch.
+
+Loading safetensors checkpoint shards:   0% Completed | 0/5 [00:00<?, ?it/s]
+
+Loading safetensors checkpoint shards:  20% Completed | 1/5 [00:00<00:03,  1.06it/s]
+
+Loading safetensors checkpoint shards:  40% Completed | 2/5 [00:02<00:03,  1.06s/it]
+
+Loading safetensors checkpoint shards:  60% Completed | 3/5 [00:03<00:02,  1.06s/it]
+
+Loading safetensors checkpoint shards:  80% Completed | 4/5 [00:04<00:01,  1.03s/it]
+
+Loading safetensors checkpoint shards: 100% Completed | 5/5 [00:04<00:00,  1.22it/s]
+
+Loading safetensors checkpoint shards: 100% Completed | 5/5 [00:04<00:00,  1.09it/s]
+
+(Worker pid=8104) INFO 11-29 15:01:37 [default_loader.py:501] Loading weights took 4.63 seconds
+(Worker pid=8104) INFO 11-29 15:01:39 [model_runner.py:424] Model loading took 15.27 GiB memory and 8.613789 seconds
+(Worker pid=8104) INFO 11-29 15:01:39 [topk_topp_sampler.py:124] Using FlashInfer for top-p & top-k sampling.
+(EngineCore pid=8043) INFO 11-29 15:01:39 [utils.py:347] Using LBNHC KV cache layout.
+(Worker pid=8104) INFO 11-29 15:01:42 [gpu_worker.py:759] Available KV cache memory: 60.48 GiB
+(EngineCore pid=8043) INFO 11-29 15:01:42 [kv_cache_utils.py:2327] GPU KV cache size: 440,400 tokens, Maximum concurrency for 2,048 tokens per request: 215.04x
+(Worker pid=8104) WARNING 11-29 15:01:42 [vllm.py:1703] Enforce eager set, disabling torch.compile, CUDAGraphs, and JIT kernel warmup. This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none and --kernel_config.enable_jit_warmup=False
+(Worker pid=8104) WARNING 11-29 15:01:42 [vllm.py:1727] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+(Worker pid=8104) INFO 11-29 15:01:42 [kernel.py:467] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'])
+(Worker pid=8104) INFO 11-29 15:01:42 [vllm.py:1929] Cudagraph is disabled under eager mode
+(Worker pid=8104) INFO 11-29 15:01:42 [compilation.py:317] Enabled custom fusions: norm_quant, act_quant
+(Worker pid=8104) INFO 11-29 15:01:42 [kernel_warmup.py:460] Using FlashInfer autotune cache file: /root/.cache/vllm/flashinfer_autotune_cache/0.7.0.post1/90a/1988ff918313aa615e3a9b2c6bb7985b35752e6009cb37751d6269e37f1de9d1/autotune_configs_dp0_rank0.json
+2026-11-29 15:01:42,156 - INFO - autotuner.py:1046 - flashinfer.jit: [Autotuner]: Autotuning process starts ...
+(Worker pid=8104) INFO 11-29 15:01:42 [kernel_warmup.py:367] Running FlashInfer autotune with 8192 tokens and token buckets (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 8192).
+2026-11-29 15:01:42,231 - INFO - autotuner.py:1069 - flashinfer.jit: [Autotuner]: Autotuning process ends
+(Worker pid=8104) INFO 11-29 15:01:42 [gpu_worker.py:1034] Free memory on device (139.29/139.8 GiB) on startup. Desired GPU memory utilization is (0.55, 76.89 GiB). Actual usage is 15.6 GiB for consumed memory (weights + non-torch), 0.81 GiB for peak activation, and 0.0 GiB for CUDAGraph memory. Replace gpu_memory_utilization config with `--kv-cache-memory=64784024474` (60.33 GiB) to fit into requested memory, or `--kv-cache-memory=131782011392` (122.73 GiB) to fully utilize gpu memory. Current kv cache memory in use is 60.48 GiB.
+(EngineCore pid=8043) INFO 11-29 15:01:42 [core.py:402] init engine (profile, create kv cache, warmup model) took 2.70 s
+(EngineCore pid=8043) WARNING 11-29 15:01:44 [vllm.py:1703] Enforce eager set, disabling torch.compile, CUDAGraphs, and JIT kernel warmup. This is equivalent to setting -cc.mode=none -cc.cudagraph_mode=none and --kernel_config.enable_jit_warmup=False
+(EngineCore pid=8043) WARNING 11-29 15:01:44 [vllm.py:1727] Inductor compilation was disabled by user settings, optimizations settings that are only active during inductor compilation will be ignored.
+(EngineCore pid=8043) INFO 11-29 15:01:44 [kernel.py:467] Final IR op priority after setting platform defaults: IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native'])
+(EngineCore pid=8043) INFO 11-29 15:01:44 [vllm.py:1929] Cudagraph is disabled under eager mode
+(EngineCore pid=8043) INFO 11-29 15:01:44 [compilation.py:317] Enabled custom fusions: norm_quant, act_quant
+(MainProcess pid=7286) INFO 11-29 15:01:44 [factories.py:89] Scale-out endpoints are disabled. Restart vllm serve with --enable-scale-out to enable them.
+(MainProcess pid=7286) INFO 11-29 15:01:44 [hf.py:648] Detected the chat template content format to be 'string'. You can set `--chat-template-content-format` to override this.
+(MainProcess pid=7286) WARNING 11-29 15:01:44 [model.py:1893] Default vLLM sampling parameters have been overridden by the model's `generation_config.json`: `{'repetition_penalty': 1.0, 'temperature': 1.0, 'top_k': -1, 'top_p': 1.0, 'max_tokens': 512}`. If this is not intended, please relaunch vLLM instance with `--generation-config vllm`.
+INFO:2026-11-29 15:01:44,998:Initializing a V1 LLM engine with config: model='/workspace/model-cache/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218', speculative_config=None, tokenizer='/workspace/model-cache/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218', skip_tokenizer_init=False, tokenizer_mode=auto, revision=None, tokenizer_revision=None, trust_remote_code=False, dtype=torch.bfloat16, max_seq_len=2048, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1, decode_context_parallel_size=1, dcp_comm_backend=ag_rs, disable_custom_all_reduce=False, quantization=None, quantization_config=None, enforce_eager=True, aux_output_config=AuxOutputConfig(enable_return_routed_experts=False, max_bytes=None), kv_cache_dtype=auto, device_config=cuda, structured_outputs_config=StructuredOutputsConfig(backend='auto', disable_any_whitespace=False, disable_additional_properties=False, reasoning_parser='', reasoning_parser_plugin='', enable_in_reasoning=False), observability_config=ObservabilityConfig(show_hidden_metrics_for_version=None, otlp_traces_endpoint=None, collect_detailed_traces=None, per_request_spec_decode_metrics='none', kv_cache_metrics=False, kv_cache_metrics_sample=0.01, custom_histogram_buckets=None, cudagraph_metrics=False, enable_layerwise_nvtx_tracing=False, enable_mfu_metrics=False, enable_mm_processor_stats=False, enable_logging_iteration_details=False, jit_monitor_mode='warn', jit_monitor_verbose=False), seed=42, served_model_name=/workspace/model-cache/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218, enable_prefix_caching=False, enable_chunked_prefill=True, pooler_config=None, compilation_config={'mode': <CompilationMode.NONE: 0>, 'debug_dump_path': None, 'cache_dir': '', 'compile_cache_save_format': 'binary', 'backend': 'inductor', 'custom_ops': ['all'], 'ir_enable_torch_wrap': False, 'splitting_ops': [], 'compile_mm_encoder': False, 'cudagraph_mm_encoder': False, 'encoder_cudagraph_token_budgets': [], 'encoder_cudagraph_max_vision_items_per_batch': 0, 'encoder_cudagraph_max_frames_per_batch': None, 'cudagraph_decoder_replay': True, 'decoder_replay_cudagraph_capture_sizes': [], 'decoder_replay_trim_threshold': 768, 'compile_sizes': [], 'compile_ranges_endpoints': [8192], 'inductor_compile_config': {'enable_auto_functionalized_v2': False, 'combo_kernels': True, 'benchmark_combo_kernel': True}, 'inductor_passes': {}, 'cudagraph_mode': <CUDAGraphMode.NONE: 0>, 'cudagraph_num_of_warmups': 0, 'cudagraph_capture_sizes': [], 'cudagraph_copy_inputs': False, 'cudagraph_specialize_lora': True, 'use_inductor_graph_partition': False, 'pass_config': {'fuse_norm_quant': True, 'fuse_act_quant': True, 'fuse_attn_quant': False, 'fuse_allreduce_rms': False, 'enable_qk_norm_rope_fusion': False, 'fuse_rope_kvcache_cat_mla': False, 'fuse_act_padding': False, 'fuse_qk_norm_rope_kvcache': False}, 'max_cudagraph_capture_size': 0, 'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>, 'evaluate_guards': False, 'assume_32_bit_indexing': False}, 'local_cache_dir': None, 'fast_moe_cold_start': False, 'static_all_moe_layers': []}, kernel_config=KernelConfig(ir_op_priority=IrOpPriorityConfig(rms_norm=['vllm_c', 'native'], fused_add_rms_norm=['vllm_c', 'native'], gelu_and_mul_sparse=['triton', 'native']), enable_flashinfer_autotune=True, enable_rocm_segmented_attn_autotune=False, enable_cutedsl_warmup=True, enable_jit_warmup=False, moe_backend='auto', sparse_indexer_topk_backend='auto', linear_backend='auto', linear_backend_per_quant=None)
+(EngineCore pid=8043) INFO 11-29 15:02:45 [shm_broadcast.py:871] No available shared memory broadcast block found in 60 seconds. This typically happens when some processes are hanging or doing some time-consuming work (e.g. compilation, weight/kv cache quantization).
+2026-11-29 15:03:31,389	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+(MainProcess pid=7286) WARNING 11-29 15:03:31 [input_processor.py:408] Passing raw prompts to InputProcessor is deprecated and will be removed in the future. You should instead pass the outputs of Renderer.render_cmpl() or Renderer.render_chat().
+2026-11-29 15:03:31,647	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:31,752	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:31,895	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:32,041	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:32,188	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:32,338	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:32,490	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:32,640	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:32,760	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:32,876	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:33,008	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:33,121	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:33,239	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:33,358	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:33,474	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:33,580	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:33,873	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:34,174	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:34,281	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:34,384	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:34,469	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:34,822	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:35,097	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:35,503	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:35,623	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:35,734	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:35,847	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:35,959	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:36,072	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:36,185	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:36,298	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:36,415	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:39,378	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:42,341	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:45,312	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:48,822	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:52,863	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:54,339	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+2026-11-29 15:03:55,646	WARNING runtime_context.py:381 -- This method is only available when the process is a worker. Current mode: 0
+verl.json 40 1047
+(MainProcess pid=7286) INFO 11-29 15:03:58 [core_client.py:770] [shutdown] MPClient: start timeout=default
+(MainProcess pid=7286) INFO 11-29 15:03:58 [core_client.py:772] [shutdown] MPClient: stopping engine manager
+(MainProcess pid=7286) INFO 11-29 15:03:58 [utils.py:628] [shutdown] Process manager: send sigterm to process EngineCore
+(EngineCore pid=8043) INFO 11-29 15:03:58 [core.py:1454] [shutdown] EngineCore: trigger received signal=SIGTERM
+(EngineCore pid=8043) INFO 11-29 15:03:58 [core.py:1635] [shutdown] EngineCore: start mode=abort timeout=0s
+(EngineCore pid=8043) INFO 11-29 15:03:58 [core.py:1666] [shutdown] EngineCore: request processing complete; starting resource teardown
+(EngineCore pid=8043) INFO 11-29 15:03:58 [core.py:1499] [shutdown] EngineCore: exiting busy loop
+(EngineCore pid=8043) INFO 11-29 15:03:58 [multiproc_executor.py:479] [shutdown] Executor: waiting for worker exit count=1
+(Worker pid=8104) INFO 11-29 15:03:58 [multiproc_executor.py:843] Parent process exited, terminating worker queues
+(EngineCore pid=8043) INFO 11-29 15:04:01 [multiproc_executor.py:486] [shutdown] Executor: all workers exited gracefully
+(MainProcess pid=7286) WARNING 11-29 15:04:03 [utils.py:648] [shutdown] Process manager: force killing remaining processes count=1
+(MainProcess pid=7286) WARNING 11-29 15:04:03 [utils.py:653] [shutdown] Process manager: force killing remaining process EngineCore pid 8043
+(MainProcess pid=7286) INFO 11-29 15:04:03 [core_client.py:774] [shutdown] MPClient: engine manager stopped
+(MainProcess pid=7286) INFO 11-29 15:04:03 [core_client.py:775] [shutdown] MPClient: cleaning up background resources
+(MainProcess pid=7286) INFO 11-29 15:04:03 [core_client.py:777] [shutdown] MPClient: complete
+ERROR:    Traceback (most recent call last):
+  File "/opt/qorerl/envs/rollout/lib/python3.12/site-packages/starlette/routing.py", line 668, in lifespan
+    await receive()
+  File "/opt/qorerl/envs/rollout/lib/python3.12/site-packages/uvicorn/lifespan/on.py", line 137, in receive
+    return await self.receive_queue.get()
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/.local/share/uv/python/cpython-3.12.13-linux-x86_64-gnu/lib/python3.12/asyncio/queues.py", line 158, in get
+    await getter
+asyncio.exceptions.CancelledError

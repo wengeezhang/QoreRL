@@ -62,3 +62,11 @@ The durable assets are the preserved failing cases, immutable input/weight ident
 For detailed execution records, start with the [experiment index](experiments/2026-11-29-b200-calibration/README.md) and [SmoothQuant factor investigation](experiments/2026-11-29-b200-calibration/factor-diagnosis/README.md). Funding or account top-ups are not experimental spend; cost accounting should use actual resource billing and distinguish compute from retained storage.
 
 The subsequent verl comparison found a missing TE-recognized FlashAttention dependency and fixed it with the exact pinned wheel. Matched QoreRL/verl BSHD helper calls then produced identical selected-token scores, yet cross-engine failures remained. This distinguishes environment alignment and wrapper correctness from a complete numerical repair. The inspected verl default also recomputes a learner-side policy anchor; changing that anchor would change the training objective, not erase the recorded rollout discrepancy. [Evidence / 证据](experiments/2026-11-29-qwen3-size-control/README.md).
+
+A further comparison ran the original verl vLLM server methods against QoreRL's
+actual rollout adapter. All 1,047 saved positions matched exactly for 1.7B and 8B
+with batch invariance, and for 1.7B without it; executing weights also matched.
+This removes an extra rollout-wrapper/probability-extraction error as an explanation
+under those controls. It does not identify which backend is mathematically more
+accurate, establish a vLLM bug, or replace an operator-level causal diagnosis.
+[Entry-point controls](experiments/2026-11-29-qwen3-size-control/README.md#direct-comparison-of-the-actual-rollout-entry-points).

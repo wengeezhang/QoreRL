@@ -1,0 +1,22 @@
+{
+  "model": [
+    "Qwen/Qwen3-8B",
+    "b968826d9c46dd6066d109eabc6255188de91218"
+  ],
+  "input_sha256": "9b713025f2fe42fafc2d5fc06ce76b272d04e0dab32d45ce2db2a6e070d76e4e",
+  "sequences": 40,
+  "positions": 1047,
+  "batch_invariance": "1",
+  "versions": {
+    "torch": "2.13.0",
+    "vllm": "0.32.0",
+    "transformers": "5.19.0",
+    "ray": "2.49.2"
+  },
+  "source_sha256": {
+    "compare_rollout_paths.py": "0fedfde709e1651f8272b8e66d711d4905bf8c170bb583da0ae8c507f0973556",
+    "verl_rollout_reference.py": "2aa55ad46a3961bfec48a96d8cfee934c8b077534a9d6b2f9caff6634d955f65",
+    "diagnose_logprobs.py": "cea7b587ed97507a0799651103899e6e4ad24fa08fe81d51a4354ab88ec56112"
+  },
+  "scope": "Serial forced decode through actual rollout entry points; frozen weights; not full trainers or distributed weight transfer"
+}

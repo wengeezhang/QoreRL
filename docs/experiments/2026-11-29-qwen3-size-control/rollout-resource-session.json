@@ -1,0 +1,36 @@
+{
+  "pod_id": "x89naq8dobzxf9",
+  "network_volume_id": "pa9mt5r749",
+  "hardware": "H200 SXM",
+  "resumed_at_utc": "2026-11-29T14:38:59Z",
+  "stop_readback_at_utc": "2026-11-29T15:09:19Z",
+  "desired_status_after_stop": "EXITED",
+  "pod_deleted": false,
+  "volume_deleted": false,
+  "advertised_compute_usd_per_hour": 5.29,
+  "estimated_compute_usd_through_stop_readback": 2.67,
+  "cost_scope": "Approximate compute estimate, not a billing receipt; excludes storage and previous sessions",
+  "archive_sha256": "97c00a4d9a16fba0591639c8ad0df287942195d110ab590f47cad1dadd351d4e",
+  "remote_archive": "/workspace/results/qwen3-size-control-20261129/rollout-entrypoints-evidence.tgz",
+  "local_archive": "/Users/bytedance/projects/QoreRL-artifacts/qwen3-size-control-20261129/rollout-entrypoints-evidence.tgz",
+  "local_archive_hash_verified": true,
+  "cases": [
+    [
+      "1.7b",
+      "batch-invariant"
+    ],
+    [
+      "8b",
+      "batch-invariant"
+    ],
+    [
+      "1.7b",
+      "ordinary"
+    ]
+  ],
+  "validation": {
+    "local_tests_passed": 33,
+    "ruff": "passed",
+    "rollout_dependency_check": "passed"
+  }
+}
