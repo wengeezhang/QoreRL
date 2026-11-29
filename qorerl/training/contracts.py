@@ -74,12 +74,10 @@ class WeightSnapshot:
         # function. A raw tensor pickle would then require Megatron in rollout.
         # torch.save stores tensor storage separately and preserves BF16 without
         # carrying that process-specific loader into the other environment.
-        buffer = io.BytesIO()
-        torch.save(self.tensors, buffer)
         return _restore_weight_snapshot, (
             self.policy_version,
             self.model_id,
-            buffer.getvalue(),
+            encode_weight_tensors(self.tensors),
             self.recipe_state,
         )
 
@@ -91,9 +89,28 @@ class WeightSnapshot:
                 raise ValueError(f"Snapshot tensor must be finite and on CPU: {name}")
 
 
+def encode_weight_tensors(tensors):
+    """Backend-independent bytes for pickle and untyped vLLM utility RPC args.
+
+    Keep one archive per tensor instead of a single multi-GB MessagePack bin.
+    """
+    payload = {}
+    for name, tensor in tensors.items():
+        buffer = io.BytesIO()
+        torch.save(tensor, buffer)
+        payload[name] = buffer.getvalue()
+    return payload
+
+
+def decode_weight_tensors(payload):
+    return {
+        name: torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+        for name, data in payload.items()
+    }
+
+
 def _restore_weight_snapshot(policy_version, model_id, payload, recipe_state):
-    tensors = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
-    return WeightSnapshot(policy_version, model_id, tensors, recipe_state)
+    return WeightSnapshot(policy_version, model_id, decode_weight_tensors(payload), recipe_state)
 
 
 @dataclass

@@ -3,13 +3,15 @@
 import torch
 
 from qorerl.engines.base import validate_install
-from qorerl.training.contracts import Trajectory
+from qorerl.training.contracts import Trajectory, decode_weight_tensors, encode_weight_tensors
 
 
 class WeightLoaderExtension:
     """Runs inside vLLM's worker, where the executable model actually lives."""
 
-    def qorerl_load_weights(self, tensors, recipe_state=None, expected_recipe_id=None):
+    def qorerl_load_weights(self, payload, recipe_state=None, expected_recipe_id=None):
+        # vLLM's untyped utility RPC args do not reconstruct nested torch tensors.
+        tensors = decode_weight_tensors(payload)
         model = self.model_runner.model
         installation = getattr(self, "qorerl_recipe_installation", None)
         if installation is not None:
@@ -93,7 +95,11 @@ class VLLMRollout:
         self.policy_version = None
         acknowledgements = self.llm.collective_rpc(
             "qorerl_load_weights",
-            args=(snapshot.tensors, snapshot.recipe_state, snapshot.policy_version.recipe_id),
+            args=(
+                encode_weight_tensors(snapshot.tensors),
+                snapshot.recipe_state,
+                snapshot.policy_version.recipe_id,
+            ),
             timeout=self.cfg.rpc_timeout,
         )
         if self.cfg.recipe.uses_smoothquant and acknowledgements != [snapshot.policy_version.recipe_id]:

@@ -10,7 +10,7 @@ import torch
 from qorerl.engines.megatron import MegatronLearner, _load_bridge_from_snapshot
 from qorerl.engines.vllm import VLLMRollout, WeightLoaderExtension
 from qorerl.training.config import TrainConfig
-from qorerl.training.contracts import PolicyVersion, Prompt, WeightSnapshot
+from qorerl.training.contracts import PolicyVersion, Prompt, WeightSnapshot, encode_weight_tensors
 
 
 def test_snapshot_transport_does_not_depend_on_backend_pickle_loader(monkeypatch):
@@ -111,10 +111,10 @@ def test_vllm_worker_checks_fused_model_parameter_coverage(monkeypatch):
     model.load_weights = lambda stream: {"other.weight"}
     extension.model_runner = SimpleNamespace(model=model)
     with pytest.raises(RuntimeError, match="Incomplete"):
-        extension.qorerl_load_weights({"hf.weight": torch.ones(2, 2)})
+        extension.qorerl_load_weights(encode_weight_tensors({"hf.weight": torch.ones(2, 2)}))
     model.load_weights = lambda stream: {"weight"}
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    assert extension.qorerl_load_weights({"hf.weight": torch.ones(2, 2)}) == 1
+    assert extension.qorerl_load_weights(encode_weight_tensors({"hf.weight": torch.ones(2, 2)})) == 1
 
 
 def test_vllm_uses_selected_token_logprob_and_stores_eos(monkeypatch):
