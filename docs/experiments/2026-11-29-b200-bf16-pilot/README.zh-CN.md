@@ -6,6 +6,8 @@
 
 ## 配置和实测结果
 
+**后续进展：**[冻结 checkpoint 的诊断](../2026-11-29-bf16-logprob-diagnosis/README.zh-CN.md)已复现差异、确认 rollout 权重逐值一致，并完成 BF16 路径消融和 FP32 对照。BF16 仍未通过验收。
+
 Qwen3-1.7B，固定版本 `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`，Megatron learner 与 vLLM rollout 共用一张 B200。seed 42，每批 4 个 prompt × 4 个 response，microbatch 1，一个 update epoch，学习率 `1e-6`，输出上限 64 token，上下文上限 512，vLLM 显存比例 0.2。8 批组内优势为零，正确跳过更新；第 6、10 批执行了优化器更新。
 
 | 项目 | 实测 |

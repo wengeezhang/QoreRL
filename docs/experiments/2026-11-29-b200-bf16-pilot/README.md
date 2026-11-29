@@ -6,6 +6,8 @@
 
 ## Workload and measurements
 
+**Follow-up:** the [frozen-checkpoint diagnosis](../2026-11-29-bf16-logprob-diagnosis/README.md) reproduces the failure, verifies exact rollout weights and compares BF16 execution paths with FP32 controls. BF16 remains unaccepted.
+
 Qwen3-1.7B, revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`; one B200 shared by a Megatron learner and a vLLM rollout actor. Seed 42, 4 prompts × 4 responses per batch, microbatch 1, one update epoch, learning rate `1e-6`, response limit 64, context limit 512, vLLM memory fraction 0.2. Eight batches had zero within-group advantages and correctly skipped optimization. Batches 6 and 10 performed updates.
 
 | Measurement | Observed value |
