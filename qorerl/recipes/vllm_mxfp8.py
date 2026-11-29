@@ -141,7 +141,8 @@ def _load_mxfp8_backend():
             "backend": "vllm_flashinfer_cutlass_native_mxfp8",
             "vllm_version": vllm_version,
             "flashinfer_version": flashinfer_version,
-            "torch_version": torch.__version__,
+            # TorchVersion is a str subclass, rejected by vLLM's strict RPC codec.
+            "torch_version": str(torch.__version__),
             "cuda_version": torch.version.cuda,
             "gpu_name": torch.cuda.get_device_name(),
             "compute_capability": list(capability),

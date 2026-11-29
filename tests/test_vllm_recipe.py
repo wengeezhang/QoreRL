@@ -149,6 +149,33 @@ def test_native_backend_rejects_unsupported_version_and_cpu(monkeypatch):
         adapter._load_mxfp8_backend()
 
 
+def test_native_backend_metadata_uses_plain_strings_for_worker_rpc(monkeypatch):
+    from torch.torch_version import TorchVersion
+
+    monkeypatch.setattr(adapter, "version", lambda name: "0.32.0" if name == "vllm" else "0.7.0.post1")
+    monkeypatch.setattr(torch, "__version__", TorchVersion("2.13.0"))
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "NVIDIA B200")
+    modules = {
+        "vllm.model_executor.kernels.linear.mxfp8": dict(Mxfp8LinearLayerConfig=SimpleNamespace),
+        "vllm.model_executor.kernels.linear.mxfp8.flashinfer": dict(
+            FlashInferCutlassMxfp8LinearKernel=SimpleNamespace(is_supported=lambda: (True, None))
+        ),
+        "vllm.model_executor.layers.linear": dict(
+            RowParallelLinear=_Linear, UnquantizedLinearMethod=_Unquantized
+        ),
+        "vllm.model_executor.layers.quantization.utils.mxfp8_utils": dict(mxfp8_e4m3_quantize=None),
+        "vllm.utils.flashinfer": dict(has_flashinfer_cutedsl=lambda: True),
+    }
+    for name, attrs in modules.items():
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**attrs))
+    metadata = adapter._load_mxfp8_backend().metadata
+    assert metadata["torch_version"] == "2.13.0"
+    assert type(metadata["torch_version"]) is str
+
+
 @pytest.mark.parametrize("stage", ["load", "empty", "coverage", "refresh", "sync"])
 def test_worker_refit_failure_invalidates_execution(stub_runtime, monkeypatch, stage):
     model, _ = stub_runtime
