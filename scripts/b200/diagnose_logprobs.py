@@ -5,7 +5,10 @@ contexts and full response logits so follow-up comparisons need no GPU.
 """
 
 import argparse
+import importlib.metadata
 import json
+import os
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -47,16 +50,26 @@ def score(logits, tokens):
 def learner(args, items, cfg):
     from qorerl.engines.megatron import MegatronLearner
 
-    if args.full_fp32:
+    if args.full_fp32 or args.learner_attention_backend or args.fp32_residuals:
         from megatron.bridge.models.model_provider import ModelProviderMixin
 
         original = ModelProviderMixin.apply_overrides_and_finalize
 
         def finalize(provider, dtype=None, overrides=None):
+            extra = {}
+            if args.full_fp32:
+                dtype = torch.float32
+                extra["autocast_dtype"] = torch.float32
+            if args.learner_attention_backend:
+                from megatron.core.transformer.enums import AttnBackend
+
+                extra["attention_backend"] = AttnBackend[args.learner_attention_backend]
+            if args.fp32_residuals:
+                extra["fp32_residual_connection"] = True
             return original(
                 provider,
-                dtype=torch.float32,
-                overrides={**(overrides or {}), "autocast_dtype": torch.float32},
+                dtype=dtype,
+                overrides={**(overrides or {}), **extra},
             )
 
         with patch.object(ModelProviderMixin, "apply_overrides_and_finalize", finalize):
@@ -84,6 +97,8 @@ def learner(args, items, cfg):
             {
                 **engine.execution_report(),
                 "diagnostic_full_fp32_override": args.full_fp32,
+                "diagnostic_attention_backend": args.learner_attention_backend,
+                "diagnostic_fp32_residuals": args.fp32_residuals,
                 "actual_parameter_dtypes": sorted({str(p.dtype) for p in engine.model.parameters()}),
             },
         )
@@ -128,13 +143,16 @@ def learner(args, items, cfg):
                     if args.trace_operators:
                         from scripts.b200.operator_replay import OperatorCapture
 
-                        operator_capture = OperatorCapture(model, "learner").start()
+                        operator_capture = OperatorCapture(model, "learner", args.operator_layer).start()
                     ids = item["prompt_ids"] + item["response_ids"]
                     start = len(item["prompt_ids"]) - 1
                     captured["position"] = start
                     # Match the original pre-update forward's autograd mode.
                     # Detach immediately; no backward or optimizer update is run.
-                    with torch.enable_grad():
+                    with (
+                        torch.enable_grad(),
+                        torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.fp32_residuals),
+                    ):
                         logits = (
                             engine.logits(torch.tensor([ids[:-1]], device="cuda"))[0, start:].detach().cpu()
                         )
@@ -196,10 +214,10 @@ def hf_reference(args, items, cfg):
 class DiagnosticWorker:
     """vLLM extension: verify refit and force one saved decode trajectory at a time."""
 
-    def diagnostic_operator_start(self):
+    def diagnostic_operator_start(self, layer_index=0):
         from scripts.b200.operator_replay import OperatorCapture
 
-        self._operator_capture = OperatorCapture(self.model_runner.model, "rollout").start()
+        self._operator_capture = OperatorCapture(self.model_runner.model, "rollout", layer_index).start()
 
     def diagnostic_operator_finish(self, path):
         self._operator_capture.finish(path)
@@ -274,7 +292,7 @@ class DiagnosticWorker:
         del self._diagnostic
         return len(rows)
 
-    def diagnostic_separate_residual_norm(self):
+    def diagnostic_separate_residual_norm(self, fp32_residuals=False):
         from vllm.model_executor.layers.layernorm import RMSNorm
 
         names = []
@@ -286,6 +304,11 @@ class DiagnosticWorker:
             def separate(x, residual=None, original=original):
                 if residual is None:
                     return original(x)
+                if fp32_residuals:
+                    summed = x.float() + residual.float()
+                    # TE LayerNormLinear and standalone RMSNorm both cast the
+                    # input to the BF16 activation/parameter dtype before norm.
+                    return original(summed.to(x.dtype)), summed
                 summed = x + residual
                 return original(summed), summed
 
@@ -313,12 +336,18 @@ def rollout(args, items, cfg):
         seed=cfg.seed,
         hf_overrides={"head_dtype": "float32"} if args.fp32_head else {},
         worker_extension_cls="scripts.b200.diagnose_logprobs.DiagnosticWorker",
+        compilation_config={"custom_ops": ["all", "-rotary_embedding"]} if args.native_rope else {},
+        attention_config={"backend": "FLASH_ATTN", "flash_attn_version": args.flash_attention_version}
+        if args.flash_attention_version
+        else {},
     )
     comparisons = llm.collective_rpc("diagnostic_load", args=(str(args.output / "canonical-weights.pt"),))
     mode = "fp32" if args.fp32_head else "default"
-    if args.separate_residual_norm:
+    if args.native_rope:
+        mode += "-native-rope"
+    if args.separate_residual_norm or args.fp32_residuals:
         mode += "-separate-norm"
-        changed = llm.collective_rpc("diagnostic_separate_residual_norm")
+        changed = llm.collective_rpc("diagnostic_separate_residual_norm", args=(args.fp32_residuals,))
         write_json(args.output / f"rollout-norm-ablation-{mode}.json", changed)
     write_json(args.output / f"rollout-weight-readback-{mode}.json", comparisons)
     if args.operator_inputs:
@@ -341,7 +370,7 @@ def rollout(args, items, cfg):
         path = args.output / f"rollout-decode-{mode}-{identity(item)}.pt"
         llm.collective_rpc("diagnostic_capture", args=(str(path),))
         if args.trace_operators:
-            llm.collective_rpc("diagnostic_operator_start")
+            llm.collective_rpc("diagnostic_operator_start", args=(args.operator_layer,))
         try:
             decoded = llm.generate(
                 [{"prompt_token_ids": item["prompt_ids"]}],
@@ -388,6 +417,12 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--steps", nargs="+", type=int, default=[2, 6])
     parser.add_argument("--fp32-head", action="store_true")
+    parser.add_argument("--learner-attention-backend", choices=("flash", "fused", "unfused"))
+    parser.add_argument("--flash-attention-version", type=int, choices=(2, 3, 4))
+    parser.add_argument("--fp32-residuals", action="store_true", help="Diagnostic: retain FP32 residual sums")
+    parser.add_argument(
+        "--native-rope", action="store_true", help="Diagnostic: match unfused BF16 RoPE rounding"
+    )
     parser.add_argument("--separate-residual-norm", action="store_true")
     parser.add_argument("--trace-layers", action="store_true")
     parser.add_argument(
@@ -396,6 +431,7 @@ def main():
     parser.add_argument(
         "--operator-inputs", type=Path, help="Replay projections/norms on saved learner inputs"
     )
+    parser.add_argument("--operator-layer", type=int, default=0)
     parser.add_argument("--sample-key")
     parser.add_argument("--full-fp32", action="store_true", help="Diagnostic only; not a BF16 acceptance run")
     parser.add_argument(
@@ -406,6 +442,30 @@ def main():
     )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    versions = {}
+    for package in ("torch", "transformer-engine", "flash-attn", "flash-attn-4", "vllm"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = None
+    write_json(
+        args.output / f"{args.role}-invocation-{time.time_ns()}.json",
+        {
+            "arguments": {
+                key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()
+            },
+            "packages": versions,
+            "environment": {
+                name: os.environ.get(name)
+                for name in (
+                    "PYTHONPATH",
+                    "VLLM_BATCH_INVARIANT",
+                    "NVTE_FLASH_ATTN",
+                    "NVTE_FUSED_ATTN",
+                )
+            },
+        },
+    )
     from qorerl.training.config import TrainConfig
 
     metadata = json.loads((args.run / "checkpoints/step-000000/metadata.json").read_text())

@@ -63,7 +63,11 @@ class GSM8KTask:
             indices = list(range(len(self.rows)))
             random.Random(seed + epoch).shuffle(indices)
             row = self.rows[indices[position]]
-            text = row["question"] + "\nSolve the problem. Show your reasoning, then end with #### <number>."
+            text = row["question"] + (
+                "\nSolve the problem step by step. On the last line, write four hash marks (####), "
+                "a space, and your final numeric answer. Do not write any words or placeholders "
+                "on that line."
+            )
             tokens = self.tokenizer.apply_chat_template(
                 [{"role": "user", "content": text}],
                 tokenize=True,

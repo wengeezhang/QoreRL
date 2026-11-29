@@ -20,9 +20,9 @@ def tensors(value):
 
 
 class OperatorCapture:
-    def __init__(self, model, role):
+    def __init__(self, model, role, layer_index=0):
         if role == "learner":
-            layer = model.decoder.layers[0]
+            layer = model.decoder.layers[layer_index]
             self.modules = {
                 "qkv": layer.self_attention.linear_qkv,
                 "q_norm": layer.self_attention.q_layernorm,
@@ -33,7 +33,7 @@ class OperatorCapture:
                 "down_proj": layer.mlp.linear_fc2,
             }
         else:
-            layer = model.model.layers[0]
+            layer = model.model.layers[layer_index]
             self.modules = {
                 "input_norm": layer.input_layernorm,
                 "qkv": layer.self_attn.qkv_proj,
@@ -45,7 +45,7 @@ class OperatorCapture:
                 "gate_up": layer.mlp.gate_up_proj,
                 "down_proj": layer.mlp.down_proj,
             }
-        self.rows, self.handles = {}, []
+        self.rows, self.handles = {"_layer_index": layer_index}, []
 
     def start(self):
         for name, module in self.modules.items():
@@ -91,7 +91,7 @@ def replay_projections(model, role, inputs_path, output_path):
     the output of one replay is never used as input to the next operation.
     """
     samples = torch.load(inputs_path, map_location="cpu", weights_only=True)
-    capture = OperatorCapture(model, role)
+    capture = OperatorCapture(model, role, samples.get("_layer_index", 0))
     results = {}
     for name in ("qkv", "q_norm", "k_norm", "o_proj", "gate_up", "down_proj"):
         value = samples[name]["args"][0].to("cuda")

@@ -49,7 +49,14 @@ def main():
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     results = {}
-    for mode in ("default", "fp32", "default-separate-norm", "fp32-separate-norm"):
+    for mode in (
+        "default",
+        "fp32",
+        "default-separate-norm",
+        "fp32-separate-norm",
+        "default-native-rope",
+        "default-native-rope-separate-norm",
+    ):
         lp = args.directory / f"learner-head-{mode.split('-')[0]}.json"
         rp = args.directory / f"rollout-head-{mode}.json"
         if not lp.exists():
