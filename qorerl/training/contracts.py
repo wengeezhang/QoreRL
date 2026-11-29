@@ -4,6 +4,7 @@ Transported tensors currently live on CPU. Device-side padding and masking belon
 to batching.py; rewards and advantages belong to the task and algorithm modules.
 """
 
+import io
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -68,12 +69,31 @@ class WeightSnapshot:
     tensors: dict[str, torch.Tensor]
     recipe_state: dict | None = None
 
+    def __reduce__(self):
+        # Megatron replaces PyTorch's pickle storage loader with a Megatron
+        # function. A raw tensor pickle would then require Megatron in rollout.
+        # torch.save stores tensor storage separately and preserves BF16 without
+        # carrying that process-specific loader into the other environment.
+        buffer = io.BytesIO()
+        torch.save(self.tensors, buffer)
+        return _restore_weight_snapshot, (
+            self.policy_version,
+            self.model_id,
+            buffer.getvalue(),
+            self.recipe_state,
+        )
+
     def validate(self):
         if not self.tensors:
             raise ValueError("Cannot publish an empty weight snapshot")
         for name, value in self.tensors.items():
             if value.device.type != "cpu" or not torch.isfinite(value).all():
                 raise ValueError(f"Snapshot tensor must be finite and on CPU: {name}")
+
+
+def _restore_weight_snapshot(policy_version, model_id, payload, recipe_state):
+    tensors = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+    return WeightSnapshot(policy_version, model_id, tensors, recipe_state)
 
 
 @dataclass

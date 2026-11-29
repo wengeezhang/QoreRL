@@ -1,5 +1,6 @@
 """CPU contract tests for adapter glue; these do not validate native GPU execution."""
 
+import pickle
 import sys
 from types import SimpleNamespace
 
@@ -10,6 +11,29 @@ from qorerl.engines.megatron import MegatronLearner, _load_bridge_from_snapshot
 from qorerl.engines.vllm import VLLMRollout, WeightLoaderExtension
 from qorerl.training.config import TrainConfig
 from qorerl.training.contracts import PolicyVersion, Prompt, WeightSnapshot
+
+
+def test_snapshot_transport_does_not_depend_on_backend_pickle_loader(monkeypatch):
+    def backend_only_loader(_payload):
+        raise AssertionError("The rollout must not need the learner's backend storage loader")
+
+    monkeypatch.setattr(torch.storage, "_load_from_bytes", backend_only_loader)
+    snapshot = WeightSnapshot(
+        PolicyVersion(2, "bf16-baseline-v1"),
+        "test-model",
+        {"w": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)},
+        {"identity": "test-recipe"},
+    )
+    # Raw tensor pickling tries to serialize the backend-only local function.
+    with pytest.raises(AttributeError, match="local object"):
+        pickle.dumps(snapshot.tensors)
+    restored = pickle.loads(pickle.dumps(snapshot))
+    assert restored.policy_version == snapshot.policy_version
+    assert restored.model_id == snapshot.model_id
+    assert restored.recipe_state == snapshot.recipe_state
+    assert restored.tensors["w"].dtype == torch.bfloat16
+    assert restored.tensors["w"].device.type == "cpu"
+    torch.testing.assert_close(restored.tensors["w"], snapshot.tensors["w"])
 
 
 @pytest.mark.parametrize("local_model", [False, True])
