@@ -19,6 +19,9 @@ On 2026-11-29, Qwen3-1.7B completed ten native batches across a checkpoint resum
 
 [Configuration, measured charts and inspect commands](experiments/2026-11-29-b200-calibration/README.md). The workflow examples below remain CPU demonstrations, separate from this native evidence.
 
+Follow-up [factor diagnosis](experiments/2026-11-29-b200-calibration/factor-diagnosis/README.md) exactly reproduced all three comparisons and the final model tensors. It separates BF16 transform rounding, native MXFP8 quantization, layer/alpha choices and sampling coverage; no candidate was deployed and no acceptance threshold changed.
+
+
 ## 1. The complete path
 
 ```mermaid

@@ -1,0 +1,50 @@
+[
+  {
+    "step": 5,
+    "coverage": [
+      {
+        "group_id": 20,
+        "sample_id": 0,
+        "prompt_tokens": 100,
+        "sequence_tokens": 128,
+        "shared_rows": 0,
+        "fit_prompt_rows": 64,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 36,
+        "heldout_response_rows": 28
+      }
+    ]
+  },
+  {
+    "step": 7,
+    "coverage": [
+      {
+        "group_id": 28,
+        "sample_id": 0,
+        "prompt_tokens": 119,
+        "sequence_tokens": 128,
+        "shared_rows": 0,
+        "fit_prompt_rows": 64,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 55,
+        "heldout_response_rows": 9
+      }
+    ]
+  },
+  {
+    "step": 9,
+    "coverage": [
+      {
+        "group_id": 36,
+        "sample_id": 0,
+        "prompt_tokens": 126,
+        "sequence_tokens": 128,
+        "shared_rows": 0,
+        "fit_prompt_rows": 64,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 62,
+        "heldout_response_rows": 2
+      }
+    ]
+  }
+]

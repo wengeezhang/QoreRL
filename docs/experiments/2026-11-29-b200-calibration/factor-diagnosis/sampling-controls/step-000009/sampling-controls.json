@@ -1,0 +1,106 @@
+{
+  "evaluation": "Same 64 response-input rows from the third and fourth prompt groups",
+  "fit_rows_per_variant": 64,
+  "alpha": 0.5,
+  "coverage": {
+    "balanced_prompt": [
+      {
+        "group_id": 36,
+        "sample_id": 0,
+        "prompt_tokens": 126,
+        "sequence_tokens": 32,
+        "shared_rows": 0,
+        "fit_prompt_rows": 32,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 0,
+        "heldout_response_rows": 0
+      },
+      {
+        "group_id": 37,
+        "sample_id": 0,
+        "prompt_tokens": 115,
+        "sequence_tokens": 32,
+        "shared_rows": 0,
+        "fit_prompt_rows": 32,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 0,
+        "heldout_response_rows": 0
+      },
+      {
+        "group_id": 38,
+        "sample_id": 0,
+        "prompt_tokens": 95,
+        "sequence_tokens": 32,
+        "shared_rows": 0,
+        "fit_prompt_rows": 0,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 32,
+        "heldout_response_rows": 0
+      },
+      {
+        "group_id": 39,
+        "sample_id": 0,
+        "prompt_tokens": 78,
+        "sequence_tokens": 32,
+        "shared_rows": 0,
+        "fit_prompt_rows": 0,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 32,
+        "heldout_response_rows": 0
+      }
+    ],
+    "balanced_response": [
+      {
+        "group_id": 36,
+        "sample_id": 0,
+        "prompt_tokens": 126,
+        "sequence_tokens": 158,
+        "shared_rows": 126,
+        "fit_prompt_rows": 0,
+        "fit_response_rows": 32,
+        "heldout_prompt_rows": 0,
+        "heldout_response_rows": 0
+      },
+      {
+        "group_id": 37,
+        "sample_id": 0,
+        "prompt_tokens": 115,
+        "sequence_tokens": 147,
+        "shared_rows": 115,
+        "fit_prompt_rows": 0,
+        "fit_response_rows": 32,
+        "heldout_prompt_rows": 0,
+        "heldout_response_rows": 0
+      },
+      {
+        "group_id": 38,
+        "sample_id": 0,
+        "prompt_tokens": 95,
+        "sequence_tokens": 127,
+        "shared_rows": 95,
+        "fit_prompt_rows": 0,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 0,
+        "heldout_response_rows": 32
+      },
+      {
+        "group_id": 39,
+        "sample_id": 0,
+        "prompt_tokens": 78,
+        "sequence_tokens": 110,
+        "shared_rows": 78,
+        "fit_prompt_rows": 0,
+        "fit_response_rows": 0,
+        "heldout_prompt_rows": 0,
+        "heldout_response_rows": 32
+      }
+    ]
+  },
+  "current_relative_l2": 0.014097302715688853,
+  "candidates": {
+    "original_prompt_64": 0.014125722209562092,
+    "balanced_prompt": 0.014706498543002084,
+    "balanced_response": 0.01436529158683628
+  },
+  "original_rows_power_of_two_bf16_only": 0.0
+}

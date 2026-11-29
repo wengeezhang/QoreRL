@@ -1,0 +1,39 @@
+{
+  "base_source": "6151238",
+  "checkpoint_step": 5,
+  "window_steps": [
+    5,
+    7,
+    9
+  ],
+  "replay_updates": [
+    6,
+    7,
+    8,
+    9,
+    10
+  ],
+  "cross_engine_logprob_bound": 0.1,
+  "candidate_min_relative_improvement": 0.01,
+  "counterfactual_alpha": [
+    0,
+    0.25,
+    0.5,
+    0.75,
+    1
+  ],
+  "counterfactuals": [
+    "BF16 identity factors via F.linear",
+    "BF16 with original fitted factors via F.linear",
+    "individual-layer factors",
+    "power-of-two factors",
+    "equal response-row budgets across four prompt groups; two fit and two held out"
+  ],
+  "decision": "No candidate deployment; diagnostic comparisons only",
+  "replay_verification": "Compare step-10 BF16 parameter tensors with the saved final checkpoint; record update metrics and original window error matches",
+  "limitations": [
+    "Alpha and factor variants are exploratory on the same held-out rows, not independent selection validation",
+    "Changing alpha and rounding factors changes the candidate; cannot isolate BF16 rounding alone from those variants",
+    "Different-prompt response control changes both fitting data and evaluation data; compare configurations within each control only"
+  ]
+}

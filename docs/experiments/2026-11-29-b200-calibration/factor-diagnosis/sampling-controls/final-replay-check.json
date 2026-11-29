@@ -1,0 +1,7 @@
+{
+  "model_tensors": 423,
+  "model_state_entries": 424,
+  "mismatched_tensors": [],
+  "optimizer_steps": 7,
+  "expected_optimizer_steps": 7
+}

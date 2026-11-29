@@ -4,6 +4,8 @@
 
 This experiment separates two questions: can the native SmoothQuant calibration workflow run, and do the learner and rollout compute sufficiently consistent token probabilities? Passing one does not establish the other. The cross-engine maximum absolute log-probability bound remains **0.1**.
 
+Follow-up: [why the three candidates regressed](factor-diagnosis/README.md), with exact replay, transform-rounding controls, native MXFP8 measurements and matched-data fitting comparisons. Thresholds remain unchanged.
+
 ## Setup and evidence boundaries
 
 - One B200, colocated Megatron learner and vLLM rollout; Qwen3-1.7B revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`.

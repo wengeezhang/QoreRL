@@ -4,6 +4,8 @@
 
 本次分别验证两个问题：原生 SmoothQuant 校准链路能否执行，以及 learner 与 rollout 的 token 概率是否足够一致。前者通过不能代替后者。跨引擎最大绝对 log-prob 差的门槛仍为 **0.1**。
 
+后续：[三个候选为什么变差](factor-diagnosis/README.zh-CN.md)，包括精确重放、平滑舍入对照、原生 MXFP8 测量和固定评估数据的拟合比较。阈值保持不变。
+
 ## 配置与证据范围
 
 - 单张 B200，共置 Megatron learner 和 vLLM rollout；Qwen3-1.7B 固定版本 `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`。

@@ -19,6 +19,9 @@
 
 [实验配置、真实图表与 inspect 命令](experiments/2026-11-29-b200-calibration/README.zh-CN.md)。下面的流程示例仍是 CPU 演示，与这份原生证据分开阅读。
 
+后续[系数诊断](experiments/2026-11-29-b200-calibration/factor-diagnosis/README.zh-CN.md)精确复现了三次比较及最终模型张量，分别检查 BF16 变换舍入、原生 MXFP8 量化、层与 alpha 选择，以及采样覆盖。没有发布候选，也没有修改验收阈值。
+
+
 ## 1. 先看完整链路
 
 ```mermaid

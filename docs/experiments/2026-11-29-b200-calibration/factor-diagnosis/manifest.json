@@ -1,0 +1,13 @@
+{
+  "base_commit": "6151238a143715fe0cb1fc16dba12e1e924c9642",
+  "image": "ghcr.io/wengeezhang/qorerl-b200@sha256:1efb6181ccd2e7e697d11fd78362d3ceb41523be3d2ddf5034da0245e8cf3a2a",
+  "gpu": "NVIDIA B200",
+  "pod": "vw6x83e0jsv9ij",
+  "network_volume": "jcvxw2polx",
+  "source_sha256": "8a48ef9b071d93d3476faee2abe4ed86d772f62939167886713be917b53a191a",
+  "raw_data": "/workspace/results/b200-smoothquant-factor-diagnosis-20261129",
+  "sampling_controls": "/workspace/results/b200-smoothquant-sampling-controls-20261129",
+  "acceptance_thresholds_changed": false,
+  "candidates_published": 0,
+  "first_run_final_check": "Diagnostic checker mishandled a None TE extra-state entry after all windows completed. Fixed checker; sampling-control replay verified all 423 tensors against the same final checkpoint."
+}

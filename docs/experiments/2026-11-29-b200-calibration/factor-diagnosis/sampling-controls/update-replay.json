@@ -1,0 +1,112 @@
+[
+  {
+    "step": 6,
+    "measured": {
+      "loss": 0.0006179660558700562,
+      "ratio_mean": 0.9998282096638155,
+      "abs_log_ratio_mean": 0.008779351417041614,
+      "clip_fraction": 0.0058160668847691745,
+      "pre_update_ratio_mean": 0.9998282096638155,
+      "pre_update_abs_log_ratio_mean": 0.008779351417041614,
+      "pre_update_abs_log_ratio_max": 0.8476426601409912,
+      "pre_update_clip_fraction": 0.0058160668847691745,
+      "gradient_norm": 5.170251369476318,
+      "optimizer_steps": 3,
+      "skipped_zero_advantage": false,
+      "weight_version": 6
+    },
+    "differences": {
+      "loss": 0.0,
+      "gradient_norm": 0.0,
+      "pre_update_abs_log_ratio_max": 0.0
+    }
+  },
+  {
+    "step": 7,
+    "measured": {
+      "loss": 0.00026162341237068176,
+      "ratio_mean": 1.0006535719702754,
+      "abs_log_ratio_mean": 0.005955882680521336,
+      "clip_fraction": 0.0016813787305590584,
+      "pre_update_ratio_mean": 1.0006535719702754,
+      "pre_update_abs_log_ratio_mean": 0.005955882680521336,
+      "pre_update_abs_log_ratio_max": 0.64536452293396,
+      "pre_update_clip_fraction": 0.0016813787305590584,
+      "gradient_norm": 4.199790000915527,
+      "optimizer_steps": 4,
+      "skipped_zero_advantage": false,
+      "weight_version": 7
+    },
+    "differences": {
+      "loss": 0.0,
+      "gradient_norm": 0.0,
+      "pre_update_abs_log_ratio_max": 0.0
+    }
+  },
+  {
+    "step": 8,
+    "measured": {
+      "loss": -0.0009061992168426514,
+      "ratio_mean": 1.0012557343558603,
+      "abs_log_ratio_mean": 0.007936129270082403,
+      "clip_fraction": 0.004557885141294439,
+      "pre_update_ratio_mean": 1.0012557343558603,
+      "pre_update_abs_log_ratio_mean": 0.007936129270082403,
+      "pre_update_abs_log_ratio_max": 1.3792221546173096,
+      "pre_update_clip_fraction": 0.004557885141294439,
+      "gradient_norm": 5.034382343292236,
+      "optimizer_steps": 5,
+      "skipped_zero_advantage": false,
+      "weight_version": 8
+    },
+    "differences": {
+      "loss": 0.0,
+      "gradient_norm": 0.0,
+      "pre_update_abs_log_ratio_max": 0.0
+    }
+  },
+  {
+    "step": 9,
+    "measured": {
+      "loss": 0.00020730122923851013,
+      "ratio_mean": 1.0005827803745904,
+      "abs_log_ratio_mean": 0.006940275453545554,
+      "clip_fraction": 0.0025575447570332483,
+      "pre_update_ratio_mean": 1.0005827803745904,
+      "pre_update_abs_log_ratio_mean": 0.006940275453545554,
+      "pre_update_abs_log_ratio_max": 0.8041132688522339,
+      "pre_update_clip_fraction": 0.0025575447570332483,
+      "gradient_norm": 4.000330924987793,
+      "optimizer_steps": 6,
+      "skipped_zero_advantage": false,
+      "weight_version": 9
+    },
+    "differences": {
+      "loss": 0.0,
+      "gradient_norm": 0.0,
+      "pre_update_abs_log_ratio_max": 0.0
+    }
+  },
+  {
+    "step": 10,
+    "measured": {
+      "loss": 0.00043492391705513,
+      "ratio_mean": 1.000677646661315,
+      "abs_log_ratio_mean": 0.0061993981567129266,
+      "clip_fraction": 0.0007510326699211416,
+      "pre_update_ratio_mean": 1.000677646661315,
+      "pre_update_abs_log_ratio_mean": 0.0061993981567129266,
+      "pre_update_abs_log_ratio_max": 1.0769602060317993,
+      "pre_update_clip_fraction": 0.0007510326699211416,
+      "gradient_norm": 3.1533403396606445,
+      "optimizer_steps": 7,
+      "skipped_zero_advantage": false,
+      "weight_version": 10
+    },
+    "differences": {
+      "loss": 0.0,
+      "gradient_norm": 0.0,
+      "pre_update_abs_log_ratio_max": 0.0
+    }
+  }
+]
