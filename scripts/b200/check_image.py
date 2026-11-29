@@ -57,6 +57,11 @@ def check(role):
     assert config.model_type == "qwen3" and config.num_hidden_layers > 25
     tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION, local_files_only=True)
     assert tokenizer.encode("1 + 2 =")
+    from qorerl.training.config import TrainConfig
+    from qorerl.training.tasks import ArithmeticTask
+
+    task = ArithmeticTask(TrainConfig(model=MODEL, model_revision=REVISION))
+    assert all(type(token) is int for prompt in task.batch(1, 4, 42) for token in prompt.token_ids)
     indices = list(snapshot.glob("*.safetensors.index.json"))
     expected = set()
     for index in indices:
@@ -81,6 +86,7 @@ def check(role):
         "model": MODEL,
         "model_revision": REVISION,
         "offline_tokenizer_config": "passed",
+        "arithmetic_prompt_token_ids": "passed",
         "weights": files,
         "imports": imports,
         "compiled_extension": {"path": str(binaries[0]), "bytes": binaries[0].stat().st_size},
