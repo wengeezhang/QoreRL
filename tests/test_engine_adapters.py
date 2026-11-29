@@ -22,7 +22,11 @@ def test_snapshot_transport_does_not_depend_on_backend_pickle_loader(monkeypatch
         PolicyVersion(2, "bf16-baseline-v1"),
         "test-model",
         {"w": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)},
-        {"identity": "test-recipe"},
+        {
+            "identity": "test-recipe",
+            "scales": {"w": torch.tensor([0.5, 1.0, 2.0, 4.0])},
+            "signs": {"w": torch.tensor([1.0, -1.0, 1.0, -1.0])},
+        },
     )
     # Raw tensor pickling tries to serialize the backend-only local function.
     with pytest.raises(AttributeError, match="local object"):
@@ -30,7 +34,11 @@ def test_snapshot_transport_does_not_depend_on_backend_pickle_loader(monkeypatch
     restored = pickle.loads(pickle.dumps(snapshot))
     assert restored.policy_version == snapshot.policy_version
     assert restored.model_id == snapshot.model_id
-    assert restored.recipe_state == snapshot.recipe_state
+    assert restored.recipe_state["identity"] == snapshot.recipe_state["identity"]
+    for key in ("scales", "signs"):
+        tensor = restored.recipe_state[key]["w"]
+        assert tensor.device.type == "cpu" and tensor.dtype == torch.float32
+        torch.testing.assert_close(tensor, snapshot.recipe_state[key]["w"])
     assert restored.tensors["w"].dtype == torch.bfloat16
     assert restored.tensors["w"].device.type == "cpu"
     torch.testing.assert_close(restored.tensors["w"], snapshot.tensors["w"])

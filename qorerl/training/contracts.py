@@ -78,7 +78,7 @@ class WeightSnapshot:
             self.policy_version,
             self.model_id,
             encode_weight_tensors(self.tensors),
-            self.recipe_state,
+            encode_recipe_state(self.recipe_state),
         )
 
     def validate(self):
@@ -109,8 +109,32 @@ def decode_weight_tensors(payload):
     }
 
 
+def encode_recipe_state(state):
+    """Transport nested factor/sign tensors without backend-specific pickle loaders."""
+    if state is None:
+        return None
+    if not isinstance(state, dict):
+        raise ValueError("Recipe state must be a dictionary")
+    buffer = io.BytesIO()
+    torch.save(state, buffer)
+    return buffer.getvalue()
+
+
+def decode_recipe_state(payload):
+    if payload is None:
+        return None
+    if not isinstance(payload, bytes):
+        raise ValueError("Recipe state transport requires archive bytes")
+    state = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
+    if not isinstance(state, dict):
+        raise ValueError("Decoded recipe state must be a dictionary")
+    return state
+
+
 def _restore_weight_snapshot(policy_version, model_id, payload, recipe_state):
-    return WeightSnapshot(policy_version, model_id, decode_weight_tensors(payload), recipe_state)
+    return WeightSnapshot(
+        policy_version, model_id, decode_weight_tensors(payload), decode_recipe_state(recipe_state)
+    )
 
 
 @dataclass

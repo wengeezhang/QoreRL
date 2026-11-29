@@ -11,7 +11,13 @@ from qorerl.engines.vllm import VLLMRollout, WeightLoaderExtension
 from qorerl.recipes import vllm_mxfp8 as adapter
 from qorerl.recipes.spec import MXFP8_HADAMARD, MXFP8_MLP, MXFP8_SMOOTHQUANT, resolve_recipe
 from qorerl.training.config import TrainConfig
-from qorerl.training.contracts import PolicyVersion, WeightSnapshot, encode_weight_tensors
+from qorerl.training.contracts import (
+    PolicyVersion,
+    WeightSnapshot,
+    decode_recipe_state,
+    encode_recipe_state,
+    encode_weight_tensors,
+)
 
 
 class _Unquantized:
@@ -214,7 +220,9 @@ def test_worker_refit_failure_invalidates_execution(stub_runtime, monkeypatch, s
         monkeypatch.setattr(installed, "refresh", refresh_failure)
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
     with pytest.raises(RuntimeError) as caught:
-        extension.qorerl_load_weights(encode_weight_tensors(tensors), installed.state.to_dict())
+        extension.qorerl_load_weights(
+            encode_weight_tensors(tensors), encode_recipe_state(installed.state.to_dict())
+        )
     if stage in {"load", "refresh", "sync"}:
         assert caught.value is failure  # Preserve the failure; never return an acknowledgement.
     assert not installed.ready
@@ -244,9 +252,9 @@ def test_worker_refit_acknowledges_only_after_cuda_sync(stub_runtime, monkeypatc
 
     model.load_weights = load_weights
     monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
-    assert extension.qorerl_load_weights(encode_weight_tensors(tensors), installed.state.to_dict()) == len(
-        expected
-    )
+    assert extension.qorerl_load_weights(
+        encode_weight_tensors(tensors), encode_recipe_state(installed.state.to_dict())
+    ) == len(expected)
     assert events == ["load", "sync"]
     assert installed.ready
 
@@ -272,7 +280,9 @@ def test_worker_rejects_malformed_recipe_weights_before_mutation(stub_runtime, m
 
     model.load_weights = unexpected_load
     with pytest.raises(ValueError, match="[Cc]anonical recipe weight"):
-        extension.qorerl_load_weights(encode_weight_tensors(tensors), installed.state.to_dict())
+        extension.qorerl_load_weights(
+            encode_weight_tensors(tensors), encode_recipe_state(installed.state.to_dict())
+        )
     # Nothing was mutated; the previously installed weights remain usable.
     assert installed.ready and installed.refresh_count == 1
 
@@ -306,18 +316,22 @@ def test_smoothquant_worker_refit_verifies_identity_and_rebuilds_effective_weigh
     model.load_weights = load_weights
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     with pytest.raises(ValueError, match="identity"):
-        extension.qorerl_load_weights(encode_weight_tensors(tensors), source.to_dict(), unit_id)
+        extension.qorerl_load_weights(
+            encode_weight_tensors(tensors), encode_recipe_state(source.to_dict()), unit_id
+        )
     assert installed.ready and not loads
     payload = source.to_dict()
     payload["scales"][name][0] *= 2
     with pytest.raises(ValueError, match="digest"):
-        extension.qorerl_load_weights(encode_weight_tensors(tensors), payload, source.active_identity)
+        extension.qorerl_load_weights(
+            encode_weight_tensors(tensors), encode_recipe_state(payload), source.active_identity
+        )
     assert installed.ready and not loads
 
     # Repeating a worker refit always starts from canonical weights.
     for _ in range(2):
         assert extension.qorerl_load_weights(
-            encode_weight_tensors(tensors), source.to_dict(), source.active_identity
+            encode_weight_tensors(tensors), encode_recipe_state(source.to_dict()), source.active_identity
         ) == (source.active_identity)
         torch.testing.assert_close(quantized_inputs[-1], (tensors[name] * new_factor).bfloat16())
         torch.testing.assert_close(target.weight, tensors[name], rtol=0, atol=0)
@@ -362,7 +376,7 @@ def test_worker_preserves_quantized_base_across_smoothquant_expansion(stub_runti
     assert outside.quant_method is bf16_method
     assert set(installed.state.smoothing_factors) == {initial}
     assert extension.qorerl_load_weights(
-        encode_weight_tensors(tensors), source.to_dict(), source.active_identity
+        encode_weight_tensors(tensors), encode_recipe_state(source.to_dict()), source.active_identity
     ) == (source.active_identity)
     candidate_method.apply(target, x)
     torch.testing.assert_close(candidate_method.kernel.last_input, x, rtol=0, atol=0)
@@ -374,7 +388,7 @@ def test_worker_preserves_quantized_base_across_smoothquant_expansion(stub_runti
     new_factor = torch.linspace(0.25, 2, 128)
     source.install_smoothing_factors({**source.smoothing_factors, promoted: new_factor})
     assert extension.qorerl_load_weights(
-        encode_weight_tensors(tensors), source.to_dict(), source.active_identity
+        encode_weight_tensors(tensors), encode_recipe_state(source.to_dict()), source.active_identity
     ) == (source.active_identity)
     assert installed.state.active_identity == source.active_identity and len(quantized) == 6
     assert outside.quant_method is bf16_method
@@ -468,5 +482,13 @@ def test_smoothquant_rollout_requires_worker_ack_of_exact_scale_identity(stub_ru
     with pytest.raises(RuntimeError, match="acknowledge"):
         rollout.install_weights(snapshot)
     assert rollout.policy_version is None
-    rollout.llm = SimpleNamespace(collective_rpc=lambda *args, **kwargs: [installed.state.active_identity])
+
+    def acknowledge(method, *, args, timeout):
+        assert method == "qorerl_load_weights"
+        assert type(args[1]) is bytes
+        transported = decode_recipe_state(args[1])
+        assert installed.state.validate(transported) == snapshot.policy_version.recipe_id
+        return [installed.state.active_identity]
+
+    rollout.llm = SimpleNamespace(collective_rpc=acknowledge)
     assert rollout.install_weights(snapshot) == snapshot.policy_version
