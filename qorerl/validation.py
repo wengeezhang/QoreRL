@@ -32,6 +32,10 @@ def environment_report():
         "packages": versions,
         "cuda_build": torch.version.cuda,
         "cuda_available": torch.cuda.is_available(),
+        "numerical_environment": {
+            name: os.environ.get(name)
+            for name in ("VLLM_BATCH_INVARIANT", "NVTE_FLASH_ATTN", "NVTE_FUSED_ATTN", "NVTE_UNFUSED_ATTN")
+        },
         "devices": [],
         "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks",
     }
