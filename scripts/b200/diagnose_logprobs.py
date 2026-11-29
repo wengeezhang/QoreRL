@@ -91,8 +91,14 @@ def learner(args, items, cfg):
         while hasattr(model, "module"):
             model = model.module
         head = model.output_layer
+        if args.operator_inputs:
+            from scripts.b200.operator_replay import replay_projections
+
+            replay_projections(
+                model, "learner", args.operator_inputs, args.output / "learner-operator-replay.pt"
+            )
         write_json(args.output / "learner-config.json", {k: str(v) for k, v in vars(model.config).items()})
-        for fp32_head in (False,) if args.full_fp32 else (False, True):
+        for fp32_head in (False,) if args.full_fp32 or args.default_head_only else (False, True):
             captured = {}
             layer_values = {}
             layer_hooks = []
@@ -118,6 +124,11 @@ def learner(args, items, cfg):
             result = []
             try:
                 for item in items:
+                    operator_capture = None
+                    if args.trace_operators:
+                        from scripts.b200.operator_replay import OperatorCapture
+
+                        operator_capture = OperatorCapture(model, "learner").start()
                     ids = item["prompt_ids"] + item["response_ids"]
                     start = len(item["prompt_ids"]) - 1
                     captured["position"] = start
@@ -126,6 +137,10 @@ def learner(args, items, cfg):
                     with torch.enable_grad():
                         logits = (
                             engine.logits(torch.tensor([ids[:-1]], device="cuda"))[0, start:].detach().cpu()
+                        )
+                    if operator_capture:
+                        operator_capture.finish(
+                            args.output / f"learner-operators-{fp32_head}-{identity(item)}.pt"
                         )
                     hidden = captured["hidden"].reshape(len(ids) - 1, -1)[start:].clone()
                     result.append(
@@ -180,6 +195,20 @@ def hf_reference(args, items, cfg):
 
 class DiagnosticWorker:
     """vLLM extension: verify refit and force one saved decode trajectory at a time."""
+
+    def diagnostic_operator_start(self):
+        from scripts.b200.operator_replay import OperatorCapture
+
+        self._operator_capture = OperatorCapture(self.model_runner.model, "rollout").start()
+
+    def diagnostic_operator_finish(self, path):
+        self._operator_capture.finish(path)
+        del self._operator_capture
+
+    def diagnostic_operator_replay(self, inputs_path, output_path):
+        from scripts.b200.operator_replay import replay_projections
+
+        replay_projections(self.model_runner.model, "rollout", inputs_path, output_path)
 
     def diagnostic_load(self, path):
         tensors = torch.load(path, map_location="cpu", weights_only=True)
@@ -292,6 +321,11 @@ def rollout(args, items, cfg):
         changed = llm.collective_rpc("diagnostic_separate_residual_norm")
         write_json(args.output / f"rollout-norm-ablation-{mode}.json", changed)
     write_json(args.output / f"rollout-weight-readback-{mode}.json", comparisons)
+    if args.operator_inputs:
+        llm.collective_rpc(
+            "diagnostic_operator_replay",
+            args=(str(args.operator_inputs), str(args.output / "rollout-operator-replay.pt")),
+        )
     results = []
     for item in items:
         ids = item["prompt_ids"] + item["response_ids"]
@@ -306,6 +340,8 @@ def rollout(args, items, cfg):
         ]
         path = args.output / f"rollout-decode-{mode}-{identity(item)}.pt"
         llm.collective_rpc("diagnostic_capture", args=(str(path),))
+        if args.trace_operators:
+            llm.collective_rpc("diagnostic_operator_start")
         try:
             decoded = llm.generate(
                 [{"prompt_token_ids": item["prompt_ids"]}],
@@ -324,6 +360,11 @@ def rollout(args, items, cfg):
                 raise ValueError("Forced decode did not follow the saved sequence")
         finally:
             llm.collective_rpc("diagnostic_finish")
+            if args.trace_operators:
+                llm.collective_rpc(
+                    "diagnostic_operator_finish",
+                    args=(str(args.output / f"rollout-operators-{identity(item)}.pt"),),
+                )
         logits = torch.load(path, map_location="cpu", weights_only=True)
         results.append(
             {
@@ -349,19 +390,46 @@ def main():
     parser.add_argument("--fp32-head", action="store_true")
     parser.add_argument("--separate-residual-norm", action="store_true")
     parser.add_argument("--trace-layers", action="store_true")
+    parser.add_argument(
+        "--trace-operators", action="store_true", help="Capture first-block operator boundaries"
+    )
+    parser.add_argument(
+        "--operator-inputs", type=Path, help="Replay projections/norms on saved learner inputs"
+    )
     parser.add_argument("--sample-key")
     parser.add_argument("--full-fp32", action="store_true", help="Diagnostic only; not a BF16 acceptance run")
+    parser.add_argument(
+        "--default-head-only", action="store_true", help="Skip the extra output-head ablation"
+    )
+    parser.add_argument(
+        "--frozen-records", type=Path, help="Explicit frozen-snapshot sample bundle, e.g. GSM8K"
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     from qorerl.training.config import TrainConfig
 
-    cfg = TrainConfig(
-        **json.loads((args.run / "checkpoints/step-000000/metadata.json").read_text())["config"]
-    )
+    metadata = json.loads((args.run / "checkpoints/step-000000/metadata.json").read_text())
+    cfg = TrainConfig(**metadata["config"])
+    frozen = json.loads(args.frozen_records.read_text()) if args.frozen_records else None
+    if frozen is not None:
+        if frozen["checkpoint"] != str((args.run / "checkpoints/step-000000").resolve()):
+            raise ValueError("Frozen samples refer to a different checkpoint")
+        sample_cfg = TrainConfig(**frozen["config"])
+        if (sample_cfg.model, sample_cfg.model_revision, sample_cfg.policy_recipe_id) != (
+            cfg.model,
+            cfg.model_revision,
+            cfg.policy_recipe_id,
+        ):
+            raise ValueError("Frozen samples refer to a different model or recipe")
+        if any(row["policy_version"] != metadata["policy_version"] for row in frozen["trajectories"]):
+            raise ValueError("Frozen samples must use the initial checkpoint policy")
+        cfg = sample_cfg
     if cfg.recipe.is_low_precision:
         raise ValueError("This diagnostic requires the BF16 baseline")
     torch.manual_seed(cfg.seed)
-    items = records(args.run, args.steps)
+    items = frozen["trajectories"] if frozen is not None else records(args.run, args.steps)
+    if not items:
+        raise ValueError("No replay trajectories")
     if args.sample_key:
         items = [item for item in items if identity(item) == args.sample_key]
         if not items:

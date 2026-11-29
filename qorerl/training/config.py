@@ -16,6 +16,8 @@ class TrainConfig:
     rollout_backend: str = "vllm"
     model: str = "Qwen/Qwen3-0.6B"
     model_revision: str = "main"
+    task_id: str = "arithmetic"
+    task_options: dict = field(default_factory=dict)
     seed: int = 42
     steps: int = 10
     prompts_per_step: int = 4
@@ -66,6 +68,26 @@ class TrainConfig:
         return None
 
     def __post_init__(self):
+        if self.task_id not in ("arithmetic", "gsm8k"):
+            raise ValueError("task_id must be arithmetic or gsm8k")
+        if not isinstance(self.task_options, dict):
+            raise ValueError("task_options must be an object")
+        if self.task_id == "arithmetic" and self.task_options:
+            raise ValueError("arithmetic does not accept task_options")
+        if self.task_id == "gsm8k":
+            if self.is_cpu_test:
+                raise ValueError("gsm8k requires native model/tokenizer engines")
+            if set(self.task_options) != {"data_path", "sha256"}:
+                raise ValueError("gsm8k requires data_path and sha256 in task_options")
+            path, digest = self.task_options["data_path"], self.task_options["sha256"]
+            if not isinstance(path, str) or not path.strip():
+                raise ValueError("gsm8k data_path must be a nonempty path")
+            if (
+                not isinstance(digest, str)
+                or len(digest) != 64
+                or any(c not in "0123456789abcdef" for c in digest)
+            ):
+                raise ValueError("gsm8k sha256 must be a lowercase SHA256 digest")
         if self.worker_placement not in ("separate", "collocate"):
             raise ValueError("worker_placement must be separate or collocate")
         if self.worker_placement == "collocate" and self.rollout_workers != 1:
@@ -144,6 +166,9 @@ class TrainConfig:
     def load(cls, path):
         path = Path(path)
         data = json.loads(path.read_text())
+        task_options = data.get("task_options")
+        if isinstance(task_options, dict) and isinstance(task_options.get("data_path"), str):
+            task_options["data_path"] = str((path.parent / task_options["data_path"]).resolve())
         calibration = data.get("recipe_calibration")
         if isinstance(calibration, dict):
             for key in ("initial_artifact", "scale_artifact"):

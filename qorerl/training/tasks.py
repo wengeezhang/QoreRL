@@ -1,4 +1,4 @@
-"""Self-contained, verifiable tasks; no downloaded training dataset required."""
+"""Verifiable tasks with deterministic prompts and task-specific answer scoring."""
 
 import random
 
@@ -19,6 +19,8 @@ def exact_match_rewards(prompts, ordered_trajectories):
 class CopyTask:
     """CPU fixture vocabulary: PAD=0, BOS=1, EOS=2, SEP=3, digits=4..13."""
 
+    rewards = staticmethod(exact_match_rewards)
+
     def batch(self, step, count, seed):
         rng = random.Random(seed + step)
         return [
@@ -28,6 +30,8 @@ class CopyTask:
 
 
 class ArithmeticTask:
+    rewards = staticmethod(exact_match_rewards)
+
     def __init__(self, cfg):
         from transformers import AutoTokenizer
 
@@ -51,3 +55,13 @@ class ArithmeticTask:
                 raise ValueError("Prompt plus response budget exceeds model context")
             result.append(Prompt(step * count + i, tuple(tokens), str(a + b)))
         return result
+
+
+def make_task(cfg):
+    if cfg.is_cpu_test:
+        return CopyTask()
+    if cfg.task_id == "gsm8k":
+        from qorerl.training.gsm8k import GSM8KTask
+
+        return GSM8KTask(cfg)
+    return ArithmeticTask(cfg)

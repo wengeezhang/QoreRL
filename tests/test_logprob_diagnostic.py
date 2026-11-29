@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from scripts.b200.diagnose_logprobs import DiagnosticWorker, records, score
+from scripts.b200.operator_replay import canonical_qkv, tensors
 from scripts.b200.summarize_logprob_diagnostic import compare
 
 
@@ -68,3 +69,19 @@ def test_initial_checkpoint_replay_rejects_post_update_trajectories(tmp_path):
         records(tmp_path, [7])
     with pytest.raises(ValueError, match="no saved trajectories"):
         records(tmp_path, [2])
+
+
+def test_qkv_comparison_undoes_group_interleaving():
+    # Two KV groups, each holding two Q heads followed by one K and one V.
+    config = SimpleNamespace(num_attention_heads=4, num_query_groups=2, kv_channels=1)
+    interleaved = torch.tensor([[[10, 11, 20, 30, 12, 13, 21, 31]]])
+    assert canonical_qkv(interleaved, config).tolist() == [[10, 11, 12, 13, 20, 21, 30, 31]]
+
+
+def test_operator_capture_owns_storage():
+    value = torch.tensor([1.0], requires_grad=True)
+    captured = tensors({"input": (value,)})
+    with torch.no_grad():
+        value.fill_(9)
+    assert captured["input"][0].item() == 1
+    assert not captured["input"][0].requires_grad

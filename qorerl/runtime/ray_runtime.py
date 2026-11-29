@@ -24,7 +24,7 @@ from qorerl.runtime.placement import WorkerPlacement
 from qorerl.runtime.ray_workers import RayLearnerWorker, RayRolloutWorker
 from qorerl.training.contracts import PolicyVersion, TrainingBatch, validate_and_order_trajectories
 from qorerl.training.objective import compute_group_advantages
-from qorerl.training.tasks import ArithmeticTask, CopyTask, exact_match_rewards
+from qorerl.training.tasks import make_task
 
 
 def append_json(path, value):
@@ -69,7 +69,7 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
     directory.mkdir(parents=True, exist_ok=False)
     write_json(directory / "config.json", cfg.to_dict())
     write_json(directory / "recipe.json", {**cfg.recipe.to_dict(), "identity": cfg.policy_recipe_id})
-    task = CopyTask() if cfg.is_cpu_test else ArithmeticTask(cfg)
+    task = make_task(cfg)
     owned_ray = not ray.is_initialized()
     worker_handles, resource_group = [], None
     last_checkpoint = str(Path(resume).resolve()) if resume else None
@@ -206,7 +206,7 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
             trajectories = validate_and_order_trajectories(
                 prompts, [t for reply in replies for t in reply], cfg.group_size, policy_version
             )
-            rewards = exact_match_rewards(prompts, trajectories)
+            rewards = task.rewards(prompts, trajectories)
             advantages = compute_group_advantages(rewards, cfg.group_size)
             batch = TrainingBatch(trajectories, rewards, advantages, policy_version)
             update_start = time.perf_counter()
@@ -233,6 +233,8 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
                 train_seconds=train_seconds,
                 sync_seconds=time.perf_counter() - sync_start,
             )
+            if hasattr(task, "metrics"):
+                metrics.update(task.metrics(trajectories))
             append_json(directory / "metrics.jsonl", metrics)
             append_json(
                 directory / "trajectories.jsonl",
