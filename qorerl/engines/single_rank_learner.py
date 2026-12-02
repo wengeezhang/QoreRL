@@ -33,26 +33,117 @@ def _calibration_prefixes(trajectories, max_rows):
     shared response prefixes therefore cannot appear on both sides of the
     fit/held-out split. Replaying one sequence at a time also excludes padding.
     """
-    trie = {}
-    remaining = max_rows
-    for trajectory in trajectories:
-        tokens = trajectory.prompt_ids + trajectory.response_ids[:-1]
+    for tokens, shared, _, _ in calibration_sequences(trajectories, max_rows, strategy="prefix"):
+        yield tokens, shared
+
+
+def _group_response_branches(items):
+    """Deduplicate response-input suffixes within one prompt group."""
+    first_index = next((i for i, (full, prompt_len) in enumerate(items) if len(full) > prompt_len), 0)
+    ordered = [items[first_index], *(item for i, item in enumerate(items) if i != first_index)]
+    trie, branches = {}, []
+    for full, prompt_len in ordered:
+        resp = full[prompt_len:]
         node, shared = trie, 0
-        for token in tokens:
+        for token in resp:
             if token not in node:
                 break
             node = node[token]
             shared += 1
-        stop = min(len(tokens), shared + remaining)
-        if stop == shared:
-            continue
-        for token in tokens[shared:stop]:
+        new_rows = len(resp) - shared
+        for token in resp[shared:]:
             node[token] = {}
             node = node[token]
-        yield tokens[:stop], shared
-        remaining -= stop - shared
-        if remaining == 0:
-            break
+        branches.append((full, prompt_len, shared, new_rows))
+    return ordered[0], branches
+
+
+def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
+    """Yield (tokens, shared, group_id, prompt_len) under the configured sampling policy."""
+    if strategy not in ("prefix", "balanced"):
+        raise ValueError(f"Unsupported calibration sampling strategy: {strategy!r}")
+    if max_rows <= 0:
+        return
+    if strategy == "prefix":
+        trie = {}
+        remaining = max_rows
+        for index, trajectory in enumerate(trajectories):
+            tokens = tuple(trajectory.prompt_ids) + tuple(trajectory.response_ids[:-1])
+            prompt_len = len(trajectory.prompt_ids)
+            group_id = getattr(trajectory, "group_id", index)
+            node, shared = trie, 0
+            for token in tokens:
+                if token not in node:
+                    break
+                node = node[token]
+                shared += 1
+            stop = min(len(tokens), shared + remaining)
+            if stop == shared:
+                continue
+            for token in tokens[shared:stop]:
+                node[token] = {}
+                node = node[token]
+            yield tokens[:stop], shared, group_id, prompt_len
+            remaining -= stop - shared
+            if remaining == 0:
+                break
+        return
+
+    groups = {}
+    for index, trajectory in enumerate(trajectories):
+        full = tuple(trajectory.prompt_ids) + tuple(trajectory.response_ids[:-1])
+        if not full:
+            continue
+        group_id = getattr(trajectory, "group_id", index)
+        groups.setdefault(group_id, []).append((full, len(trajectory.prompt_ids)))
+    if not groups:
+        return
+
+    prepared, capacities = {}, {}
+    for group_id, items in groups.items():
+        first, branches = _group_response_branches(items)
+        total_resp = sum(item[3] for item in branches)
+        prepared[group_id] = (first, branches, total_resp)
+        capacities[group_id] = first[1] + total_resp
+
+    quotas = {group_id: 0 for group_id in groups}
+    remaining = max_rows
+    unfinished = [group_id for group_id in groups if capacities[group_id] > 0]
+    while remaining > 0 and unfinished:
+        share = max(1, remaining // len(unfinished))
+        next_unfinished = []
+        for group_id in unfinished:
+            if remaining == 0:
+                break
+            room = capacities[group_id] - quotas[group_id]
+            take = min(room, share, remaining)
+            quotas[group_id] += take
+            remaining -= take
+            if quotas[group_id] < capacities[group_id]:
+                next_unfinished.append(group_id)
+        unfinished = next_unfinished
+
+    for group_id, (first, branches, total_resp) in prepared.items():
+        quota = quotas[group_id]
+        if quota <= 0:
+            continue
+        full0, prompt_len = first
+        need_prompt = min(prompt_len, max(0, quota - total_resp))
+        shared0 = prompt_len - need_prompt
+        take0 = min(quota, len(full0) - shared0)
+        left = quota
+        if take0 > 0:
+            yield full0[: shared0 + take0], shared0, group_id, prompt_len
+            left -= take0
+        for full_k, prompt_k, shared_resp, new_resp in branches[1:]:
+            if left <= 0:
+                break
+            if new_resp <= 0:
+                continue
+            take_k = min(left, new_resp)
+            shared_k = prompt_k + shared_resp
+            yield full_k[: shared_k + take_k], shared_k, group_id, prompt_k
+            left -= take_k
 
 
 class _CalibrationInputs:
@@ -103,7 +194,9 @@ class SingleRankGRPOLearner:
     def _discovery_projections(self):
         raise ValueError("This learner has no scoped projections for outlier discovery")
 
-    def _sample_calibration_inputs(self, trajectories, max_rows):
+    def _sample_calibration_inputs(self, trajectories, max_rows, *, strategy=None):
+        if strategy is None:
+            strategy = getattr(getattr(self.cfg, "calibration", None), "sampling_strategy", "prefix")
         installation = self.recipe_installation
         with ExitStack() as cleanup:
             if installation is None:
@@ -122,7 +215,7 @@ class SingleRankGRPOLearner:
                 capture = _CalibrationInputs(observed)
                 cleanup.callback(setattr, installation, "calibrator", installation.calibrator)
                 installation.calibrator = capture
-            for tokens, shared in _calibration_prefixes(trajectories, max_rows):
+            for tokens, shared, _, _ in calibration_sequences(trajectories, max_rows, strategy=strategy):
                 capture.begin_sequence(len(tokens), shared)
                 self.logits(torch.tensor([tokens], device=self.device))
                 if capture.seen != capture.rows.keys():

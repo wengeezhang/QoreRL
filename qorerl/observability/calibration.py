@@ -128,6 +128,126 @@ def _evidence(row):
     return result
 
 
+def _targets(targets):
+    if (
+        not isinstance(targets, list)
+        or len(targets) > 4096
+        or any(not isinstance(t, str) or not _TARGET.fullmatch(t) for t in targets)
+        or len(set(targets)) != len(targets)
+    ):
+        raise ValueError("invalid comparison targets")
+    return list(targets)
+
+
+def _coverage(value):
+    if not isinstance(value, dict):
+        raise ValueError("invalid coverage object")
+    strategy = value.get("sampling_strategy")
+    granularity = value.get("split_granularity")
+    if strategy not in ("prefix", "balanced") or granularity not in (
+        "prompt_group",
+        "row",
+        "insufficient",
+    ):
+        raise ValueError("invalid coverage sampling_strategy or split_granularity")
+    result = {"sampling_strategy": strategy, "split_granularity": granularity}
+    for key in (
+        "prompt_groups",
+        "fit_prompt_rows",
+        "fit_response_rows",
+        "select_prompt_rows",
+        "select_response_rows",
+        "select_rows",
+        "heldout_prompt_rows",
+        "heldout_response_rows",
+    ):
+        item = value.get(key)
+        if not _number(item, integer=True):
+            raise ValueError(f"invalid coverage {key}")
+        result[key] = item
+    return result
+
+
+def _candidate_record(row):
+    if not isinstance(row, dict):
+        raise ValueError("invalid candidate record")
+    label = row.get("label")
+    kind = row.get("kind")
+    mode = row.get("factor_mode")
+    status = row.get("status")
+    selected = row.get("selected")
+    if (
+        not isinstance(label, str)
+        or not 0 < len(label) <= 256
+        or kind not in ("single_layer", "positive_subset", "all_layers")
+        or mode not in ("continuous", "power_of_two")
+        or status not in ("evaluated", "invalid_candidate")
+        or type(selected) is not bool
+    ):
+        raise ValueError("invalid candidate record metadata")
+    record = {
+        "label": label,
+        "kind": kind,
+        "factor_mode": mode,
+        "targets": _targets(row.get("targets")),
+        "status": status,
+        "select_relative_l2": None,
+        "heldout_relative_l2": None,
+        "heldout_kl": None,
+        "selected": selected,
+    }
+    if not record["targets"]:
+        raise ValueError("candidate record requires nonempty targets")
+    for key in ("select_relative_l2", "heldout_relative_l2", "heldout_kl"):
+        item = row.get(key)
+        if item is not None and not _number(item):
+            raise ValueError(f"invalid candidate {key}")
+        record[key] = item
+    if status == "evaluated" and (
+        record["select_relative_l2"] is None or record["heldout_relative_l2"] is None
+    ):
+        raise ValueError("evaluated candidate record requires select and held-out scores")
+    return record
+
+
+def _local_shadow(value, current_heldout):
+    if not isinstance(value, dict) or value.get("activation_source") != "live_recipe":
+        raise ValueError("invalid local_shadow activation_source")
+    status = value.get("status")
+    if status not in ("proposed", "no_gain", "invalid_candidate"):
+        raise ValueError("invalid local_shadow status")
+    layers = value.get("layers")
+    if not isinstance(layers, list) or len(layers) > 4096:
+        raise ValueError("invalid local_shadow layers")
+    parsed_layers = [_evidence(item) for item in layers]
+    if len({item["target"] for item in parsed_layers}) != len(parsed_layers):
+        raise ValueError("duplicate local_shadow layer evidence")
+    result = {
+        "activation_source": "live_recipe",
+        "status": status,
+        "targets": _targets(value.get("targets")),
+        "select_relative_l2": None,
+        "heldout_relative_l2": None,
+        "heldout_kl": None,
+        "relative_improvement": None,
+        "layers": parsed_layers,
+    }
+    for key in ("select_relative_l2", "heldout_relative_l2", "heldout_kl"):
+        item = value.get(key)
+        if item is not None and not _number(item):
+            raise ValueError(f"invalid local_shadow {key}")
+        result[key] = item
+    heldout = result["heldout_relative_l2"]
+    result["relative_improvement"] = (
+        (current_heldout - heldout) / current_heldout
+        if current_heldout and heldout is not None
+        else None
+    )
+    if status == "proposed" and (not result["targets"] or heldout is None):
+        raise ValueError("proposed local_shadow requires targets and heldout_relative_l2")
+    return result
+
+
 def _comparison(value):
     if value is None:
         return None
@@ -159,31 +279,79 @@ def _comparison(value):
         if item is not None and not _number(item, integer=key.endswith("rows")):
             raise ValueError(f"invalid comparison {key}")
         result[key] = item
-    targets = value.get("targets")
-    if (
-        not isinstance(targets, list)
-        or len(targets) > 4096
-        or any(not isinstance(t, str) or not _TARGET.fullmatch(t) for t in targets)
-        or len(set(targets)) != len(targets)
-    ):
-        raise ValueError("invalid comparison targets")
-    result["targets"] = targets
+    result["targets"] = _targets(value.get("targets"))
     current, candidate = result["current_relative_l2"], result["candidate_relative_l2"]
     result["relative_improvement"] = (
         (current - candidate) / current if current and candidate is not None else None
     )
-    if result["status"] == "proposed" and not (
-        targets
-        and current is not None
-        and candidate is not None
-        and candidate < current
-        and result["fit_rows"]
-        and result["heldout_rows"]
-        and result["min_relative_improvement"] is not None
-        and result["relative_improvement"] >= result["min_relative_improvement"]
-        and (result["max_logits_relative_l2"] is None or candidate <= result["max_logits_relative_l2"])
-    ):
-        raise ValueError("proposed comparison did not pass the joint logits gate")
+    for key in ("current_kl", "candidate_kl"):
+        if key in value:
+            item = value[key]
+            if item is not None and not _number(item):
+                raise ValueError(f"invalid comparison {key}")
+            result[key] = item
+    if "coverage" in value and value["coverage"] is not None:
+        result["coverage"] = _coverage(value["coverage"])
+    if "candidate_strategy" in value:
+        if value["candidate_strategy"] not in ("all", "selective"):
+            raise ValueError("invalid candidate_strategy")
+        result["candidate_strategy"] = value["candidate_strategy"]
+    if "factor_mode" in value:
+        if value["factor_mode"] not in ("continuous", "power_of_two", "both"):
+            raise ValueError("invalid factor_mode")
+        result["factor_mode"] = value["factor_mode"]
+    if "select_rows" in value:
+        if not _number(value["select_rows"], integer=True):
+            raise ValueError("invalid comparison select_rows")
+        result["select_rows"] = value["select_rows"]
+    for key in ("select_current_relative_l2", "select_candidate_relative_l2"):
+        if key in value:
+            item = value[key]
+            if item is not None and not _number(item):
+                raise ValueError(f"invalid comparison {key}")
+            result[key] = item
+    if "selected_candidate" in value:
+        sel_name = value["selected_candidate"]
+        if sel_name is not None and (not isinstance(sel_name, str) or not 0 < len(sel_name) <= 256):
+            raise ValueError("invalid selected_candidate")
+        result["selected_candidate"] = sel_name
+    if "candidates" in value:
+        raw_candidates = value["candidates"]
+        if not isinstance(raw_candidates, list) or len(raw_candidates) > 1024:
+            raise ValueError("invalid comparison candidates")
+        parsed_candidates = [_candidate_record(item) for item in raw_candidates]
+        if sum(1 for item in parsed_candidates if item["selected"]) > 1:
+            raise ValueError("multiple selected candidates")
+        result["candidates"] = parsed_candidates
+    if "local_shadow" in value and value["local_shadow"] is not None:
+        result["local_shadow"] = _local_shadow(value["local_shadow"], current)
+
+    if result["status"] == "proposed":
+        valid = bool(
+            result["targets"]
+            and current is not None
+            and candidate is not None
+            and candidate < current
+            and result["fit_rows"]
+            and result["heldout_rows"]
+            and result["min_relative_improvement"] is not None
+            and result["relative_improvement"] >= result["min_relative_improvement"]
+            and (result["max_logits_relative_l2"] is None or candidate <= result["max_logits_relative_l2"])
+        )
+        if result.get("candidate_strategy") == "selective":
+            chosen = [c for c in result.get("candidates", []) if c["selected"]]
+            sel_cur = result.get("select_current_relative_l2")
+            sel_cand = result.get("select_candidate_relative_l2")
+            valid &= bool(
+                result.get("select_rows")
+                and len(chosen) == 1
+                and chosen[0]["targets"] == result["targets"]
+                and sel_cur is not None
+                and sel_cand is not None
+                and sel_cand < sel_cur
+            )
+        if not valid:
+            raise ValueError("proposed comparison did not pass the joint logits gate")
     return result
 
 

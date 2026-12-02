@@ -34,12 +34,33 @@ class CalibrationConfig:
     max_activation_relative_l2: float | None = None
     evaluation_scope: str = "local"
     max_logits_relative_l2: float | None = None
+    sampling_strategy: str = "prefix"
+    candidate_strategy: str = "all"
+    factor_mode: str = "continuous"
+    compare_local: bool = False
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
             raise ValueError("evaluation_scope must be local or model_logits")
+        if self.sampling_strategy not in ("prefix", "balanced"):
+            raise ValueError("sampling_strategy must be prefix or balanced")
+        if self.candidate_strategy not in ("all", "selective"):
+            raise ValueError("candidate_strategy must be all or selective")
+        if self.factor_mode not in ("continuous", "power_of_two", "both"):
+            raise ValueError("factor_mode must be continuous, power_of_two, or both")
+        if type(self.compare_local) is not bool:
+            raise ValueError("compare_local must be boolean")
         if self.evaluation_scope == "model_logits" and self.discovery_only:
             raise ValueError("model_logits requires candidate evaluation, not discovery_only")
+        if self.evaluation_scope != "model_logits":
+            if self.candidate_strategy != "all":
+                raise ValueError("selective candidate_strategy requires model_logits evaluation")
+            if self.factor_mode == "both":
+                raise ValueError("factor_mode='both' requires model_logits evaluation")
+            if self.compare_local:
+                raise ValueError("compare_local requires model_logits evaluation")
+        if self.factor_mode == "both" and self.candidate_strategy != "selective":
+            raise ValueError("factor_mode='both' requires selective candidate_strategy")
         if self.evaluation_scope == "model_logits" and self.max_activation_relative_l2 is not None:
             raise ValueError("model_logits uses max_logits_relative_l2, not max_activation_relative_l2")
         if self.evaluation_scope == "local" and self.max_logits_relative_l2 is not None:
@@ -58,8 +79,11 @@ class CalibrationConfig:
             raise ValueError("discover_outliers and discovery_only must be boolean")
         if self.discovery_only and (not self.discover_outliers or self.initial_artifact is not None):
             raise ValueError("discovery_only requires outlier discovery without an external artifact")
-        if type(self.max_rows) is not int or self.max_rows < (1 if self.discovery_only else 2):
-            raise ValueError("max_rows must allow one discovery row or two disjoint fitting/evaluation rows")
+        min_rows = 1 if self.discovery_only else (3 if self.candidate_strategy == "selective" else 2)
+        if type(self.max_rows) is not int or self.max_rows < min_rows:
+            raise ValueError(
+                f"max_rows must be an integer >= {min_rows} for the requested calibration split"
+            )
         for field in ("alpha", "min_relative_improvement", "outlier_threshold"):
             value = getattr(self, field)
             if type(value) not in (int, float) or not math.isfinite(value):
@@ -87,7 +111,9 @@ class CalibrationConfig:
         return cls(**options)
 
 
-def activation_windows(samples, config, *, explicit_targets=None):
+def activation_windows(
+    samples, config, *, explicit_targets=None, fit_indices=None, eval_indices=None
+):
     """Yield per-channel maxima, held-out rows, and discovery evidence for each observed module.
 
     With outlier screening disabled, explicit targets bypass the threshold.
@@ -97,6 +123,8 @@ def activation_windows(samples, config, *, explicit_targets=None):
         raise ValueError("Outlier reporting requires named activation samples")
     if any(not isinstance(name, str) or not name.strip() for name in samples):
         raise ValueError("Activation samples must have nonempty module names")
+    if (fit_indices is None) != (eval_indices is None):
+        raise ValueError("Supply both fit_indices and eval_indices or neither")
     for name in sorted(samples):
         x = samples[name]
         if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] == 0:
@@ -104,8 +132,13 @@ def activation_windows(samples, config, *, explicit_targets=None):
         rows = x[: config.max_rows].detach()
         if not torch.isfinite(rows).all().item():
             raise ValueError(f"Nonfinite calibration activation rows for {name}")
-        fit_rows = len(rows) if config.discovery_only else len(rows) // 2
-        fit, heldout = rows[:fit_rows], rows[fit_rows:]
+        if fit_indices is not None:
+            fit = rows[fit_indices]
+            heldout = rows[eval_indices]
+            fit_rows = len(fit)
+        else:
+            fit_rows = len(rows) if config.discovery_only else len(rows) // 2
+            fit, heldout = rows[:fit_rows], rows[fit_rows:]
         maxima = fit.abs().amax(0).double() if len(fit) else None
         require_outlier = config.discover_outliers or (
             explicit_targets is not None and name not in explicit_targets

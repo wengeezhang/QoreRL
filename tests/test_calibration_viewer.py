@@ -222,3 +222,112 @@ def test_existing_probe_view_remains_accessible_when_discovery_is_also_enabled()
     report["metadata"]["recipe_id"] = "smoothquant-mlp-down-v1"
     assert "Calibration evidence" in _html(report, live=False)
     assert "Recipe Insights" in _html(report, live=False, view="probes")
+
+
+def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tmp_path):
+    from pathlib import Path
+
+    run = make_run(tmp_path, "selective")
+    event = model_evaluation()
+    l7 = "model.layers.7.mlp.down_proj.weight"
+    l15 = "model.layers.15.mlp.down_proj.weight"
+    event["comparison"].update(
+        candidate_strategy="selective",
+        factor_mode="both",
+        current_kl=0.0042,
+        candidate_kl=0.0031,
+        select_rows=32,
+        select_current_relative_l2=0.075,
+        select_candidate_relative_l2=0.042,
+        selected_candidate="only_L7:power_of_two",
+        coverage={
+            "sampling_strategy": "balanced",
+            "split_granularity": "prompt_group",
+            "prompt_groups": 4,
+            "fit_prompt_rows": 0,
+            "fit_response_rows": 64,
+            "select_prompt_rows": 0,
+            "select_response_rows": 32,
+            "select_rows": 32,
+            "heldout_prompt_rows": 0,
+            "heldout_response_rows": 32,
+        },
+        candidates=[
+            {
+                "label": "only_L7:power_of_two",
+                "kind": "single_layer",
+                "factor_mode": "power_of_two",
+                "targets": [l7],
+                "status": "evaluated",
+                "select_relative_l2": 0.042,
+                "heldout_relative_l2": 0.04,
+                "heldout_kl": 0.0031,
+                "selected": True,
+            },
+            {
+                "label": "all_fitted:continuous",
+                "kind": "all_layers",
+                "factor_mode": "continuous",
+                "targets": [l7, l15],
+                "status": "evaluated",
+                "select_relative_l2": 0.088,
+                "heldout_relative_l2": 0.091,
+                "heldout_kl": 0.0055,
+                "selected": False,
+            },
+        ],
+        local_shadow={
+            "activation_source": "live_recipe",
+            "status": "no_gain",
+            "targets": [],
+            "select_relative_l2": 0.075,
+            "heldout_relative_l2": 0.08,
+            "heldout_kl": 0.0042,
+            "relative_improvement": 0.0,
+            "layers": [
+                {
+                    "target": l7,
+                    "layer": 7,
+                    "action": "refresh",
+                    "selection": "outlier",
+                    "outlier_score": 19.5,
+                    "threshold": 8.0,
+                    "alpha": 0.5,
+                    "fit_rows": 64,
+                    "heldout_rows": 32,
+                    "status": "no_gain",
+                    "reason": None,
+                    "current_relative_l2": 0.031,
+                    "candidate_relative_l2": 0.0312,
+                    "direct_low_precision_relative_l2": None,
+                    "relative_improvement": -0.0064516129032258064,
+                }
+            ],
+        },
+    )
+    log(run / "calibration.jsonl", event)
+    report = load_report(run)
+    assert not report["warnings"]
+    [window] = report["calibration"]["evaluations"]
+    assert window["comparison"]["selected_candidate"] == "only_L7:power_of_two"
+    assert window["comparison"]["local_shadow"]["status"] == "no_gain"
+    html = _html(report, live=False)
+    assert "Held-out full-model logits: local vs model candidates" in html
+    assert "Method &amp; candidate comparison on held-out model reference" in html
+    assert "only_L7:power_of_two" in html
+
+    # Reject spoofed selective proposal that did not beat current on select split.
+    spoofed = json.loads(json.dumps(event))
+    spoofed["comparison"]["select_candidate_relative_l2"] = 0.076
+    log(run / "calibration.jsonl", spoofed)
+    bad_report = load_report(run)
+    assert bad_report["warnings"] and not bad_report["calibration"]["evaluations"]
+
+    # Historical B200 evidence continues to load cleanly with zero warnings.
+    b200_root = Path(__file__).resolve().parents[1] / "docs/experiments/2026-11-29-b200-calibration/evidence"
+    b200_report = load_report(
+        b200_root / "04-smoothquant-resume",
+        related_runs=[b200_root / "03-smoothquant-r2"],
+    )
+    assert not b200_report["warnings"]
+    assert len(b200_report["calibration"]["evaluations"]) == 3

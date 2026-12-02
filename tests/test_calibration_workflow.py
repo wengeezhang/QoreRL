@@ -312,3 +312,34 @@ def test_schedule_uses_completed_updates_at_batch_boundaries():
     assert crosses_interval(19, 22, 20)
     assert not crosses_interval(20, 22, 20)
     assert not crosses_interval(19, 22, 0)
+
+
+def test_selective_head_to_head_workflow_applies_and_publishes_cleanly(tmp_path, cluster):
+    selective_cfg = Path(__file__).resolve().parents[1] / "configs/grpo_cpu_smoothquant_selective.json"
+    cfg = replace(TrainConfig.load(selective_cfg), steps=1)
+    paused = run_sync_grpo(cfg, tmp_path / "paused")
+    assert paused["status"] == "awaiting_review"
+    checkpoint = Path(paused["checkpoint"])
+    review = json.loads((checkpoint / "candidate.json").read_text())
+    comp = review["comparison"]
+    assert comp["status"] == "proposed"
+    assert comp["candidate_strategy"] == "selective"
+    assert comp["local_shadow"]["activation_source"] == "live_recipe"
+    assert comp["coverage"]["split_granularity"] == "prompt_group"
+    assert comp["coverage"]["prompt_groups"] == 4
+    assert comp["coverage"]["fit_prompt_rows"] == 6
+
+    accepted = run_sync_grpo(
+        replace(cfg, steps=2),
+        tmp_path / "accepted",
+        resume=checkpoint,
+        accept_candidate=paused["candidate_id"],
+    )
+    assert accepted["status"] in ("completed", "awaiting_review")
+    report = load_report(tmp_path / "accepted", related_runs=[tmp_path / "paused"])
+    assert not report["warnings"]
+    first = report["calibration"]["evaluations"][0]
+    assert first["comparison"] == comp and first["decision"] == "applied"
+    audit = validate_run(tmp_path / "accepted", related_runs=[tmp_path / "paused"], require_calibration=True)
+    checks = {item["name"]: item["status"] for item in audit["checks"]}
+    assert checks["calibration_apply_and_continue"] == "pass"

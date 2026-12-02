@@ -88,13 +88,16 @@ def parse_smoothing_artifact(artifact, *, model, model_revision, recipe_id, targ
     return smoothing_factors
 
 
-def _fit_smoothing_factor(maxima, weight, current_factor, alpha):
+def _fit_smoothing_factor(maxima, weight, current_factor, alpha, *, power_of_two=False):
     weight_maxima = weight.abs().amax(0).double()
     active = (maxima > 0) & (weight_maxima > 0)
     # Channels unseen in the fit window retain their current smoothing factor.
     factor = current_factor.to(device=weight.device).clone()
     # Evaluate in FP64 before rounding the final S to checkpoint precision.
-    factor[active] = (maxima[active].pow(alpha) / weight_maxima[active].pow(1 - alpha)).float()
+    raw = maxima[active].pow(alpha) / weight_maxima[active].pow(1 - alpha)
+    if power_of_two:
+        raw = torch.exp2(torch.round(torch.log2(raw)))
+    factor[active] = raw.float()
     return factor.cpu()
 
 
@@ -127,7 +130,15 @@ def _measure_output_relative_l2(fprop, x, weight, smoothing_factor, reference, r
 
 @torch.no_grad()
 def prepare_smoothquant_candidate(
-    weights, samples, current_smoothing_factors, config, *, fprop=None, allow_layer_expansion=False
+    weights,
+    samples,
+    current_smoothing_factors,
+    config,
+    *,
+    fprop=None,
+    allow_layer_expansion=False,
+    fit_indices=None,
+    eval_indices=None,
 ):
     """Measure a new overlay against direct low precision, or a refresh against the active S.
 
@@ -159,8 +170,13 @@ def prepare_smoothquant_candidate(
 
         fprop = native_mxfp8_linear
     smoothing_factors, evidence = {}, []
+    power_of_two = getattr(config, "factor_mode", "continuous") == "power_of_two"
     for name, maxima, heldout, event in activation_windows(
-        samples, config, explicit_targets=current_smoothing_factors.keys()
+        samples,
+        config,
+        explicit_targets=current_smoothing_factors.keys(),
+        fit_indices=fit_indices,
+        eval_indices=eval_indices,
     ):
         activating = name not in current_smoothing_factors
         event["action"] = "activate" if activating else "refresh"
@@ -209,7 +225,9 @@ def prepare_smoothquant_candidate(
                     fprop, heldout, weight, current_factor, reference, norm
                 )
             event["current_relative_l2"] = current_relative_l2
-            candidate_factor = _fit_smoothing_factor(maxima, weight, current_factor, config.alpha)
+            candidate_factor = _fit_smoothing_factor(
+                maxima, weight, current_factor, config.alpha, power_of_two=power_of_two
+            )
             if not torch.isfinite(candidate_factor).all().item() or not (candidate_factor > 0).all().item():
                 event.update(status="invalid_candidate", reason="scale_outside_positive_fp32_range")
                 continue
