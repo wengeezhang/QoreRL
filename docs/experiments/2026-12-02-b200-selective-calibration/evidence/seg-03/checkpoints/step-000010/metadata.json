@@ -1,0 +1,78 @@
+{
+  "schema": 2,
+  "step": 10,
+  "policy_version": {
+    "weight_version": 10,
+    "recipe_id": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07:907f36cec60ec29bb6f6a4e3676d855859a8bcd765653a537f79549d7fcac23b"
+  },
+  "config": {
+    "learner_backend": "megatron",
+    "rollout_backend": "vllm",
+    "model": "Qwen/Qwen3-1.7B",
+    "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "task_id": "gsm8k",
+    "task_options": {
+      "data_path": "/workspace/data/gsm8k/train-128.jsonl",
+      "sha256": "4651d8eedb2bb73162eb0b29144f42141e410d237e1c6ffeec8a4450eaf3c7a2"
+    },
+    "seed": 42,
+    "steps": 10,
+    "prompts_per_step": 4,
+    "group_size": 4,
+    "micro_batch_size": 1,
+    "update_epochs": 1,
+    "learning_rate": 1e-06,
+    "clip_epsilon": 0.2,
+    "max_grad_norm": 1.0,
+    "max_new_tokens": 256,
+    "max_model_len": 1024,
+    "rollout_workers": 1,
+    "worker_placement": "collocate",
+    "gpu_memory_utilization": 0.2,
+    "checkpoint_every": 5,
+    "rpc_timeout": 1800,
+    "recipe_id": "smoothquant-mlp-down-v1",
+    "recipe_options": {
+      "precision": "mxfp8",
+      "layers": [
+        7,
+        15,
+        20,
+        25
+      ],
+      "smoothquant_layers": [
+        7,
+        15,
+        20
+      ],
+      "allow_layer_expansion": true
+    },
+    "recipe_observation": {},
+    "recipe_calibration": {
+      "refresh_every_optimizer_steps": 2,
+      "approval": "manual",
+      "evaluation_scope": "model_logits",
+      "sampling_strategy": "balanced",
+      "candidate_strategy": "selective",
+      "factor_mode": "both",
+      "compare_local": true,
+      "discover_outliers": true,
+      "max_rows": 128,
+      "min_relative_improvement": 0.01
+    },
+    "learner_runtime_env": {
+      "py_executable": "/opt/qorerl/envs/learner/bin/python",
+      "env_vars": {
+        "PATH": "/opt/qorerl/envs/learner/bin:/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      }
+    },
+    "rollout_runtime_env": {
+      "py_executable": "/opt/qorerl/envs/rollout/bin/python",
+      "env_vars": {
+        "PATH": "/opt/qorerl/envs/rollout/bin:/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "VLLM_BATCH_INVARIANT": "1"
+      }
+    }
+  },
+  "boundary": "all_rollouts_acknowledged_no_inflight_samples"
+}

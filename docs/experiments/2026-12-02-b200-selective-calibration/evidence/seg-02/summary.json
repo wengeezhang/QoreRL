@@ -1,0 +1,322 @@
+{
+  "schema": 2,
+  "status": "awaiting_review",
+  "candidate_id": "117417dc479a1828f489376725ff2255dfffd0aab0729520fb561118568fd71a",
+  "backend": "megatron/vllm",
+  "worker_placement": "collocate",
+  "first_step": 5,
+  "last_step": 9,
+  "final_metrics": {
+    "loss": 9.581819176673889e-05,
+    "ratio_mean": 1.0020383415912164,
+    "abs_log_ratio_mean": 0.005939297612939386,
+    "clip_fraction": 0.0,
+    "pre_update_ratio_mean": 1.0020383415912164,
+    "pre_update_abs_log_ratio_mean": 0.005939297612939386,
+    "pre_update_abs_log_ratio_max": 1.4417762756347656,
+    "pre_update_clip_fraction": 0.0,
+    "gradient_norm": 2.7068228721618652,
+    "optimizer_steps": 6,
+    "skipped_zero_advantage": false,
+    "weight_version": 9,
+    "step": 9,
+    "reward_mean": 0.9375,
+    "nonzero_advantage_fraction": 0.25,
+    "response_length_mean": 120.9375,
+    "truncated_fraction": 0.0,
+    "rollout_seconds": 3.2913486091420054,
+    "train_seconds": 6.778243907028809,
+    "sync_seconds": 41.32407614309341,
+    "final_answer_valid_fraction": 0.9375
+  },
+  "policy_version": {
+    "weight_version": 9,
+    "recipe_id": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07:a56beab122ffcd99dc71caec2ccc4ae1ea6ef6a01c58b146300e9a8cb9c9ad0a"
+  },
+  "checkpoint": "/workspace/results/b200-selective-20261202/seg-02/checkpoints/step-000009-before-calibration",
+  "seconds": 729.1465594160836,
+  "native_gpu_executed": true,
+  "native_gpu_acceptance": "not_evaluated",
+  "execution": [
+    {
+      "schema": 2,
+      "name": "mxfp8-smoothquant-mlp-down-v1",
+      "scope": "mlp.down_proj",
+      "layers": [
+        7,
+        15,
+        20,
+        25
+      ],
+      "hadamard_block_size": null,
+      "seed": 0,
+      "transform": "smoothquant-input-channel-v1",
+      "quantization": "e4m3-e8m0-block32",
+      "allow_layer_expansion": true,
+      "smoothquant_layers": [
+        7,
+        15,
+        20
+      ],
+      "identity": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07:a56beab122ffcd99dc71caec2ccc4ae1ea6ef6a01c58b146300e9a8cb9c9ad0a",
+      "targets": {
+        "model.layers.15.mlp.down_proj.weight": [
+          2048,
+          6144
+        ],
+        "model.layers.20.mlp.down_proj.weight": [
+          2048,
+          6144
+        ],
+        "model.layers.25.mlp.down_proj.weight": [
+          2048,
+          6144
+        ],
+        "model.layers.7.mlp.down_proj.weight": [
+          2048,
+          6144
+        ]
+      },
+      "validation": "experimental_gpu_validation_pending",
+      "other_operators": "bf16_baseline",
+      "smoothquant_targets": [
+        "model.layers.15.mlp.down_proj.weight",
+        "model.layers.20.mlp.down_proj.weight",
+        "model.layers.25.mlp.down_proj.weight",
+        "model.layers.7.mlp.down_proj.weight"
+      ],
+      "smoothing_factor_digest": "a56beab122ffcd99dc71caec2ccc4ae1ea6ef6a01c58b146300e9a8cb9c9ad0a",
+      "preset_identity": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07",
+      "eligible_targets": [
+        "model.layers.15.mlp.down_proj.weight",
+        "model.layers.20.mlp.down_proj.weight",
+        "model.layers.25.mlp.down_proj.weight",
+        "model.layers.7.mlp.down_proj.weight"
+      ],
+      "backend": "transformer_engine_native_mxfp8",
+      "transformer_engine_version": "2.18.0",
+      "device": "cuda:0",
+      "gpu_name": "NVIDIA B200",
+      "compute_capability": [
+        10,
+        0
+      ],
+      "operand_format": "e4m3",
+      "scale_format": "e8m0",
+      "block_size": 32,
+      "output_and_gradient_dtype": "bfloat16",
+      "fprop": "mxfp8_e4m3",
+      "dgrad": "mxfp8_e4m3",
+      "wgrad": "mxfp8_e4m3",
+      "parameter_export": "canonical_bf16",
+      "gradient_return": "bf16_in_canonical_basis",
+      "calls": {
+        "model.layers.7.mlp.down_proj.weight": 64,
+        "model.layers.15.mlp.down_proj.weight": 64,
+        "model.layers.20.mlp.down_proj.weight": 64,
+        "model.layers.25.mlp.down_proj.weight": 64
+      },
+      "environment": {
+        "pid": 3427,
+        "python": "3.12.13",
+        "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+        "packages": {
+          "torch": "2.13.0",
+          "ray": "2.49.2",
+          "transformers": "5.12.1",
+          "transformer_engine": "2.18.0",
+          "megatron-core": "0.19.2",
+          "megatron-bridge": "0.6.2",
+          "vllm": null
+        },
+        "cuda_build": "13.0",
+        "cuda_available": true,
+        "numerical_environment": {
+          "VLLM_BATCH_INVARIANT": null,
+          "NVTE_FLASH_ATTN": "1",
+          "NVTE_FUSED_ATTN": "1",
+          "NVTE_UNFUSED_ATTN": "1"
+        },
+        "devices": [
+          {
+            "index": 0,
+            "name": "NVIDIA B200",
+            "capability": [
+              10,
+              0
+            ],
+            "total_bytes": 191495471104,
+            "allocated_bytes": 31079570432,
+            "reserved_bytes": 42217766912,
+            "peak_allocated_bytes": 41406298624,
+            "peak_reserved_bytes": 42217766912
+          }
+        ],
+        "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+      }
+    },
+    {
+      "identity": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07:a56beab122ffcd99dc71caec2ccc4ae1ea6ef6a01c58b146300e9a8cb9c9ad0a",
+      "workers": [
+        {
+          "schema": 2,
+          "name": "mxfp8-smoothquant-mlp-down-v1",
+          "scope": "mlp.down_proj",
+          "layers": [
+            7,
+            15,
+            20,
+            25
+          ],
+          "hadamard_block_size": null,
+          "seed": 0,
+          "transform": "smoothquant-input-channel-v1",
+          "quantization": "e4m3-e8m0-block32",
+          "allow_layer_expansion": true,
+          "smoothquant_layers": [
+            7,
+            15,
+            20
+          ],
+          "identity": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07:a56beab122ffcd99dc71caec2ccc4ae1ea6ef6a01c58b146300e9a8cb9c9ad0a",
+          "targets": {
+            "model.layers.15.mlp.down_proj.weight": [
+              2048,
+              6144
+            ],
+            "model.layers.20.mlp.down_proj.weight": [
+              2048,
+              6144
+            ],
+            "model.layers.25.mlp.down_proj.weight": [
+              2048,
+              6144
+            ],
+            "model.layers.7.mlp.down_proj.weight": [
+              2048,
+              6144
+            ]
+          },
+          "validation": "experimental_gpu_validation_pending",
+          "other_operators": "bf16_baseline",
+          "smoothquant_targets": [
+            "model.layers.15.mlp.down_proj.weight",
+            "model.layers.20.mlp.down_proj.weight",
+            "model.layers.25.mlp.down_proj.weight",
+            "model.layers.7.mlp.down_proj.weight"
+          ],
+          "smoothing_factor_digest": "a56beab122ffcd99dc71caec2ccc4ae1ea6ef6a01c58b146300e9a8cb9c9ad0a",
+          "preset_identity": "mxfp8-smoothquant-mlp-down-v1:f07fd547d3322d07",
+          "eligible_targets": [
+            "model.layers.15.mlp.down_proj.weight",
+            "model.layers.20.mlp.down_proj.weight",
+            "model.layers.25.mlp.down_proj.weight",
+            "model.layers.7.mlp.down_proj.weight"
+          ],
+          "backend": "vllm_flashinfer_cutlass_native_mxfp8",
+          "vllm_version": "0.32.0",
+          "flashinfer_version": "0.7.0.post1",
+          "torch_version": "2.13.0+cu130",
+          "cuda_version": "13.0",
+          "gpu_name": "NVIDIA B200",
+          "compute_capability": [
+            10,
+            0
+          ],
+          "quantizer": "vllm.mxfp8_e4m3_quantize/flashinfer_cute_dsl",
+          "train_rollout_numerical_agreement": "unvalidated",
+          "runtime_targets": [
+            {
+              "canonical_weight": "model.layers.7.mlp.down_proj.weight",
+              "runtime_module": "model.layers.7.mlp.down_proj",
+              "shape": [
+                2048,
+                6144
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 0,
+              "cache_bytes": 12976128
+            },
+            {
+              "canonical_weight": "model.layers.15.mlp.down_proj.weight",
+              "runtime_module": "model.layers.15.mlp.down_proj",
+              "shape": [
+                2048,
+                6144
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 0,
+              "cache_bytes": 12976128
+            },
+            {
+              "canonical_weight": "model.layers.20.mlp.down_proj.weight",
+              "runtime_module": "model.layers.20.mlp.down_proj",
+              "shape": [
+                2048,
+                6144
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 0,
+              "cache_bytes": 12976128
+            },
+            {
+              "canonical_weight": "model.layers.25.mlp.down_proj.weight",
+              "runtime_module": "model.layers.25.mlp.down_proj",
+              "shape": [
+                2048,
+                6144
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 0,
+              "cache_bytes": 12976128
+            }
+          ],
+          "ready": true,
+          "refresh_count": 7,
+          "execution_counter_scope": "since_latest_refresh",
+          "canonical_weights_retained": true,
+          "refit_cache_strategy": "build_new_carriers_then_publish",
+          "all_targets_executed": false,
+          "environment": {
+            "pid": 3867,
+            "python": "3.12.13",
+            "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+            "packages": {
+              "torch": "2.13.0",
+              "ray": "2.49.2",
+              "transformers": "5.19.0",
+              "transformer_engine": "2.18.0",
+              "megatron-core": null,
+              "megatron-bridge": null,
+              "vllm": "0.32.0"
+            },
+            "cuda_build": "13.0",
+            "cuda_available": true,
+            "numerical_environment": {
+              "VLLM_BATCH_INVARIANT": "1",
+              "NVTE_FLASH_ATTN": null,
+              "NVTE_FUSED_ATTN": null,
+              "NVTE_UNFUSED_ATTN": null
+            },
+            "devices": [
+              {
+                "index": 0,
+                "name": "NVIDIA B200",
+                "capability": [
+                  10,
+                  0
+                ],
+                "total_bytes": 191495471104,
+                "allocated_bytes": 36649947648,
+                "reserved_bytes": 39701184512,
+                "peak_allocated_bytes": 38059230208,
+                "peak_reserved_bytes": 39701184512
+              }
+            ],
+            "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+          }
+        }
+      ]
+    }
+  ]
+}

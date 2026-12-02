@@ -1,0 +1,10 @@
+{
+  "gpu": "NVIDIA B200",
+  "driver": "595.112.07",
+  "interval_seconds": 2,
+  "samples": 868,
+  "first_timestamp": "2026/12/02 09:49:38.731",
+  "last_timestamp": "2026/12/02 10:24:09.805",
+  "peak_used_mib": 81950,
+  "total_mib": 183359
+}

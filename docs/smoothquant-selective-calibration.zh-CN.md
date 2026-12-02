@@ -210,5 +210,5 @@ uv run qorerl inspect \
    - 当前为在 `inspect` 计分板中同时展示落选候选的诊断参考值，候选评估重放了窗口内的全部序列（选择决策严格只读 `select` 分数）；若后续在更大模型或更多目标层上追求极致的校准墙钟耗时，可在筛选阶段仅对 `select` 题组执行前向，只对唯一 `winner` 执行 `heldout` 题组前向。
 3. **首个回答 token 的预测位偏移**：
    - Causal LM 中预测第 1 个回答 token `response_ids[0]` 的前向位置位于 `pos = len(prompt_ids) - 1`（题干最后一个 token 处），当前沿用既有口径以 `pos >= len(prompt_ids)` 统计 `response` 输入行（即从预测第 2 个回答 token 起算）。
-4. **CPU 演示不替代原生 GPU 验收**：
-   - 本文第 4.3 节来自 CPU 模拟算子，仅验证控制流、无偏切分与 `inspect` 证据链路。**原生 B200 上 Qwen3 MXFP8 非平凡 `S` 获批、双端缓存生效并继续采样的端到端实证，以及最终 RL 训练质量/成本收益，仍需在真实 GPU 实验上独立验收。**
+4. **原生 B200 真机闭环已验证（2026-12-02）**：
+   - 本文第 4.3 节来自 CPU 模拟算子；同日已在单张 NVIDIA B200（`Qwen3-1.7B + GSM8K` 同条件对照）上完成真机实测（详见 [2026-12-02 B200 选择性校准报告](experiments/2026-12-02-b200-selective-calibration/README.zh-CN.md) 与真实导出的 [report.html](experiments/2026-12-02-b200-selective-calibration/report.html)）：Step 5 选出 `positive_subset:power_of_two`（`L7 + L25`）在独立 `heldout` 题组改善 **`-4.96%`**（同期真 `local` 为 `0%`、4 层连续捆绑恶化 `+5.25%`），Step 7 成功拦截真 `local` 误判恶化 `+0.66%` 的候选，Step 9 选出 `all_fitted:continuous` 改善 **`-12.94%`**，两次非平凡 `S` 发布均通过 `calibration_apply_and_continue` 验收。多随机种子下的端到端 RL 任务质量与吞吐收益仍作为独立基准项评估。
