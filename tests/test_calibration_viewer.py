@@ -321,6 +321,24 @@ def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tm
     assert "Calibration window" in html and "Run segment" in html
     assert "only_L7:power_of_two" in html
 
+    # Select-only non-selected candidates (heldout=None) and max_singleton_layers validate cleanly.
+    fast_event = json.loads(json.dumps(event))
+    fast_event["comparison"]["max_singleton_layers"] = 1
+    fast_event["comparison"]["candidates"][1]["heldout_relative_l2"] = None
+    fast_event["comparison"]["candidates"][1]["heldout_kl"] = None
+    log(run / "calibration.jsonl", fast_event)
+    fast_report = load_report(run)
+    assert not fast_report["warnings"]
+    assert fast_report["calibration"]["evaluations"][0]["comparison"]["max_singleton_layers"] == 1
+    fast_html = _html(fast_report, live=False)
+    assert "Skipped (select-only)" in fast_html
+
+    # Selected winner missing heldout_relative_l2 must still be rejected as malformed.
+    missing_winner_hold = json.loads(json.dumps(fast_event))
+    missing_winner_hold["comparison"]["candidates"][0]["heldout_relative_l2"] = None
+    log(run / "calibration.jsonl", missing_winner_hold)
+    assert load_report(run)["warnings"]
+
     # Reject spoofed selective proposal that did not beat current on select split.
     spoofed = json.loads(json.dumps(event))
     spoofed["comparison"]["select_candidate_relative_l2"] = 0.076

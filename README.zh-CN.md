@@ -24,7 +24,7 @@ Recipe Insights 逐层展示每种方案的开销和数值效果。启用探针�
 *此图使用合成数据演示界面；真实校准报告见下方链接。*
 
 **真实 GPU 记录：**
-- **最新阶段性成果（2026-12-02）：**[B200 原生验证：选择性整模型 SmoothQuant 校准与真 `local` 同台对照](docs/b200-selective-calibration-report.zh-CN.md)（含 [改版原理拆解](docs/smoothquant-selective-calibration.zh-CN.md) 与免 GPU 直接打开的 [report.html](docs/experiments/2026-12-02-b200-selective-calibration/report.html)）在同等 B200 条件下修复单题采样偏置并引入选择性搜索后，分别实现 **`-4.96%`**（Step 5 双层 $2^k$ 子集）与 **`-12.94%`**（Step 9）留出集整模型 logits 误差改善，完整走通“审批 → 发布至 vLLM → 后续批次继续采样”闭环；跨引擎尾部 log-prob 诊断门槛仍待收敛。
+- **最新阶段性成果（2026-12-02）：**[B200 原生验证：选择性整模型 SmoothQuant 校准与真 `local` 同台对照](docs/b200-selective-calibration-report.zh-CN.md)（含 [改版原理拆解](docs/smoothquant-selective-calibration.zh-CN.md)、[60+ 层超大模型四级加速架构](docs/large-model-calibration-scaling.zh-CN.md) 与免 GPU 直接打开的 [report.html](docs/experiments/2026-12-02-b200-selective-calibration/report.html)）在同等 B200 条件下修复单题采样偏置并引入选择性搜索后，分别实现 **`-4.96%`**（Step 5 双层 $2^k$ 子集）与 **`-12.94%`**（Step 9）留出集整模型 logits 误差改善，完整走通“审批 → 发布至 vLLM → 后续批次继续采样”闭环；跨引擎尾部 log-prob 诊断门槛仍待收敛。
 - **首轮对照基线（2026-11-29）：**[B200 上的首轮 SmoothQuant 校准](docs/experiments/2026-11-29-b200-calibration/README.zh-CN.md)记录了改版前固定全捆绑与前缀采样下三次候选均被拒绝的原始数据。
 
 [实验价值与设计收获](docs/experiment-lessons.zh-CN.md)总结哪些实测结果改变了 recipe 设计判断，以及下一步应该验证什么。

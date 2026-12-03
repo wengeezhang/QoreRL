@@ -38,6 +38,9 @@ class CalibrationConfig:
     candidate_strategy: str = "all"
     factor_mode: str = "continuous"
     compare_local: bool = False
+    max_singleton_layers: int | None = None
+    evaluate_all_heldout: bool = False
+    cache_prefix_activations: bool = True
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -50,6 +53,14 @@ class CalibrationConfig:
             raise ValueError("factor_mode must be continuous, power_of_two, or both")
         if type(self.compare_local) is not bool:
             raise ValueError("compare_local must be boolean")
+        if type(self.evaluate_all_heldout) is not bool:
+            raise ValueError("evaluate_all_heldout must be boolean")
+        if type(self.cache_prefix_activations) is not bool:
+            raise ValueError("cache_prefix_activations must be boolean")
+        if self.max_singleton_layers is not None and (
+            type(self.max_singleton_layers) is not int or self.max_singleton_layers < 1
+        ):
+            raise ValueError("max_singleton_layers must be a positive integer or None")
         if self.evaluation_scope == "model_logits" and self.discovery_only:
             raise ValueError("model_logits requires candidate evaluation, not discovery_only")
         if self.evaluation_scope != "model_logits":
@@ -59,8 +70,14 @@ class CalibrationConfig:
                 raise ValueError("factor_mode='both' requires model_logits evaluation")
             if self.compare_local:
                 raise ValueError("compare_local requires model_logits evaluation")
+            if not self.cache_prefix_activations:
+                raise ValueError("cache_prefix_activations applies to model_logits evaluation")
         if self.factor_mode == "both" and self.candidate_strategy != "selective":
             raise ValueError("factor_mode='both' requires selective candidate_strategy")
+        if self.max_singleton_layers is not None and self.candidate_strategy != "selective":
+            raise ValueError("max_singleton_layers requires selective candidate_strategy")
+        if self.evaluate_all_heldout and self.candidate_strategy != "selective":
+            raise ValueError("evaluate_all_heldout requires selective candidate_strategy")
         if self.evaluation_scope == "model_logits" and self.max_activation_relative_l2 is not None:
             raise ValueError("model_logits uses max_logits_relative_l2, not max_activation_relative_l2")
         if self.evaluation_scope == "local" and self.max_logits_relative_l2 is not None:

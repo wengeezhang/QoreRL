@@ -5,13 +5,23 @@ recorded contexts with canonical, active or provisional recipe state. It never
 updates optimizer state or publishes a policy.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 
 import torch
 
 from qorerl.engines.single_rank_learner import _CalibrationInputs, calibration_sequences
 from qorerl.recipes.calibration import NonfiniteLogits
+
+
+def _clone_cached(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().clone()
+    if isinstance(value, tuple):
+        return tuple(_clone_cached(v) for v in value)
+    if isinstance(value, list):
+        return [_clone_cached(v) for v in value]
+    return value
 
 
 def _assign_splits(row_meta, *, strategy, use_select):
@@ -61,6 +71,7 @@ class CalibrationReplay:
             use_select = getattr(cal_cfg, "candidate_strategy", "all") == "selective"
         self.sampling_strategy = sampling_strategy
         self.use_select = bool(use_select)
+        self.cache_prefix_activations = bool(getattr(cal_cfg, "cache_prefix_activations", True))
         entries = list(calibration_sequences(trajectories, max_rows, strategy=sampling_strategy))
         self.sequences = [(tokens, shared) for tokens, shared, _, _ in entries]
         self._initial_sequences = list(self.sequences)
@@ -77,6 +88,8 @@ class CalibrationReplay:
         self.select_rows = len(self.select_indices)
         self.heldout_rows = len(self.heldout_indices)
         self.reference_execution = "cpu_fixture" if learner.cfg.is_cpu_test else "bf16"
+        self._select_plan, self._heldout_plan = self._build_split_plans()
+        self._prefix_caches = {"select": {}, "heldout": {}}
 
         def _count(indices, is_resp):
             return sum(1 for i in indices if row_meta[i][1] is is_resp)
@@ -93,6 +106,26 @@ class CalibrationReplay:
             "heldout_prompt_rows": _count(self.heldout_indices, False),
             "heldout_response_rows": _count(self.heldout_indices, True),
         }
+
+    def _build_split_plans(self):
+        select_set = set(self.select_indices)
+        heldout_set = set(self.heldout_indices)
+        select_plan, heldout_plan = [], []
+        offset = 0
+        for seq_idx, (tokens, shared) in enumerate(self.sequences):
+            new_rows = len(tokens) - shared
+            sel_pos = [shared + k for k in range(new_rows) if (offset + k) in select_set]
+            if sel_pos:
+                select_plan.append((seq_idx, tokens, sel_pos))
+            hold_pos = [shared + k for k in range(new_rows) if (offset + k) in heldout_set]
+            if hold_pos:
+                heldout_plan.append((seq_idx, tokens, hold_pos))
+            offset += new_rows
+        return select_plan, heldout_plan
+
+    def clear_prefix_cache(self):
+        for cache in self._prefix_caches.values():
+            cache.clear()
 
     @contextmanager
     def _execution(self, *, reference=False, state=None, capture=None):
@@ -132,56 +165,206 @@ class CalibrationReplay:
             for module, training in modes:
                 module.training = training
 
-    def run_splits(self, *, reference=False, state=None, collect_inputs=False):
-        """Return bounded projection inputs, select logits, and held-out logits on CPU.
+    @contextmanager
+    def _prefix_cache_scope(self, split_name, *, record_layers=(), start_layer=None):
+        if not self.cache_prefix_activations:
+            yield
+            return
+        model = self.learner.model
+        raw = model.module if hasattr(model, "module") and hasattr(model.module, "decoder") else model
+        store = self._prefix_caches[split_name]
+        with ExitStack() as cleanup:
+            if hasattr(raw, "_prefix_cache"):
+                cleanup.callback(setattr, raw, "_prefix_cache", getattr(raw, "_prefix_cache", None))
+                if record_layers:
+                    store.clear()
+                    raw._prefix_cache = {"mode": "record", "layers": set(record_layers), "store": store}
+                elif start_layer is not None and start_layer in store:
+                    raw._prefix_cache = {
+                        "mode": "replay",
+                        "start_layer": start_layer,
+                        "state": store[start_layer],
+                    }
+                yield
+                return
 
-        Each full forward generates its own activations. Fitting positions never
-        contribute to either evaluation split.
-        """
-        targets = tuple(self.learner.recipe_state.observation_targets)
-        capture = _CalibrationInputs(targets) if collect_inputs else None
+            layers = getattr(getattr(raw, "decoder", None), "layers", None)
+            if layers is not None and all(type(layer) is not torch.nn.Module for layer in layers):
+                if record_layers:
+                    store.clear()
+                    for target_idx in sorted({idx for idx in record_layers if 0 < idx <= len(layers)}):
+                        prev_layer = layers[target_idx - 1]
+
+                        def _save_hook(_mod, _args, output, key=target_idx):
+                            store[key] = _clone_cached(output)
+
+                        cleanup.callback(prev_layer.register_forward_hook(_save_hook).remove)
+                elif start_layer is not None and 0 < start_layer <= len(layers) and start_layer in store:
+                    saved = store[start_layer]
+                    tuple_tail = (None,) * (len(saved) - 1) if isinstance(saved, tuple) else None
+                    for idx in range(start_layer - 1):
+                        layer = layers[idx]
+                        if "forward" in layer.__dict__:
+                            cleanup.callback(setattr, layer, "forward", layer.__dict__["forward"])
+                        else:
+                            cleanup.callback(delattr, layer, "forward")
+
+                        def _noop(*args, _tail=tuple_tail, **kwargs):
+                            h = args[0] if args else kwargs.get("hidden_states")
+                            return (h, *_tail) if _tail is not None else h
+
+                        layer.forward = _noop
+
+                    boundary = layers[start_layer - 1]
+                    if "forward" in boundary.__dict__:
+                        cleanup.callback(setattr, boundary, "forward", boundary.__dict__["forward"])
+                    else:
+                        cleanup.callback(delattr, boundary, "forward")
+
+                    def _inject(*_args, _saved=saved, **_kwargs):
+                        return _clone_cached(_saved)
+
+                    boundary.forward = _inject
+            yield
+
+    def _validate_logits(self, logits, batch_size, seq_len):
+        if not isinstance(logits, torch.Tensor) or not logits.is_floating_point():
+            raise ValueError("Calibration requires [batch, sequence, vocabulary] floating-point logits")
+        if not torch.isfinite(logits).all().item():
+            raise NonfiniteLogits("Nonfinite full-model logits")
+        if logits.ndim != 3 or logits.shape[:2] != (batch_size, seq_len) or not logits.shape[-1]:
+            raise ValueError("Calibration requires [batch, sequence, vocabulary] floating-point logits")
+
+    def _forward_plan(self, split_name, plan, *, record_layers=(), start_layer=None):
+        if not plan:
+            return torch.empty(0, 0)
+        pad_id = getattr(self.learner, "pad_id", 0)
+        max_len = max(len(tokens) for _, tokens, _ in plan)
+        if len(plan) == 1:
+            batch_ids = torch.tensor([plan[0][1]], dtype=torch.long, device=self.learner.device)
+        else:
+            batch_ids = torch.full(
+                (len(plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
+            )
+            for row_idx, (_, tokens, _) in enumerate(plan):
+                batch_ids[row_idx, : len(tokens)] = torch.tensor(
+                    tokens, dtype=torch.long, device=self.learner.device
+                )
+        with self._prefix_cache_scope(split_name, record_layers=record_layers, start_layer=start_layer):
+            logits = self.learner.logits(batch_ids)
+        self._validate_logits(logits, len(plan), max_len)
+        parts = [
+            logits[row_idx, positions].detach().float().cpu().clone()
+            for row_idx, (_, _, positions) in enumerate(plan)
+        ]
+        del logits
+        return torch.cat(parts) if parts else torch.empty(0, 0)
+
+    def run_selective(
+        self,
+        *,
+        reference=False,
+        state=None,
+        collect_inputs=False,
+        need_select=True,
+        need_heldout=True,
+        record_prefix_layers=(),
+        start_layer=None,
+    ):
+        """Execute only the requested splits using batched forwards and optional prefix caching."""
         custom = self.sequences != self._initial_sequences
-        select_set = set() if custom else set(self.select_indices)
-        heldout_set = set() if custom else set(self.heldout_indices)
-        select_rows, logits_rows = [], []
-        offset = 0
-        with self._execution(reference=reference, state=state, capture=capture):
-            for tokens, shared in self.sequences:
-                if capture is not None:
-                    capture.begin_sequence(len(tokens), shared)
-                logits = self.learner.logits(torch.tensor([tokens], device=self.learner.device))
-                if (
-                    not isinstance(logits, torch.Tensor)
-                    or logits.ndim != 3
-                    or logits.shape[:2] != (1, len(tokens))
-                    or not logits.shape[-1]
-                    or not logits.is_floating_point()
-                ):
-                    raise ValueError("Calibration requires [1, sequence, vocabulary] floating-point logits")
-                if not torch.isfinite(logits).all().item():
-                    raise NonfiniteLogits("Nonfinite full-model logits")
-                if capture is not None and capture.seen != capture.rows.keys():
-                    raise ValueError("Calibration replay did not execute every scoped target")
-                new_rows = len(tokens) - shared
-                if custom:
+        if custom:
+            self.clear_prefix_cache()
+            targets = tuple(self.learner.recipe_state.observation_targets)
+            capture = _CalibrationInputs(targets) if collect_inputs else None
+            logits_rows = []
+            offset = 0
+            with self._execution(reference=reference, state=state, capture=capture):
+                for tokens, shared in self.sequences:
+                    if capture is not None:
+                        capture.begin_sequence(len(tokens), shared)
+                    logits = self.learner.logits(torch.tensor([tokens], device=self.learner.device))
+                    self._validate_logits(logits, 1, len(tokens))
+                    if capture is not None and capture.seen != capture.rows.keys():
+                        raise ValueError("Calibration replay did not execute every scoped target")
+                    new_rows = len(tokens) - shared
                     start = shared + max(0, self.fit_rows - offset)
                     if start < len(tokens):
                         logits_rows.append(logits[0, start:].detach().float().cpu().clone())
+                    offset += new_rows
+                    del logits
+            inputs = {name: torch.cat(parts) for name, parts in capture.rows.items()} if capture else {}
+            heldout_out = torch.cat(logits_rows) if logits_rows else torch.empty(0, 0)
+            return inputs, torch.empty(0, 0), heldout_out
+
+        targets = tuple(self.learner.recipe_state.observation_targets)
+        capture = _CalibrationInputs(targets) if collect_inputs else None
+        installation = self.learner.recipe_installation
+        rec_layers = tuple(record_prefix_layers) if state is None and not reference else ()
+        use_start = start_layer if state is not None and not reference else None
+        unpadded_single_logits = {}
+        with self._execution(reference=reference, state=state, capture=capture):
+            if capture is not None:
+                for seq_idx, (tokens, shared) in enumerate(self.sequences):
+                    capture.begin_sequence(len(tokens), shared)
+                    logits = self.learner.logits(torch.tensor([tokens], device=self.learner.device))
+                    self._validate_logits(logits, 1, len(tokens))
+                    if capture.seen != capture.rows.keys():
+                        raise ValueError("Calibration replay did not execute every scoped target")
+                    if not rec_layers:
+                        if need_select and len(self._select_plan) == 1 and self._select_plan[0][0] == seq_idx:
+                            pos = self._select_plan[0][2]
+                            unpadded_single_logits["select"] = logits[0, pos].detach().float().cpu().clone()
+                        if (
+                            need_heldout
+                            and len(self._heldout_plan) == 1
+                            and self._heldout_plan[0][0] == seq_idx
+                        ):
+                            pos = self._heldout_plan[0][2]
+                            unpadded_single_logits["heldout"] = logits[0, pos].detach().float().cpu().clone()
+                    del logits
+                installation.calibrator = None
+
+            if need_select and self._select_plan:
+                if "select" in unpadded_single_logits:
+                    select_out = unpadded_single_logits["select"]
                 else:
-                    sel_pos = [shared + k for k in range(new_rows) if (offset + k) in select_set]
-                    if sel_pos:
-                        select_rows.append(logits[0, sel_pos].detach().float().cpu().clone())
-                    hold_pos = [shared + k for k in range(new_rows) if (offset + k) in heldout_set]
-                    if hold_pos:
-                        logits_rows.append(logits[0, hold_pos].detach().float().cpu().clone())
-                offset += new_rows
-                del logits
+                    select_out = self._forward_plan(
+                        "select", self._select_plan, record_layers=rec_layers, start_layer=use_start
+                    )
+            else:
+                select_out = torch.empty(0, 0)
+
+            if need_heldout and self._heldout_plan:
+                if "heldout" in unpadded_single_logits:
+                    heldout_out = unpadded_single_logits["heldout"]
+                else:
+                    heldout_out = self._forward_plan(
+                        "heldout", self._heldout_plan, record_layers=rec_layers, start_layer=use_start
+                    )
+            else:
+                heldout_out = torch.empty(0, 0)
+
         inputs = {name: torch.cat(parts) for name, parts in capture.rows.items()} if capture else {}
-        select_out = torch.cat(select_rows) if select_rows else torch.empty(0, 0)
-        heldout_out = torch.cat(logits_rows) if logits_rows else torch.empty(0, 0)
         return inputs, select_out, heldout_out
+
+    def run_splits(self, *, reference=False, state=None, collect_inputs=False):
+        """Return bounded projection inputs, select logits, and held-out logits on CPU."""
+        return self.run_selective(
+            reference=reference,
+            state=state,
+            collect_inputs=collect_inputs,
+            need_select=self.use_select,
+            need_heldout=True,
+        )
 
     def run(self, *, reference=False, state=None, collect_inputs=False):
         """Return bounded projection inputs and held-out logits on CPU."""
-        inputs, _, heldout = self.run_splits(reference=reference, state=state, collect_inputs=collect_inputs)
+        inputs, _, heldout = self.run_selective(
+            reference=reference,
+            state=state,
+            collect_inputs=collect_inputs,
+            need_select=False,
+            need_heldout=True,
+        )
         return inputs, heldout

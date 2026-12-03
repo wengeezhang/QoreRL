@@ -239,6 +239,19 @@ def test_individually_better_projections_can_fail_the_joint_gate(monkeypatch):
         {"evaluation_scope": "model_logits", "factor_mode": "both"},
         {"compare_local": True},
         {"evaluation_scope": "model_logits", "candidate_strategy": "selective", "max_rows": 2},
+        {"evaluation_scope": "model_logits", "max_singleton_layers": 2},
+        {
+            "evaluation_scope": "model_logits",
+            "candidate_strategy": "selective",
+            "max_singleton_layers": 0,
+        },
+        {
+            "evaluation_scope": "model_logits",
+            "candidate_strategy": "selective",
+            "max_singleton_layers": True,
+        },
+        {"evaluation_scope": "model_logits", "evaluate_all_heldout": True},
+        {"cache_prefix_activations": False},
     ],
 )
 def test_invalid_scope_and_threshold_combinations(options):
@@ -445,3 +458,253 @@ def test_power_of_two_factor_mode_produces_exact_dyadic_scales():
         t = torch.tensor(values, dtype=torch.float64)
         exponents = torch.log2(t)
         torch.testing.assert_close(exponents, torch.round(exponents), rtol=0, atol=0)
+
+
+def test_select_only_screening_and_batched_replay_match_full_evaluation(monkeypatch):
+    """Proposals 1 & 2: select-only screening + batched forwards preserve exact decisions with less work."""
+    from types import SimpleNamespace
+
+    cfg_fast, learner_fast, _ = setup(
+        recipe_options={"layers": [0, 1, 2], "smoothquant_layers": [0, 1], "allow_layer_expansion": True},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="both",
+        evaluate_all_heldout=False,
+        cache_prefix_activations=True,
+    )
+    trajectories = [
+        SimpleNamespace(
+            group_id=gid,
+            sample_id=sid,
+            prompt_ids=(1, 4 + (gid % 6), 5 + (gid % 3)),
+            response_ids=tuple([4 + ((gid + sid + p) % 8) for p in range(4 + (gid % 3))] + [2]),
+            policy_version=learner_fast.policy_version,
+        )
+        for gid in range(8)
+        for sid in range(2)
+    ]
+    batch = TrainingBatch(
+        trajectories,
+        torch.ones(len(trajectories)),
+        torch.zeros(len(trajectories)),
+        learner_fast.policy_version,
+    )
+
+    # Verify Proposal 2: variable-length multi-sequence select/heldout splits run as batched 2D forwards
+    # and match 1-by-1 unpadded sequence forwards.
+    replay = CalibrationReplay(learner_fast, trajectories, 64)
+    assert len(replay._select_plan) >= 2 and len(replay._heldout_plan) >= 2
+    batch_shapes = []
+    orig_logits = learner_fast.logits
+
+    def tracked_logits(ids):
+        batch_shapes.append(tuple(ids.shape))
+        return orig_logits(ids)
+
+    monkeypatch.setattr(learner_fast, "logits", tracked_logits)
+    _, sel_batched, hold_batched = replay.run_selective(need_select=True, need_heldout=True)
+    assert any(b > 1 for b, _ in batch_shapes)
+
+    sel_serial = torch.cat(
+        [orig_logits(torch.tensor([toks]))[0, pos].float() for _, toks, pos in replay._select_plan]
+    )
+    hold_serial = torch.cat(
+        [orig_logits(torch.tensor([toks]))[0, pos].float() for _, toks, pos in replay._heldout_plan]
+    )
+    torch.testing.assert_close(sel_batched, sel_serial, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(hold_batched, hold_serial, rtol=1e-5, atol=1e-5)
+
+    # Verify Proposal 1: evaluate_all_heldout=False produces the exact same winner and held-out scores
+    # as evaluate_all_heldout=True while skipping held-out forwards on non-winning candidates.
+    fast_tokens = [0]
+
+    def count_fast(ids):
+        fast_tokens[0] += ids.numel()
+        return orig_logits(ids)
+
+    monkeypatch.setattr(learner_fast, "logits", count_fast)
+    res_fast = learner_fast.prepare_candidate(batch)
+
+    learner_full = deepcopy(learner_fast)
+    learner_full.cfg = replace(
+        cfg_fast,
+        recipe_calibration={**cfg_fast.recipe_calibration, "evaluate_all_heldout": True},
+    )
+    full_tokens = [0]
+    orig_full_logits = learner_full.model.forward
+
+    def count_full(ids):
+        full_tokens[0] += ids.numel()
+        return orig_full_logits(ids)
+
+    monkeypatch.setattr(learner_full, "logits", count_full)
+    res_full = learner_full.prepare_candidate(batch)
+
+    assert fast_tokens[0] < full_tokens[0]
+    assert res_fast.comparison["selected_candidate"] == res_full.comparison["selected_candidate"]
+    assert res_fast.comparison["targets"] == res_full.comparison["targets"]
+    assert res_fast.comparison["select_candidate_relative_l2"] == pytest.approx(
+        res_full.comparison["select_candidate_relative_l2"]
+    )
+    assert res_fast.comparison["candidate_relative_l2"] == pytest.approx(
+        res_full.comparison["candidate_relative_l2"]
+    )
+    assert res_fast.comparison["candidate_kl"] == pytest.approx(res_full.comparison["candidate_kl"])
+    non_selected = [c for c in res_fast.comparison["candidates"] if not c["selected"]]
+    assert non_selected and all(c["heldout_relative_l2"] is None for c in non_selected)
+    chosen = [c for c in res_fast.comparison["candidates"] if c["selected"]]
+    assert len(chosen) == 1 and chosen[0]["heldout_relative_l2"] is not None
+
+
+def test_prefix_activation_cache_skips_unmodified_layers_on_60_layer_decoder():
+    """Proposal 3: prefix hidden-state caching skips layers 0..start-1 with bit-identical logits."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes.spec import MXFP8_SMOOTHQUANT, resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    class BlockLayer(torch.nn.Module):
+        def __init__(self, idx, state, executed):
+            super().__init__()
+            self.idx = idx
+            self.state = state
+            self.executed = executed
+            self.down_proj = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+
+        def forward(self, *, hidden_states, rotary_pos_emb=None):
+            self.executed[self.idx] += 1
+            name = down_proj_name(self.idx)
+            x = hidden_states
+            if name in self.state.targets:
+                x_in = self.state.transform_input(x, name)
+                w = self.state.transform_weight(self.down_proj.weight, name)
+                out = torch.nn.functional.linear(x_in, w)
+            else:
+                out = self.down_proj(x)
+            return hidden_states + out * 0.05, None
+
+    class Deep60Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            recipe = resolve_recipe(MXFP8_SMOOTHQUANT, {"layers": [10, 30, 55]})
+            self.state = RecipeState(recipe)
+            self.executed = [0] * 60
+            self.emb = torch.nn.Embedding(16, 32, dtype=torch.bfloat16)
+            self.decoder = torch.nn.Module()
+            self.decoder.layers = torch.nn.ModuleList(
+                [BlockLayer(i, self.state, self.executed) for i in range(60)]
+            )
+            self.head = torch.nn.Linear(32, 16, bias=False, dtype=torch.bfloat16)
+            weights = {}
+            for idx in (10, 30, 55):
+                w = self.decoder.layers[idx].down_proj.weight
+                weights[self.state.add_target(idx, w)] = w
+            self.installation = SimpleNamespace(
+                state=self.state,
+                weights=weights,
+                calibrator=None,
+                observer=None,
+                reference_mode=False,
+            )
+
+        def forward(self, ids):
+            # Mirror Megatron Core's [S, B, H] layout and keyword-argument TransformerLayer calls.
+            h = self.emb(ids).transpose(0, 1)
+            for layer in self.decoder.layers:
+                h, _ = layer(hidden_states=h, rotary_pos_emb="rope")
+            return self.head(h.transpose(0, 1)).float()
+
+    torch.manual_seed(7)
+    model = Deep60Model().eval()
+    learner = SimpleNamespace(
+        cfg=SimpleNamespace(
+            is_cpu_test=True,
+            calibration=CalibrationConfig(
+                evaluation_scope="model_logits",
+                sampling_strategy="balanced",
+                candidate_strategy="selective",
+                cache_prefix_activations=True,
+            ),
+        ),
+        model=model,
+        pad_id=0,
+        device="cpu",
+        recipe_installation=model.installation,
+        recipe_state=model.state,
+        logits=model.forward,
+    )
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 2), response_ids=(3 + g, 4 + g, 5, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 12)
+    # Record prefix boundary for layer 55 during Current pass on select split.
+    replay.run_selective(need_select=True, need_heldout=False, record_prefix_layers=(10, 30, 55))
+
+    candidate_state = deepcopy(model.state)
+    candidate_state.smoothing_factors[down_proj_name(55)] = torch.full((32,), 2.0)
+
+    model.executed[:] = [0] * 60
+    _, cached_select, _ = replay.run_selective(
+        state=candidate_state, need_select=True, need_heldout=False, start_layer=55
+    )
+    assert sum(model.executed[:55]) == 0
+    assert all(count == 1 for count in model.executed[55:])
+    assert all("forward" not in layer.__dict__ for layer in model.decoder.layers)
+
+    replay.cache_prefix_activations = False
+    _, full_select, _ = replay.run_selective(
+        state=candidate_state, need_select=True, need_heldout=False, start_layer=55
+    )
+    assert torch.equal(cached_select, full_select)
+    replay.clear_prefix_cache()
+    assert replay._prefix_caches == {"select": {}, "heldout": {}}
+
+
+def test_max_singleton_layers_ranks_by_outlier_times_drift_and_keeps_all_fitted(monkeypatch):
+    """Proposal 4: cap singleton search to Top-M (outlier * log2-drift) layers while keeping all_fitted."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1, 2], "smoothquant_layers": [0, 1, 2]},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="continuous",
+        max_singleton_layers=2,
+        min_relative_improvement=0.01,
+    )
+    names = [down_proj_name(i) for i in (0, 1, 2)]
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+
+    # Give L2 and L0 much higher (outlier * log2-drift) priority than L1 so only_L1 is pruned.
+    def fake_fit(*args, **kwargs):
+        factors = {
+            names[0]: torch.full((32,), 4.0),
+            names[1]: torch.full((32,), 1.2),
+            names[2]: torch.full((32,), 8.0),
+        }
+        ev = [
+            {"target": names[0], "status": "fitted", "outlier_score": 20.0, "action": "refresh"},
+            {"target": names[1], "status": "fitted", "outlier_score": 5.0, "action": "refresh"},
+            {"target": names[2], "status": "fitted", "outlier_score": 40.0, "action": "refresh"},
+        ]
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit)
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    comp = result.comparison
+    assert comp["max_singleton_layers"] == 2
+    labels = [c["label"] for c in comp["candidates"]]
+    assert "only_L0" in labels and "only_L2" in labels
+    assert "only_L1" not in labels
+    assert "all_fitted" in labels
+    all_rec = next(c for c in comp["candidates"] if c["label"] == "all_fitted")
+    assert set(all_rec["targets"]) == set(names)

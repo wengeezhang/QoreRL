@@ -206,8 +206,8 @@ uv run qorerl inspect \
 1. **主路径与 `local_shadow` 之间的多变量差异**：
    - 当前主路径沿用原版 `model_logits` 在纯 BF16 激活 `X_bf16` 上拟合 `S` 并支持 `selective` 子集搜索与 `both` 因子模式；而 `local_shadow` 复刻原版 `local` 在 `X_live` 上拟合连续 `S`、按单层误差筛选后整包合并，并复用了同一个 `min_relative_improvement` 配置值。
    - 因此 `compare_local` 对比的是**“完整的原版 `local` 规则” vs “升级后的 `selective model_logits` 规则”**的端到端结果；若要单独剥离“拟合输入用 `X_live` 还是 `X_bf16` 更优”（尤其只更新下游单层如 L25 时，线上真实输入其实是上游带 MXFP8 的 `X_live`），后续可增加控制单一变量的消融对照。
-2. **`select` 阶段的前向计算范围可进一步裁剪**：
-   - 当前为在 `inspect` 计分板中同时展示落选候选的诊断参考值，候选评估重放了窗口内的全部序列（选择决策严格只读 `select` 分数）；若后续在更大模型或更多目标层上追求极致的校准墙钟耗时，可在筛选阶段仅对 `select` 题组执行前向，只对唯一 `winner` 执行 `heldout` 题组前向。
+2. **面向 60+ 层大模型的四级加速已落地**：
+   - 已实现 `select`-only 按需初筛（`evaluate_all_heldout = false` 默认开启，仅对唯一 `winner` 执行 `heldout`）、多序列二维组批前向、未改动前缀层隐藏状态缓存跳过（`cache_prefix_activations = true` 默认开启），以及按 `outlier × log2 因子漂移` 预筛的 `max_singleton_layers` 开关，详见 [超大模型（60+ 层）动态校准耗时推演与四级加速架构](large-model-calibration-scaling.zh-CN.md)。
 3. **首个回答 token 的预测位偏移**：
    - Causal LM 中预测第 1 个回答 token `response_ids[0]` 的前向位置位于 `pos = len(prompt_ids) - 1`（题干最后一个 token 处），当前沿用既有口径以 `pos >= len(prompt_ids)` 统计 `response` 输入行（即从预测第 2 个回答 token 起算）。
 4. **原生 B200 真机闭环已验证（2026-12-02）**：

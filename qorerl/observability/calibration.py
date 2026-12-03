@@ -204,9 +204,10 @@ def _candidate_record(row):
             raise ValueError(f"invalid candidate {key}")
         record[key] = item
     if status == "evaluated" and (
-        record["select_relative_l2"] is None or record["heldout_relative_l2"] is None
+        record["select_relative_l2"] is None
+        or (selected and record["heldout_relative_l2"] is None)
     ):
-        raise ValueError("evaluated candidate record requires select and held-out scores")
+        raise ValueError("evaluated candidate record requires select score (and held-out when selected)")
     return record
 
 
@@ -300,6 +301,11 @@ def _comparison(value):
         if value["factor_mode"] not in ("continuous", "power_of_two", "both"):
             raise ValueError("invalid factor_mode")
         result["factor_mode"] = value["factor_mode"]
+    if "max_singleton_layers" in value:
+        max_single = value["max_singleton_layers"]
+        if max_single is not None and (not _number(max_single, integer=True) or max_single < 1):
+            raise ValueError("invalid max_singleton_layers")
+        result["max_singleton_layers"] = max_single
     if "select_rows" in value:
         if not _number(value["select_rows"], integer=True):
             raise ValueError("invalid comparison select_rows")

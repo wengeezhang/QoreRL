@@ -60,6 +60,7 @@ class TestLM(nn.Module):
         self.rnn = nn.GRU(32, 32, batch_first=True)
         self.head = nn.Linear(32, 14)
         self.installation = None
+        self._prefix_cache = None
         if recipe is not None and recipe.uses_smoothquant:
             # Preserve the canonical HF names used by the production payload.
             self.model = nn.Module()
@@ -83,9 +84,22 @@ class TestLM(nn.Module):
             )
 
     def forward(self, ids):
+        cache = self._prefix_cache
+        if cache is not None and cache.get("mode") == "replay":
+            start = cache["start_layer"]
+            x = cache["state"].clone()
+            if self.installation is not None:
+                for index in range(start, len(self.model.layers)):
+                    mlp_out = self.model.layers[index].mlp(x, down_proj_name(index), self.installation)
+                    x = x + mlp_out.float().tanh()
+            return self.head(x)
         x = self.rnn(self.embedding(ids))[0]
         if self.installation is not None:
+            store = cache["store"] if cache is not None and cache.get("mode") == "record" else None
+            targets = cache["layers"] if store is not None else ()
             for index, layer in enumerate(self.model.layers):
+                if store is not None and index in targets:
+                    store[index] = x.detach().clone()
                 x = x + layer.mlp(x, down_proj_name(index), self.installation).float().tanh()
         return self.head(x)
 
