@@ -318,7 +318,7 @@ def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tm
     assert "④ In selected candidate?" in html
     assert "Bundle gate outcome" in html
     assert "layers-window-badge" in html and "candidates-window-badge" in html
-    assert "Calibration window" in html and "Event run" in html
+    assert "Calibration window" in html and "Run segment" in html
     assert "only_L7:power_of_two" in html
 
     # Reject spoofed selective proposal that did not beat current on select split.
