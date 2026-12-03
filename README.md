@@ -23,7 +23,9 @@ Recipe Insights makes each recipe's costs and numerical effects visible, layer b
 
 *Interface preview with synthetic data; the measured calibration report is linked below.*
 
-**Measured GPU evidence:** [B200 SmoothQuant calibration](docs/experiments/2026-11-29-b200-calibration/README.md) includes three real candidate comparisons and `inspect` data. All candidates worsened logits error and were rejected; BF16 cross-engine acceptance remains unresolved.
+**Measured GPU evidence:**
+- **Latest milestone (2026-12-02):** [Native B200 Selective SmoothQuant Calibration vs. True Local](docs/experiments/2026-12-02-b200-selective-calibration/README.md) ([简体中文深度分析与问答](docs/b200-selective-calibration-report.zh-CN.md) · standalone [report.html](docs/experiments/2026-12-02-b200-selective-calibration/report.html)) achieves **`-4.96%`** (Step 5) and **`-12.94%`** (Step 9) held-out full-model logits error reductions under identical B200 conditions and completes the end-to-end manual approval, vLLM publication, and resumed sampling loop; cross-engine tail log-prob bounds remain open.
+- **Initial baseline (2026-11-29):** [Initial B200 SmoothQuant calibration](docs/experiments/2026-11-29-b200-calibration/README.md) records the three pre-fix candidate evaluations that regressed logits error and were rejected.
 
 [What the experiments taught QoreRL](docs/experiment-lessons.md) connects measured results to recipe design and the next validation priorities.
 
