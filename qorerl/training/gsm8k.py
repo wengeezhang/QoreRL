@@ -52,6 +52,26 @@ class GSM8KTask:
         self.rows = load_rows(cfg.task_options["data_path"], cfg.task_options["sha256"])
         self.tokenizer = AutoTokenizer.from_pretrained(cfg.model, revision=cfg.model_revision)
 
+    def _format_prompt(self, group_id, row, max_new_tokens=None):
+        limit = self.cfg.max_new_tokens if max_new_tokens is None else max_new_tokens
+        text = row["question"] + (
+            "\nSolve the problem step by step. On the last line, write four hash marks (####), "
+            "a space, and your final numeric answer. Do not write any words or placeholders "
+            "on that line."
+        )
+        tokens = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+        if len(tokens) + limit > self.cfg.max_model_len:
+            raise ValueError(
+                "GSM8K prompt plus response budget exceeds model context; no silent truncation"
+            )
+        return Prompt(group_id, tuple(tokens), str(final_answer(row["answer"])))
+
     def batch(self, step, count, seed):
         if count > len(self.rows):
             raise ValueError("GSM8K subset must contain at least prompts_per_step rows")
@@ -63,24 +83,15 @@ class GSM8KTask:
             indices = list(range(len(self.rows)))
             random.Random(seed + epoch).shuffle(indices)
             row = self.rows[indices[position]]
-            text = row["question"] + (
-                "\nSolve the problem step by step. On the last line, write four hash marks (####), "
-                "a space, and your final numeric answer. Do not write any words or placeholders "
-                "on that line."
-            )
-            tokens = self.tokenizer.apply_chat_template(
-                [{"role": "user", "content": text}],
-                tokenize=True,
-                return_dict=False,
-                add_generation_prompt=True,
-                enable_thinking=False,
-            )
-            if len(tokens) + self.cfg.max_new_tokens > self.cfg.max_model_len:
-                raise ValueError(
-                    "GSM8K prompt plus response budget exceeds model context; no silent truncation"
-                )
-            result.append(Prompt(step * count + offset, tuple(tokens), str(final_answer(row["answer"]))))
+            result.append(self._format_prompt(step * count + offset, row))
         return result
+
+    def eval_prompts(self, data_path, expected_sha256, *, max_new_tokens=None):
+        rows = load_rows(data_path, expected_sha256)
+        return [
+            self._format_prompt(index, row, max_new_tokens=max_new_tokens)
+            for index, row in enumerate(rows)
+        ]
 
     @staticmethod
     def rewards(prompts, ordered_trajectories):

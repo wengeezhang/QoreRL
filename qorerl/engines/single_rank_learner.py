@@ -359,23 +359,36 @@ class SingleRankGRPOLearner:
             metrics.update(recipe_observations=observations, recipe_probe_seconds=probe_seconds)
         return metrics
 
+    def _checkpoint_dict(self):
+        return {
+            "schema": 2,
+            "model": cpu_tree(self.model.state_dict()),
+            "master_parameters": cpu_tree(self.master_parameters),
+            "optimizer": cpu_tree(self.optimizer.state_dict()),
+            "policy_version": asdict(self.policy_version),
+            "optimizer_steps": self.optimizer_steps,
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state() if self.device == "cuda" else None,
+            "recipe_state": self.recipe_state.to_dict() if hasattr(self, "recipe_state") else None,
+        }
+
     def checkpoint(self):
         stream = io.BytesIO()
-        torch.save(
-            {
-                "schema": 2,
-                "model": cpu_tree(self.model.state_dict()),
-                "master_parameters": cpu_tree(self.master_parameters),
-                "optimizer": cpu_tree(self.optimizer.state_dict()),
-                "policy_version": asdict(self.policy_version),
-                "optimizer_steps": self.optimizer_steps,
-                "torch_rng": torch.get_rng_state(),
-                "cuda_rng": torch.cuda.get_rng_state() if self.device == "cuda" else None,
-                "recipe_state": self.recipe_state.to_dict() if hasattr(self, "recipe_state") else None,
-            },
-            stream,
-        )
+        torch.save(self._checkpoint_dict(), stream)
         return stream.getvalue()
+
+    def save_checkpoint_file(self, path, *, compute_sha256=False):
+        """Stream checkpoint directly to disk without copying multi-GB payloads through Ray Plasma."""
+        import hashlib
+
+        torch.save(self._checkpoint_dict(), path)
+        if not compute_sha256:
+            return None
+        hasher = hashlib.sha256()
+        with open(path, "rb") as handle:
+            while chunk := handle.read(64 * 1024 * 1024):
+                hasher.update(chunk)
+        return hasher.hexdigest()
 
     def restore(self, payload):
         state = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)

@@ -33,6 +33,9 @@ class TrainConfig:
     worker_placement: str = "separate"
     gpu_memory_utilization: float | None = None
     checkpoint_every: int = 5
+    keep_checkpoints: int | None = None
+    eval_every: int = 0
+    eval_options: dict = field(default_factory=dict)
     rpc_timeout: float = 600.0
     recipe_id: str = "mlp-down-v1"
     recipe_options: dict = field(default_factory=dict)
@@ -161,6 +164,46 @@ class TrainConfig:
             raise ValueError("clip_epsilon and gpu_memory_utilization must be between 0 and 1")
         if self.max_new_tokens >= self.max_model_len:
             raise ValueError("max_new_tokens must leave room for the prompt")
+        if self.keep_checkpoints is not None and (
+            type(self.keep_checkpoints) is not int or self.keep_checkpoints < 1
+        ):
+            raise ValueError("keep_checkpoints must be a positive integer or None")
+        if type(self.eval_every) is not int or self.eval_every < 0:
+            raise ValueError("eval_every must be a nonnegative integer")
+        if not isinstance(self.eval_options, dict):
+            raise ValueError("eval_options must be an object")
+        if self.eval_every == 0 and self.eval_options:
+            raise ValueError("eval_options requires eval_every > 0")
+        if self.eval_every > 0:
+            eval_limit = self.eval_options.get("max_new_tokens", self.max_new_tokens)
+            if type(eval_limit) is not int or eval_limit <= 0 or eval_limit >= self.max_model_len:
+                raise ValueError("eval max_new_tokens must be a positive integer below max_model_len")
+            if self.task_id == "gsm8k":
+                keys = set(self.eval_options) - {"max_new_tokens"}
+                if keys != {"data_path", "sha256"}:
+                    raise ValueError("gsm8k eval_options requires data_path and sha256")
+                epath, edigest = self.eval_options["data_path"], self.eval_options["sha256"]
+                if not isinstance(epath, str) or not epath.strip():
+                    raise ValueError("gsm8k eval data_path must be a nonempty path")
+                if (
+                    not isinstance(edigest, str)
+                    or len(edigest) != 64
+                    or any(c not in "0123456789abcdef" for c in edigest)
+                ):
+                    raise ValueError("gsm8k eval sha256 must be a lowercase SHA256 digest")
+                if (
+                    edigest == self.task_options["sha256"]
+                    or Path(epath).resolve() == Path(self.task_options["data_path"]).resolve()
+                ):
+                    raise ValueError("gsm8k eval dataset must be disjoint from training task_options")
+            else:
+                extra = set(self.eval_options) - {"count", "seed", "max_new_tokens"}
+                if extra:
+                    raise ValueError(f"Unsupported eval_options fields: {sorted(extra)}")
+                count = self.eval_options.get("count", 16)
+                seed = self.eval_options.get("seed", self.seed + 999983)
+                if type(count) is not int or count <= 0 or type(seed) is not int:
+                    raise ValueError("eval count must be a positive int and seed must be an int")
 
     @classmethod
     def load(cls, path):
@@ -169,6 +212,9 @@ class TrainConfig:
         task_options = data.get("task_options")
         if isinstance(task_options, dict) and isinstance(task_options.get("data_path"), str):
             task_options["data_path"] = str((path.parent / task_options["data_path"]).resolve())
+        eval_options = data.get("eval_options")
+        if isinstance(eval_options, dict) and isinstance(eval_options.get("data_path"), str):
+            eval_options["data_path"] = str((path.parent / eval_options["data_path"]).resolve())
         calibration = data.get("recipe_calibration")
         if isinstance(calibration, dict):
             for key in ("initial_artifact", "scale_artifact"):

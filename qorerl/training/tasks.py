@@ -65,3 +65,23 @@ def make_task(cfg):
 
         return GSM8KTask(cfg)
     return ArithmeticTask(cfg)
+
+
+def make_eval_suite(cfg, task):
+    if cfg.eval_every <= 0:
+        return None
+    limit = cfg.eval_options.get("max_new_tokens", cfg.max_new_tokens)
+    if not cfg.is_cpu_test and cfg.task_id == "gsm8k":
+        prompts = task.eval_prompts(
+            cfg.eval_options["data_path"],
+            cfg.eval_options["sha256"],
+            max_new_tokens=limit,
+        )
+        return prompts, limit
+    count = cfg.eval_options.get("count", 16)
+    seed = cfg.eval_options.get("seed", cfg.seed + 999983)
+    prompts = [
+        Prompt(index, item.token_ids, item.answer)
+        for index, item in enumerate(task.batch(0, count, seed))
+    ]
+    return prompts, limit

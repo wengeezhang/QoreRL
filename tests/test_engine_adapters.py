@@ -155,3 +155,83 @@ def test_vllm_uses_selected_token_logprob_and_stores_eos(monkeypatch):
     results = rollout.generate([prompt], rollout.policy_version, 42)
     assert [r.sample_id for r in results] == [0, 1]
     assert results[0].response_ids == (6, 2) and results[0].behavior_log_probs == (-0.2, -0.3)
+
+
+def test_raw_and_mmap_weight_transport_is_bit_exact_and_reused_across_rpc(tmp_path):
+    import io
+    import pickle
+
+    from qorerl.training.contracts import decode_weight_tensors, release_mmap_payload
+
+    tensors = {
+        "layer.0.weight": torch.randn(16, 32, dtype=torch.bfloat16).t().contiguous()[::2],
+        "layer.1.bias": torch.tensor([], dtype=torch.float32),
+        "layer.2.scale": torch.tensor([1.5, -2.25], dtype=torch.float32),
+    }
+    raw_payload = encode_weight_tensors(tensors)
+    assert "__qorerl_mmap_v1__" not in raw_payload
+    decoded_raw = decode_weight_tensors(raw_payload)
+    for key in tensors:
+        assert decoded_raw[key].dtype == tensors[key].dtype
+        assert torch.equal(decoded_raw[key], tensors[key])
+
+    # Legacy torch.save archive bytes continue to decode cleanly.
+    legacy_buf = io.BytesIO()
+    torch.save(tensors["layer.2.scale"], legacy_buf)
+    legacy_decoded = decode_weight_tensors({"layer.2.scale": legacy_buf.getvalue()})
+    assert torch.equal(legacy_decoded["layer.2.scale"], tensors["layer.2.scale"])
+
+    # Local mmap arena transport writes once, round-trips through pickle without re-encoding, and unlinks.
+    mmap_payload = encode_weight_tensors(tensors, shm_dir=tmp_path)
+    assert "__qorerl_mmap_v1__" in mmap_payload
+    arena_file = tmp_path / mmap_payload["__qorerl_mmap_v1__"]["path"].split("/")[-1]
+    assert arena_file.exists()
+    snap = WeightSnapshot(PolicyVersion(1, "bf16-baseline-v1"), "m", tensors)
+    snap._encoded_payload = mmap_payload
+    restored = pickle.loads(pickle.dumps(snap))
+    assert restored._encoded_payload == mmap_payload
+    for key in tensors:
+        assert torch.equal(restored.tensors[key], tensors[key])
+    release_mmap_payload(mmap_payload)
+    assert not arena_file.exists()
+
+
+def test_vllm_eval_generation_is_greedy_and_config_rejects_train_eval_leakage(monkeypatch, tmp_path):
+    rollout = VLLMRollout.__new__(VLLMRollout)
+    rollout.cfg = TrainConfig(group_size=4, max_new_tokens=32, max_model_len=128)
+    rollout.policy_version = PolicyVersion(2, rollout.cfg.recipe_id)
+    prompt = Prompt(0, (1, 3), "7")
+
+    def generate(prompts, params, **kwargs):
+        assert params[0].n == 1 and params[0].temperature == 0.0
+        assert params[0].max_tokens == 16 and params[0].logprobs == 0
+        return [
+            SimpleNamespace(
+                prompt_token_ids=[1, 3],
+                outputs=[
+                    SimpleNamespace(
+                        index=0,
+                        token_ids=[11, 2],
+                        text="#### 7",
+                        finish_reason="stop",
+                        logprobs=[{11: SimpleNamespace(logprob=-0.01)}, {2: SimpleNamespace(logprob=-0.02)}],
+                    )
+                ],
+            )
+        ]
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=SimpleNamespace))
+    rollout.llm = SimpleNamespace(generate=generate)
+    [traj] = rollout.generate_eval([prompt], rollout.policy_version, max_new_tokens=16)
+    assert traj.sample_id == 0 and traj.text == "#### 7"
+
+    train_file = tmp_path / "train.jsonl"
+    train_file.write_text('{"question":"1+1?","answer":"#### 2"}\n')
+    digest = "a" * 64
+    with pytest.raises(ValueError, match="disjoint"):
+        TrainConfig(
+            task_id="gsm8k",
+            task_options={"data_path": str(train_file), "sha256": digest},
+            eval_every=10,
+            eval_options={"data_path": str(train_file), "sha256": digest},
+        )

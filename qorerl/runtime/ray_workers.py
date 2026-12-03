@@ -47,6 +47,16 @@ class RayLearnerWorker:
     def checkpoint(self):
         return self.engine.checkpoint()
 
+    def save_checkpoint_file(self, path, *, compute_sha256=False):
+        if hasattr(self.engine, "save_checkpoint_file"):
+            return self.engine.save_checkpoint_file(path, compute_sha256=compute_sha256)
+        import hashlib
+
+        payload = self.engine.checkpoint()
+        with open(path, "wb") as handle:
+            handle.write(payload)
+        return hashlib.sha256(payload).hexdigest() if compute_sha256 else None
+
     def restore(self, payload):
         self.engine.restore(payload)
 
@@ -77,6 +87,9 @@ class RayRolloutWorker:
 
     def generate(self, prompts, policy_version, seed):
         return self.engine.generate(prompts, policy_version, seed)
+
+    def generate_eval(self, prompts, policy_version, *, max_new_tokens=None):
+        return self.engine.generate_eval(prompts, policy_version, max_new_tokens=max_new_tokens)
 
     def close(self):
         self.engine.close()

@@ -203,5 +203,37 @@ class TestRollout:
                 )
         return result
 
+    @torch.no_grad()
+    def generate_eval(self, prompts, policy_version, *, max_new_tokens=None):
+        if self.policy_version != policy_version:
+            raise ValueError("Rollout must acknowledge the exact requested policy first")
+        limit = self.cfg.max_new_tokens if max_new_tokens is None else max_new_tokens
+        result = []
+        for prompt in prompts:
+            tokens = list(prompt.token_ids)
+            response, behavior_log_probs = [], []
+            for _ in range(limit):
+                probs = self.model(torch.tensor([tokens]))[0, -1].log_softmax(-1)
+                token = int(probs.argmax().item())
+                response.append(token)
+                behavior_log_probs.append(probs[token].item())
+                tokens.append(token)
+                if token == 2:
+                    break
+            text = " ".join(str(t - 4) if t >= 4 else "?" for t in response if t != 2)
+            result.append(
+                Trajectory(
+                    prompt.group_id,
+                    0,
+                    prompt.token_ids,
+                    tuple(response),
+                    tuple(behavior_log_probs),
+                    text,
+                    "stop" if response[-1] == 2 else "length",
+                    policy_version,
+                )
+            )
+        return result
+
     def close(self):
         pass

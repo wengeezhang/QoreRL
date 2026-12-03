@@ -343,3 +343,27 @@ def test_selective_head_to_head_workflow_applies_and_publishes_cleanly(tmp_path,
     audit = validate_run(tmp_path / "accepted", related_runs=[tmp_path / "paused"], require_calibration=True)
     checks = {item["name"]: item["status"] for item in audit["checks"]}
     assert checks["calibration_apply_and_continue"] == "pass"
+
+
+def test_periodic_heldout_eval_records_step0_and_scheduled_accuracy(tmp_path, cluster):
+    cfg = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        model="cpu-fixture",
+        recipe_id="mxfp8-smoothquant-mlp-down-v1",
+        steps=2,
+        prompts_per_step=2,
+        group_size=2,
+        micro_batch_size=1,
+        max_new_tokens=1,
+        max_model_len=16,
+        eval_every=1,
+        eval_options={"count": 6, "seed": 12345},
+        recipe_calibration={"refresh_every_optimizer_steps": 10, "approval": "auto"},
+    )
+    out = tmp_path / "eval_run"
+    summary = run_sync_grpo(cfg, out)
+    assert summary["status"] == "completed"
+    rows = [json.loads(line) for line in (out / "eval.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in rows] == [0, 1, 2]
+    assert all(r["total"] == 6 and 0.0 <= r["accuracy"] <= 1.0 for r in rows)

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 
@@ -16,6 +17,22 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
+def _prune_old_checkpoints(root, keep_count):
+    if keep_count is None:
+        return
+    dirs = sorted(
+        p for p in root.iterdir() if p.is_dir() and p.name.startswith("step-") and not p.name.startswith(".")
+    )
+    if len(dirs) <= keep_count:
+        return
+    # Retain the earliest checkpoint (for initial-vs-final comparisons when keep_count >= 2)
+    # and the most recent checkpoints.
+    protected = {dirs[0], *dirs[-(keep_count - 1) :]} if keep_count >= 2 else {dirs[-1]}
+    for item in dirs:
+        if item not in protected:
+            shutil.rmtree(item, ignore_errors=True)
+
+
 def save_checkpoint(directory, learner, cfg, step, policy_version, *, review=None):
     """Expose the recovery directory only after its payload and metadata exist."""
     root = directory / "checkpoints"
@@ -24,11 +41,19 @@ def save_checkpoint(directory, learner, cfg, step, policy_version, *, review=Non
     pending = root / f".{name}.pending"
     target = root / name
     pending.mkdir()
-    payload = ray.get(learner.checkpoint.remote(), timeout=cfg.rpc_timeout)
-    (pending / "learner.pt").write_bytes(payload)
+    pt_path = pending / "learner.pt"
+    if hasattr(learner, "save_checkpoint_file"):
+        digest = ray.get(
+            learner.save_checkpoint_file.remote(str(pt_path), compute_sha256=(review is not None)),
+            timeout=cfg.rpc_timeout,
+        )
+    else:
+        payload = ray.get(learner.checkpoint.remote(), timeout=cfg.rpc_timeout)
+        pt_path.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest() if review is not None else None
     pending_metadata = {}
     if review is not None:
-        review["checkpoint_sha256"] = hashlib.sha256(payload).hexdigest()
+        review["checkpoint_sha256"] = digest
         write_json(pending / "candidate.json", review)
         pending_metadata["pending_candidate"] = review_id(review)
     write_json(
@@ -43,6 +68,7 @@ def save_checkpoint(directory, learner, cfg, step, policy_version, *, review=Non
         },
     )
     pending.rename(target)
+    _prune_old_checkpoints(root, getattr(cfg, "keep_checkpoints", None))
     return str(target.resolve())
 
 
@@ -56,6 +82,9 @@ def resume_metadata(path, cfg):
     allowed = {
         "steps",
         "checkpoint_every",
+        "keep_checkpoints",
+        "eval_every",
+        "eval_options",
         "rpc_timeout",
         "learner_runtime_env",
         "rollout_runtime_env",

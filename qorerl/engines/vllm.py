@@ -100,10 +100,13 @@ class VLLMRollout:
         # generate() is blocking; no in-flight requests exist at publication.
         # Prefix caching and CUDA graphs are disabled in this initial refit path.
         self.policy_version = None
+        encoded_weights = getattr(snapshot, "_encoded_payload", None)
+        if encoded_weights is None:
+            encoded_weights = encode_weight_tensors(snapshot.tensors)
         acknowledgements = self.llm.collective_rpc(
             "qorerl_load_weights",
             args=(
-                encode_weight_tensors(snapshot.tensors),
+                encoded_weights,
                 encode_recipe_state(snapshot.recipe_state),
                 snapshot.policy_version.recipe_id,
             ),
@@ -164,6 +167,53 @@ class VLLMRollout:
                         policy_version,
                     )
                 )
+        return result
+
+    def generate_eval(self, prompts, policy_version, *, max_new_tokens=None):
+        """Deterministic greedy n=1 evaluation under the exact active rollout policy."""
+        if self.policy_version != policy_version:
+            raise ValueError("Rollout must acknowledge the exact requested policy first")
+        from vllm import SamplingParams
+
+        limit = self.cfg.max_new_tokens if max_new_tokens is None else max_new_tokens
+        params = [
+            SamplingParams(
+                n=1,
+                temperature=0.0,
+                top_p=1.0,
+                top_k=-1,
+                max_tokens=limit,
+                logprobs=0,
+            )
+            for _ in prompts
+        ]
+        requests = self.llm.generate(
+            [{"prompt_token_ids": list(p.token_ids)} for p in prompts], params, use_tqdm=False
+        )
+        if len(requests) != len(prompts):
+            raise RuntimeError("vLLM returned an incomplete eval prompt batch")
+        result = []
+        for prompt, request in zip(prompts, requests, strict=True):
+            if tuple(request.prompt_token_ids) != prompt.token_ids:
+                raise RuntimeError("vLLM eval output prompt identity mismatch")
+            [output] = request.outputs
+            if output.logprobs is None or len(output.logprobs) != len(output.token_ids):
+                raise RuntimeError("vLLM omitted eval token log probabilities")
+            result.append(
+                Trajectory(
+                    prompt.group_id,
+                    0,
+                    prompt.token_ids,
+                    tuple(output.token_ids),
+                    tuple(
+                        lp[token].logprob
+                        for lp, token in zip(output.logprobs, output.token_ids, strict=True)
+                    ),
+                    output.text,
+                    output.finish_reason,
+                    policy_version,
+                )
+            )
         return result
 
     def close(self):

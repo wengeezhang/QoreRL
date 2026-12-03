@@ -24,7 +24,7 @@ from qorerl.runtime.placement import WorkerPlacement
 from qorerl.runtime.ray_workers import RayLearnerWorker, RayRolloutWorker
 from qorerl.training.contracts import PolicyVersion, TrainingBatch, validate_and_order_trajectories
 from qorerl.training.objective import compute_group_advantages
-from qorerl.training.tasks import make_task
+from qorerl.training.tasks import make_eval_suite, make_task
 
 
 def append_json(path, value):
@@ -70,6 +70,7 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
     write_json(directory / "config.json", cfg.to_dict())
     write_json(directory / "recipe.json", {**cfg.recipe.to_dict(), "identity": cfg.policy_recipe_id})
     task = make_task(cfg)
+    eval_suite = make_eval_suite(cfg, task)
     owned_ray = not ray.is_initialized()
     worker_handles, resource_group = [], None
     last_checkpoint = str(Path(resume).resolve()) if resume else None
@@ -188,6 +189,48 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
         completed_updates = (
             ray.get(learner.completed_updates.remote(), timeout=cfg.rpc_timeout) if calibration else 0
         )
+
+        def run_eval(current_step, opt_steps):
+            if eval_suite is None:
+                return None
+            eval_prompts, eval_limit = eval_suite
+            eval_start = time.perf_counter()
+            shards = [eval_prompts[i :: cfg.rollout_workers] for i in range(cfg.rollout_workers)]
+            replies = ray.get(
+                [
+                    worker.generate_eval.remote(shard, policy_version, max_new_tokens=eval_limit)
+                    for worker, shard in zip(rollout_workers, shards, strict=True)
+                    if shard
+                ],
+                timeout=cfg.rpc_timeout,
+            )
+            eval_trajs = validate_and_order_trajectories(
+                eval_prompts, [t for reply in replies for t in reply], 1, policy_version
+            )
+            eval_rewards = task.rewards(eval_prompts, eval_trajs)
+            record = {
+                "step": current_step,
+                "optimizer_steps": opt_steps,
+                "policy": asdict(policy_version),
+                "total": len(eval_prompts),
+                "correct": int(eval_rewards.sum().item()),
+                "accuracy": eval_rewards.mean().item(),
+                "response_length_mean": sum(len(t.response_ids) for t in eval_trajs) / len(eval_trajs),
+                "truncated_fraction": sum(t.finish_reason == "length" for t in eval_trajs)
+                / len(eval_trajs),
+                "eval_seconds": time.perf_counter() - eval_start,
+                **(task.metrics(eval_trajs) if hasattr(task, "metrics") else {}),
+            }
+            append_json(directory / "eval.jsonl", record)
+            print(
+                f"eval step={current_step} accuracy={record['accuracy']:.4f} "
+                f"({record['correct']}/{record['total']}) sec={record['eval_seconds']:.2f}",
+                flush=True,
+            )
+            return record
+
+        if not resume:
+            run_eval(first_step, completed_updates)
         pending_id = None
         step, metrics = first_step, None
         for step in range(first_step + 1, cfg.steps + 1):
@@ -315,6 +358,8 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
                         },
                     )
             completed_updates = metrics["optimizer_steps"]
+            if eval_suite is not None and (step % cfg.eval_every == 0 or step == cfg.steps):
+                run_eval(step, completed_updates)
             if applied or step % cfg.checkpoint_every == 0 or step == cfg.steps:
                 last_checkpoint = save_checkpoint(directory, learner, cfg, step, policy_version)
             print(
