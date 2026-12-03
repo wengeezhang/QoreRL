@@ -462,7 +462,7 @@ def main():
     prep.add_argument("--max-new-tokens", type=int, default=256)
     prep.add_argument("--max-model-len", type=int, default=512)
     prep.add_argument("--learning-rate", type=float, default=1e-6)
-    prep.add_argument("--gpu-memory-utilization", type=float, default=0.18)
+    prep.add_argument("--gpu-memory-utilization", type=float, default=0.13)
     prep.add_argument("--eval-every", type=int, default=20)
     prep.add_argument("--calibration-every", type=int, default=10)
     prep.add_argument("--max-rows", type=int, default=256)
