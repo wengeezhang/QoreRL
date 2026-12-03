@@ -307,9 +307,9 @@ class SingleRankGRPOLearner:
                     (loss * fraction).backward()
                     for param, master in zip(self.parameters, self.master_parameters, strict=True):
                         if param.grad is not None:
-                            grad = param.grad.detach().float()
+                            grad = param.grad.detach().to(dtype=torch.float32, copy=True)
                             if master.grad is None:
-                                master.grad = grad.clone()
+                                master.grad = grad
                             else:
                                 master.grad.add_(grad)
                 # The zero-advantage path has no backward to free its graph.
@@ -323,6 +323,9 @@ class SingleRankGRPOLearner:
                 sums["loss"] += stats["loss"] * fraction / self.cfg.update_epochs
                 for key in ("ratio_sum", "abs_log_ratio_sum", "clipped_tokens", "tokens"):
                     sums[key] += stats[key]
+            # Release model parameter gradients before optimizer.step() allocates
+            # first-step AdamW state; master.grad already holds the FP32 accumulation.
+            self.model.zero_grad(set_to_none=True)
             if active:
                 last_norm = torch.nn.utils.clip_grad_norm_(
                     self.master_parameters, self.cfg.max_grad_norm, error_if_nonfinite=True
@@ -334,7 +337,7 @@ class SingleRankGRPOLearner:
                             raise FloatingPointError("Optimizer produced non-finite parameters")
                         param.copy_(master)
                 self.optimizer_steps += 1
-        self.model.zero_grad(set_to_none=True)
+            self.optimizer.zero_grad(set_to_none=True)
         self.policy_version = PolicyVersion(
             self.policy_version.weight_version + 1, self.policy_version.recipe_id
         )
