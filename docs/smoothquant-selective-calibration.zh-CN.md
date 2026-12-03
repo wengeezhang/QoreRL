@@ -115,6 +115,12 @@ w_smooth = (w * S).to(torch.bfloat16)
 
 ### 3.3 改版后 `smoothquant_model.prepare_candidate` 完整执行流
 
+![选择性整模型 SmoothQuant 校准：跨题回答采样、三段独立切分、真 local 影子对照与 select/heldout 两阶段选优门控](assets/social/smoothquant-calibration/selective-model-logits.zh-CN.png)
+
+*图 1：升级后的选择性整模型 SmoothQuant 校准全景流。同一批轨迹按独立题组拆为 `fit / select / heldout` 三份互斥数据，既避免首题题干独吞预算，又支持单层/正向子集/全层双因子模式竞选与一次性无偏门控。[SVG 源文件](assets/social/smoothquant-calibration/selective-model-logits.zh-CN.svg)。*
+
+对应的代码执行步序拆解如下：
+
 ```text
 输入：当前刚训练完的 1 个 batch（例如 4 道题：题 0, 1, 2, 3）
  │
