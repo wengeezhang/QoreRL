@@ -182,7 +182,10 @@ class SingleRankGRPOLearner:
         self.policy_version = PolicyVersion(0, recipe_id)
         self.parameters = [p for p in model.parameters() if p.requires_grad]
         self.master_parameters = [torch.nn.Parameter(p.detach().float().clone()) for p in self.parameters]
-        self.optimizer = torch.optim.AdamW(self.master_parameters, lr=cfg.learning_rate, weight_decay=0.0)
+        use_fused = str(device).startswith("cuda") and torch.cuda.is_available()
+        self.optimizer = torch.optim.AdamW(
+            self.master_parameters, lr=cfg.learning_rate, weight_decay=0.0, fused=use_fused
+        )
         self.optimizer_steps = 0
         # These adapters disable dropout; eval() retains autograd and removes an
         # avoidable difference between tokenwise generation and teacher forcing.
