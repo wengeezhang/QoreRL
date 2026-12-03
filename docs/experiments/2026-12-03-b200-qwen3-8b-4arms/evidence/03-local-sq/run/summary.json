@@ -1,0 +1,529 @@
+{
+  "schema": 2,
+  "status": "completed",
+  "backend": "megatron/vllm",
+  "worker_placement": "collocate",
+  "first_step": 0,
+  "last_step": 60,
+  "final_metrics": {
+    "loss": 0.0004987474530935287,
+    "ratio_mean": 1.0007757399064132,
+    "abs_log_ratio_mean": 0.011497823212319637,
+    "clip_fraction": 0.0017472335468841002,
+    "pre_update_ratio_mean": 1.0007757399064132,
+    "pre_update_abs_log_ratio_mean": 0.011497823212319637,
+    "pre_update_abs_log_ratio_max": 0.9165675640106201,
+    "pre_update_clip_fraction": 0.0017472335468841002,
+    "gradient_norm": 1.5123298168182373,
+    "optimizer_steps": 38,
+    "skipped_zero_advantage": false,
+    "weight_version": 60,
+    "step": 60,
+    "reward_mean": 0.96875,
+    "nonzero_advantage_fraction": 0.125,
+    "response_length_mean": 107.3125,
+    "truncated_fraction": 0.0,
+    "rollout_seconds": 4.049413472879678,
+    "train_seconds": 13.165432126028463,
+    "sync_seconds": 14.761058862088248,
+    "final_answer_valid_fraction": 1.0
+  },
+  "policy_version": {
+    "weight_version": 60,
+    "recipe_id": "mxfp8-smoothquant-mlp-down-v1:faa519d7c9ca1a81:e1a307d82c3e8d0d9b631c9fb43449d6b41d623653aa1e6c63e1e3f98059443b"
+  },
+  "checkpoint": "/workspace/suite-8b-4arms/03-local-sq/run/checkpoints/step-000060",
+  "seconds": 4317.799808298005,
+  "native_gpu_executed": true,
+  "native_gpu_acceptance": "not_evaluated",
+  "execution": [
+    {
+      "schema": 2,
+      "name": "mxfp8-smoothquant-mlp-down-v1",
+      "scope": "mlp.down_proj",
+      "layers": [
+        3,
+        6,
+        9,
+        12,
+        15,
+        18,
+        21,
+        24,
+        27,
+        30,
+        33,
+        34
+      ],
+      "hadamard_block_size": null,
+      "seed": 0,
+      "transform": "smoothquant-input-channel-v1",
+      "quantization": "e4m3-e8m0-block32",
+      "allow_layer_expansion": true,
+      "smoothquant_layers": [
+        6,
+        12,
+        18,
+        24,
+        30
+      ],
+      "identity": "mxfp8-smoothquant-mlp-down-v1:faa519d7c9ca1a81:e1a307d82c3e8d0d9b631c9fb43449d6b41d623653aa1e6c63e1e3f98059443b",
+      "targets": {
+        "model.layers.12.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.15.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.18.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.21.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.24.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.27.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.3.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.30.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.33.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.34.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.6.mlp.down_proj.weight": [
+          4096,
+          12288
+        ],
+        "model.layers.9.mlp.down_proj.weight": [
+          4096,
+          12288
+        ]
+      },
+      "validation": "experimental_gpu_validation_pending",
+      "other_operators": "bf16_baseline",
+      "smoothquant_targets": [
+        "model.layers.12.mlp.down_proj.weight",
+        "model.layers.18.mlp.down_proj.weight",
+        "model.layers.24.mlp.down_proj.weight",
+        "model.layers.27.mlp.down_proj.weight",
+        "model.layers.3.mlp.down_proj.weight",
+        "model.layers.30.mlp.down_proj.weight",
+        "model.layers.33.mlp.down_proj.weight",
+        "model.layers.34.mlp.down_proj.weight",
+        "model.layers.6.mlp.down_proj.weight",
+        "model.layers.9.mlp.down_proj.weight"
+      ],
+      "smoothing_factor_digest": "e1a307d82c3e8d0d9b631c9fb43449d6b41d623653aa1e6c63e1e3f98059443b",
+      "preset_identity": "mxfp8-smoothquant-mlp-down-v1:faa519d7c9ca1a81",
+      "eligible_targets": [
+        "model.layers.12.mlp.down_proj.weight",
+        "model.layers.15.mlp.down_proj.weight",
+        "model.layers.18.mlp.down_proj.weight",
+        "model.layers.21.mlp.down_proj.weight",
+        "model.layers.24.mlp.down_proj.weight",
+        "model.layers.27.mlp.down_proj.weight",
+        "model.layers.3.mlp.down_proj.weight",
+        "model.layers.30.mlp.down_proj.weight",
+        "model.layers.33.mlp.down_proj.weight",
+        "model.layers.34.mlp.down_proj.weight",
+        "model.layers.6.mlp.down_proj.weight",
+        "model.layers.9.mlp.down_proj.weight"
+      ],
+      "backend": "transformer_engine_native_mxfp8",
+      "transformer_engine_version": "2.18.0",
+      "device": "cuda:0",
+      "gpu_name": "NVIDIA B200",
+      "compute_capability": [
+        10,
+        0
+      ],
+      "operand_format": "e4m3",
+      "scale_format": "e8m0",
+      "block_size": 32,
+      "output_and_gradient_dtype": "bfloat16",
+      "fprop": "mxfp8_e4m3",
+      "dgrad": "mxfp8_e4m3",
+      "wgrad": "mxfp8_e4m3",
+      "parameter_export": "canonical_bf16",
+      "gradient_return": "bf16_in_canonical_basis",
+      "calls": {
+        "model.layers.3.mlp.down_proj.weight": 1926,
+        "model.layers.6.mlp.down_proj.weight": 1926,
+        "model.layers.9.mlp.down_proj.weight": 1926,
+        "model.layers.12.mlp.down_proj.weight": 1926,
+        "model.layers.15.mlp.down_proj.weight": 1926,
+        "model.layers.18.mlp.down_proj.weight": 1926,
+        "model.layers.21.mlp.down_proj.weight": 1926,
+        "model.layers.24.mlp.down_proj.weight": 1926,
+        "model.layers.27.mlp.down_proj.weight": 1926,
+        "model.layers.30.mlp.down_proj.weight": 1926,
+        "model.layers.33.mlp.down_proj.weight": 1926,
+        "model.layers.34.mlp.down_proj.weight": 1926
+      },
+      "environment": {
+        "pid": 17388,
+        "python": "3.12.13",
+        "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+        "packages": {
+          "torch": "2.13.0",
+          "ray": "2.49.2",
+          "transformers": "5.12.1",
+          "transformer_engine": "2.18.0",
+          "megatron-core": "0.19.2",
+          "megatron-bridge": "0.6.2",
+          "vllm": null
+        },
+        "cuda_build": "13.0",
+        "cuda_available": true,
+        "numerical_environment": {
+          "VLLM_BATCH_INVARIANT": null,
+          "NVTE_FLASH_ATTN": "1",
+          "NVTE_FUSED_ATTN": "1",
+          "NVTE_UNFUSED_ATTN": "1"
+        },
+        "devices": [
+          {
+            "index": 0,
+            "name": "NVIDIA B200",
+            "capability": [
+              10,
+              0
+            ],
+            "total_bytes": 191495471104,
+            "allocated_bytes": 114775364608,
+            "reserved_bytes": 155396866048,
+            "peak_allocated_bytes": 153361748480,
+            "peak_reserved_bytes": 155396866048
+          }
+        ],
+        "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+      }
+    },
+    {
+      "identity": "mxfp8-smoothquant-mlp-down-v1:faa519d7c9ca1a81:e1a307d82c3e8d0d9b631c9fb43449d6b41d623653aa1e6c63e1e3f98059443b",
+      "workers": [
+        {
+          "schema": 2,
+          "name": "mxfp8-smoothquant-mlp-down-v1",
+          "scope": "mlp.down_proj",
+          "layers": [
+            3,
+            6,
+            9,
+            12,
+            15,
+            18,
+            21,
+            24,
+            27,
+            30,
+            33,
+            34
+          ],
+          "hadamard_block_size": null,
+          "seed": 0,
+          "transform": "smoothquant-input-channel-v1",
+          "quantization": "e4m3-e8m0-block32",
+          "allow_layer_expansion": true,
+          "smoothquant_layers": [
+            6,
+            12,
+            18,
+            24,
+            30
+          ],
+          "identity": "mxfp8-smoothquant-mlp-down-v1:faa519d7c9ca1a81:e1a307d82c3e8d0d9b631c9fb43449d6b41d623653aa1e6c63e1e3f98059443b",
+          "targets": {
+            "model.layers.12.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.15.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.18.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.21.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.24.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.27.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.3.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.30.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.33.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.34.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.6.mlp.down_proj.weight": [
+              4096,
+              12288
+            ],
+            "model.layers.9.mlp.down_proj.weight": [
+              4096,
+              12288
+            ]
+          },
+          "validation": "experimental_gpu_validation_pending",
+          "other_operators": "bf16_baseline",
+          "smoothquant_targets": [
+            "model.layers.12.mlp.down_proj.weight",
+            "model.layers.18.mlp.down_proj.weight",
+            "model.layers.24.mlp.down_proj.weight",
+            "model.layers.27.mlp.down_proj.weight",
+            "model.layers.3.mlp.down_proj.weight",
+            "model.layers.30.mlp.down_proj.weight",
+            "model.layers.33.mlp.down_proj.weight",
+            "model.layers.34.mlp.down_proj.weight",
+            "model.layers.6.mlp.down_proj.weight",
+            "model.layers.9.mlp.down_proj.weight"
+          ],
+          "smoothing_factor_digest": "e1a307d82c3e8d0d9b631c9fb43449d6b41d623653aa1e6c63e1e3f98059443b",
+          "preset_identity": "mxfp8-smoothquant-mlp-down-v1:faa519d7c9ca1a81",
+          "eligible_targets": [
+            "model.layers.12.mlp.down_proj.weight",
+            "model.layers.15.mlp.down_proj.weight",
+            "model.layers.18.mlp.down_proj.weight",
+            "model.layers.21.mlp.down_proj.weight",
+            "model.layers.24.mlp.down_proj.weight",
+            "model.layers.27.mlp.down_proj.weight",
+            "model.layers.3.mlp.down_proj.weight",
+            "model.layers.30.mlp.down_proj.weight",
+            "model.layers.33.mlp.down_proj.weight",
+            "model.layers.34.mlp.down_proj.weight",
+            "model.layers.6.mlp.down_proj.weight",
+            "model.layers.9.mlp.down_proj.weight"
+          ],
+          "backend": "vllm_flashinfer_cutlass_native_mxfp8",
+          "vllm_version": "0.32.0",
+          "flashinfer_version": "0.7.0.post1",
+          "torch_version": "2.13.0+cu130",
+          "cuda_version": "13.0",
+          "gpu_name": "NVIDIA B200",
+          "compute_capability": [
+            10,
+            0
+          ],
+          "quantizer": "vllm.mxfp8_e4m3_quantize/flashinfer_cute_dsl",
+          "train_rollout_numerical_agreement": "unvalidated",
+          "runtime_targets": [
+            {
+              "canonical_weight": "model.layers.3.mlp.down_proj.weight",
+              "runtime_module": "model.layers.3.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.6.mlp.down_proj.weight",
+              "runtime_module": "model.layers.6.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.9.mlp.down_proj.weight",
+              "runtime_module": "model.layers.9.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.12.mlp.down_proj.weight",
+              "runtime_module": "model.layers.12.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.15.mlp.down_proj.weight",
+              "runtime_module": "model.layers.15.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.18.mlp.down_proj.weight",
+              "runtime_module": "model.layers.18.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.21.mlp.down_proj.weight",
+              "runtime_module": "model.layers.21.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.24.mlp.down_proj.weight",
+              "runtime_module": "model.layers.24.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.27.mlp.down_proj.weight",
+              "runtime_module": "model.layers.27.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.30.mlp.down_proj.weight",
+              "runtime_module": "model.layers.30.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.33.mlp.down_proj.weight",
+              "runtime_module": "model.layers.33.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            },
+            {
+              "canonical_weight": "model.layers.34.mlp.down_proj.weight",
+              "runtime_module": "model.layers.34.mlp.down_proj",
+              "shape": [
+                4096,
+                12288
+              ],
+              "kernel": "FlashInferCutlassMxfp8LinearKernel",
+              "apply_calls": 344,
+              "cache_bytes": 51904512
+            }
+          ],
+          "ready": true,
+          "refresh_count": 65,
+          "execution_counter_scope": "since_latest_refresh",
+          "canonical_weights_retained": true,
+          "refit_cache_strategy": "build_new_carriers_then_publish",
+          "all_targets_executed": true,
+          "environment": {
+            "pid": 17847,
+            "python": "3.12.13",
+            "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+            "packages": {
+              "torch": "2.13.0",
+              "ray": "2.49.2",
+              "transformers": "5.19.0",
+              "transformer_engine": "2.18.0",
+              "megatron-core": null,
+              "megatron-bridge": null,
+              "vllm": "0.32.0"
+            },
+            "cuda_build": "13.0",
+            "cuda_available": true,
+            "numerical_environment": {
+              "VLLM_BATCH_INVARIANT": "1",
+              "NVTE_FLASH_ATTN": null,
+              "NVTE_FUSED_ATTN": null,
+              "NVTE_UNFUSED_ATTN": null
+            },
+            "devices": [
+              {
+                "index": 0,
+                "name": "NVIDIA B200",
+                "capability": [
+                  10,
+                  0
+                ],
+                "total_bytes": 191495471104,
+                "allocated_bytes": 19938001408,
+                "reserved_bytes": 28477227008,
+                "peak_allocated_bytes": 23672804352,
+                "peak_reserved_bytes": 28477227008
+              }
+            ],
+            "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+          }
+        }
+      ]
+    }
+  ]
+}

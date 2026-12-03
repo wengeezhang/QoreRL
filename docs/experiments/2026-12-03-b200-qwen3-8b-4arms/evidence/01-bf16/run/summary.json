@@ -1,0 +1,130 @@
+{
+  "schema": 2,
+  "status": "completed",
+  "backend": "megatron/vllm",
+  "worker_placement": "collocate",
+  "first_step": 0,
+  "last_step": 60,
+  "final_metrics": {
+    "loss": 0.00016004592180252075,
+    "ratio_mean": 1.0001118288461464,
+    "abs_log_ratio_mean": 0.00522382187190358,
+    "clip_fraction": 0.0006693440428380187,
+    "pre_update_ratio_mean": 1.0001118288461464,
+    "pre_update_abs_log_ratio_mean": 0.00522382187190358,
+    "pre_update_abs_log_ratio_max": 0.48592495918273926,
+    "pre_update_clip_fraction": 0.0006693440428380187,
+    "gradient_norm": 0.6901301145553589,
+    "optimizer_steps": 37,
+    "skipped_zero_advantage": false,
+    "weight_version": 60,
+    "step": 60,
+    "reward_mean": 0.875,
+    "nonzero_advantage_fraction": 0.25,
+    "response_length_mean": 140.0625,
+    "truncated_fraction": 0.15625,
+    "rollout_seconds": 4.654966786969453,
+    "train_seconds": 13.101325029041618,
+    "sync_seconds": 13.687611595029011,
+    "final_answer_valid_fraction": 0.875
+  },
+  "policy_version": {
+    "weight_version": 60,
+    "recipe_id": "bf16-baseline-v1"
+  },
+  "checkpoint": "/workspace/suite-8b-4arms/01-bf16/run/checkpoints/step-000060",
+  "seconds": 1910.2948777300771,
+  "native_gpu_executed": true,
+  "native_gpu_acceptance": "not_evaluated",
+  "execution": [
+    {
+      "identity": "bf16-baseline-v1",
+      "precision": "bf16",
+      "validation": "pending",
+      "environment": {
+        "pid": 10273,
+        "python": "3.12.13",
+        "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+        "packages": {
+          "torch": "2.13.0",
+          "ray": "2.49.2",
+          "transformers": "5.12.1",
+          "transformer_engine": "2.18.0",
+          "megatron-core": "0.19.2",
+          "megatron-bridge": "0.6.2",
+          "vllm": null
+        },
+        "cuda_build": "13.0",
+        "cuda_available": true,
+        "numerical_environment": {
+          "VLLM_BATCH_INVARIANT": null,
+          "NVTE_FLASH_ATTN": "1",
+          "NVTE_FUSED_ATTN": "1",
+          "NVTE_UNFUSED_ATTN": "1"
+        },
+        "devices": [
+          {
+            "index": 0,
+            "name": "NVIDIA B200",
+            "capability": [
+              10,
+              0
+            ],
+            "total_bytes": 191495471104,
+            "allocated_bytes": 114775156224,
+            "reserved_bytes": 155453489152,
+            "peak_allocated_bytes": 152101752320,
+            "peak_reserved_bytes": 155453489152
+          }
+        ],
+        "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+      }
+    },
+    {
+      "identity": "bf16-baseline-v1",
+      "workers": [
+        {
+          "precision": "bf16",
+          "environment": {
+            "pid": 10724,
+            "python": "3.12.13",
+            "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.39",
+            "packages": {
+              "torch": "2.13.0",
+              "ray": "2.49.2",
+              "transformers": "5.19.0",
+              "transformer_engine": "2.18.0",
+              "megatron-core": null,
+              "megatron-bridge": null,
+              "vllm": "0.32.0"
+            },
+            "cuda_build": "13.0",
+            "cuda_available": true,
+            "numerical_environment": {
+              "VLLM_BATCH_INVARIANT": "1",
+              "NVTE_FLASH_ATTN": null,
+              "NVTE_FUSED_ATTN": null,
+              "NVTE_UNFUSED_ATTN": null
+            },
+            "devices": [
+              {
+                "index": 0,
+                "name": "NVIDIA B200",
+                "capability": [
+                  10,
+                  0
+                ],
+                "total_bytes": 191495471104,
+                "allocated_bytes": 21043233280,
+                "reserved_bytes": 25765609472,
+                "peak_allocated_bytes": 23534649856,
+                "peak_reserved_bytes": 25765609472
+              }
+            ],
+            "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+          }
+        }
+      ]
+    }
+  ]
+}

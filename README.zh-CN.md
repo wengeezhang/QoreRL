@@ -24,7 +24,8 @@ Recipe Insights 逐层展示每种方案的开销和数值效果。启用探针�
 *此图使用合成数据演示界面；真实校准报告见下方链接。*
 
 **真实 GPU 记录：**
-- **最新阶段性成果（2026-12-02）：**[B200 原生验证：选择性整模型 SmoothQuant 校准与真 `local` 同台对照](docs/b200-selective-calibration-report.zh-CN.md)（含 [改版原理拆解](docs/smoothquant-selective-calibration.zh-CN.md)、[60+ 层超大模型四级加速架构](docs/large-model-calibration-scaling.zh-CN.md) 与免 GPU 直接打开的 [report.html](docs/experiments/2026-12-02-b200-selective-calibration/report.html)）在同等 B200 条件下修复单题采样偏置并引入选择性搜索后，分别实现 **`-4.96%`**（Step 5 双层 $2^k$ 子集）与 **`-12.94%`**（Step 9）留出集整模型 logits 误差改善，完整走通“审批 → 发布至 vLLM → 后续批次继续采样”闭环；跨引擎尾部 log-prob 诊断门槛仍待收敛。
+- **最新阶段性成果（2026-12-03）：**[B200 原生四组对比：`Qwen3-8B` 真实 GSM8K 60 步训练与校准方案对照报告](docs/b200-qwen3-8b-4arms-report.zh-CN.md)（含免 GPU 直接打开的 [`04-selective-sq` 报告](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/report-selective-sq.html) 与 [`03-local-sq` 报告](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/report-local-sq.html)）在单张 B200 上完成 `bf16` / `direct_mxfp8` / `local_sq` / `selective_sq` 同起点 60 步与 `Test-200` 贪婪评测对照：新版选择性校准（`90.5%`、`6.19s`/次校准、总耗时 `60.7 min`）全面优于三轮盲目放行导致末段退化的旧版局部校准（`90.0%`、`72.0 min`），在 `Step 10` 单层 `only_L3:power_of_two` 实现 **`-16.71%`** 留出集整模型 logits L2 改善并成功拦截后两轮过拟合更新，同时首次揭示了 15 万维词表欧氏 `Relative L2` 与策略概率 `KL` 的背离现象。
+- **机制验证里程碑（2026-12-02）：**[B200 原生验证：选择性整模型 SmoothQuant 校准与真 `local` 同台对照](docs/b200-selective-calibration-report.zh-CN.md)（含 [改版原理拆解](docs/smoothquant-selective-calibration.zh-CN.md)、[60+ 层超大模型四级加速架构](docs/large-model-calibration-scaling.zh-CN.md) 与免 GPU 直接打开的 [report.html](docs/experiments/2026-12-02-b200-selective-calibration/report.html)）在同等 B200 条件下修复单题采样偏置并引入选择性搜索后，分别实现 **`-4.96%`**（Step 5 双层 $2^k$ 子集）与 **`-12.94%`**（Step 9）留出集整模型 logits 误差改善，完整走通“审批 → 发布至 vLLM → 后续批次继续采样”闭环；跨引擎尾部 log-prob 诊断门槛仍待收敛。
 - **首轮对照基线（2026-11-29）：**[B200 上的首轮 SmoothQuant 校准](docs/experiments/2026-11-29-b200-calibration/README.zh-CN.md)记录了改版前固定全捆绑与前缀采样下三次候选均被拒绝的原始数据。
 
 [实验价值与设计收获](docs/experiment-lessons.zh-CN.md)总结哪些实测结果改变了 recipe 设计判断，以及下一步应该验证什么。

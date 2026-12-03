@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "name": "mxfp8-mlp-down-v1",
+  "scope": "mlp.down_proj",
+  "layers": [
+    3,
+    6,
+    9,
+    12,
+    15,
+    18,
+    21,
+    24,
+    27,
+    30,
+    33,
+    34
+  ],
+  "hadamard_block_size": null,
+  "seed": 0,
+  "transform": null,
+  "quantization": "e4m3-e8m0-block32",
+  "identity": "mxfp8-mlp-down-v1:129ca26f2bbf8060"
+}

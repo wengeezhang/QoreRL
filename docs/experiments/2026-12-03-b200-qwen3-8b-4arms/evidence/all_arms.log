@@ -1,0 +1,12 @@
+[ALL ARMS START] 2026-12-03T15:15:11Z
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli train --config /workspace/suite-8b-4arms/bf16.json --out /workspace/suite-8b-4arms/01-bf16/run
+failed: /workspace/suite-8b-4arms/01-bf16/audit
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli train --config /workspace/suite-8b-4arms/direct_mxfp8.json --out /workspace/suite-8b-4arms/02-direct-mxfp8/run
+failed: /workspace/suite-8b-4arms/02-direct-mxfp8/audit
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli train --config /workspace/suite-8b-4arms/local_sq.json --out /workspace/suite-8b-4arms/03-local-sq/run
+failed: /workspace/suite-8b-4arms/03-local-sq/audit
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli report --run /workspace/suite-8b-4arms/03-local-sq/run --view calibration --out /workspace/suite-8b-4arms/03-local-sq/report.html
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli train --config /workspace/suite-8b-4arms/selective_sq.json --out /workspace/suite-8b-4arms/04-selective-sq/run
+failed: /workspace/suite-8b-4arms/04-selective-sq/audit
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli report --run /workspace/suite-8b-4arms/04-selective-sq/run --view calibration --out /workspace/suite-8b-4arms/04-selective-sq/report.html
+[ALL ARMS DONE] 2026-12-03T18:36:45Z

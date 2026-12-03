@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "name": "bf16-baseline-v1",
+  "scope": "baseline",
+  "layers": null,
+  "hadamard_block_size": null,
+  "seed": 0,
+  "transform": null,
+  "quantization": null,
+  "identity": "bf16-baseline-v1"
+}
