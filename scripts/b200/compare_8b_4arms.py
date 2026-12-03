@@ -85,9 +85,24 @@ def prepare(args):
     base_path = (
         "/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     )
+    hf_home = str(Path(args.hf_home).resolve()) if args.hf_home else ""
+    common_worker_env = {
+        "PYTHONPATH": str(REPO),
+        "OMP_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+    }
+    if hf_home:
+        common_worker_env.update(
+            {
+                "HF_HOME": hf_home,
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+            }
+        )
     shared["learner_runtime_env"] = {
         "py_executable": shlex.quote(str(env_root / "learner/bin/python")),
         "env_vars": {
+            **common_worker_env,
             "PATH": f"{env_root / 'learner/bin'}:{base_path}",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         },
@@ -95,8 +110,10 @@ def prepare(args):
     shared["rollout_runtime_env"] = {
         "py_executable": shlex.quote(str(env_root / "rollout/bin/python")),
         "env_vars": {
+            **common_worker_env,
             "PATH": f"{env_root / 'rollout/bin'}:{base_path}",
             "VLLM_BATCH_INVARIANT": "1",
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         },
     }
 
@@ -169,6 +186,7 @@ def prepare(args):
             "max_rows": args.max_rows,
             "max_singleton_layers": args.max_singleton_layers,
             "env_root": str(env_root),
+            "hf_home": hf_home or None,
             "gsm8k_manifest": manifest,
             "source_revision": source_revision(),
             "config_sha256": {
@@ -256,14 +274,38 @@ def run_arms(args):
         **os.environ,
         "PYTHONUNBUFFERED": "1",
         "PYTHONPATH": str(REPO),
+        "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "0"),
+        "OMP_NUM_THREADS": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
     }
+    if manifest.get("hf_home"):
+        env.update(
+            {
+                "HF_HOME": manifest["hf_home"],
+                "HF_HUB_OFFLINE": "1",
+                "TRANSFORMERS_OFFLINE": "1",
+            }
+        )
 
     preflight_dir = suite / "preflight"
     if not preflight_dir.exists():
         preflight_dir.mkdir(parents=True)
+        preflight_cfg = suite / "selective_sq.json"
         for role, py_bin in (("learner", learner_py), ("rollout", rollout_py)):
             _run_cmd(
-                [py_bin, "-m", "qorerl.cli", "gpu-preflight", "--role", role, "--out", preflight_dir / role],
+                [
+                    py_bin,
+                    "-m",
+                    "qorerl.cli",
+                    "gpu-preflight",
+                    "--config",
+                    preflight_cfg,
+                    "--role",
+                    role,
+                    "--out",
+                    preflight_dir / role,
+                ],
                 preflight_dir / f"{role}.log",
                 env,
             )
@@ -279,7 +321,7 @@ def run_arms(args):
         cfg_path = suite / f"{arm}.json"
         with _MemorySampler(target / "device-memory.json"):
             _run_cmd(
-                [learner_py, "-m", "qorerl.cli", "train", "--config", cfg_path, "--output-dir", run_out],
+                [learner_py, "-m", "qorerl.cli", "train", "--config", cfg_path, "--out", run_out],
                 target / "train.log",
                 env,
             )
@@ -410,7 +452,8 @@ def main():
 
     prep = sub.add_parser("prepare")
     prep.add_argument("--suite", required=True)
-    prep.add_argument("--env-root", default="/opt/qorerl")
+    prep.add_argument("--env-root", default="/opt/qorerl/envs")
+    prep.add_argument("--hf-home", default="")
     prep.add_argument("--gsm8k-dir", required=True)
     prep.add_argument("--seed", type=int, default=42)
     prep.add_argument("--steps", type=int, default=60)
