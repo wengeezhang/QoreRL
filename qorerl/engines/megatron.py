@@ -13,7 +13,11 @@ import torch
 
 from qorerl.engines.single_rank_learner import SingleRankGRPOLearner
 from qorerl.recipes.state import down_proj_name
-from qorerl.training.contracts import WeightSnapshot, _cleanup_all_mmap_paths, encode_weight_tensors
+from qorerl.training.contracts import (
+    WeightSnapshot,
+    _cleanup_all_mmap_paths,
+    encode_weight_stream,
+)
 
 
 def _load_bridge_from_snapshot(model, revision):
@@ -73,6 +77,14 @@ class MegatronLearner(SingleRankGRPOLearner):
         if len(self.modules) != 1:
             raise ValueError("This adapter implements one Megatron rank, not pipeline parallel training")
         self.bridge.load_hf_weights(self.modules)
+        self._conversion_tasks = (
+            self.bridge.get_conversion_tasks(self.modules)
+            if hasattr(self.bridge, "get_conversion_tasks")
+            else None
+        )
+        self._export_reserve_bytes = (
+            sum(p.numel() for p in self.modules[0].parameters()) * 2 + 1024 * 1024 * 1024
+        )
         self.recipe_installation = None
         if cfg.recipe.is_low_precision:
             from qorerl.recipes.megatron_mxfp8 import install
@@ -108,28 +120,32 @@ class MegatronLearner(SingleRankGRPOLearner):
     def export_weights(self):
         # Any prior publication barrier has already completed before a new export begins.
         _cleanup_all_mmap_paths()
-        prev_threads = torch.get_num_threads()
-        torch.set_num_threads(min(8, os.cpu_count() or 1))
-        try:
-            tensors = {
-                name: value.detach().cpu().clone()
-                for name, value in self.bridge.export_hf_weights(self.modules, cpu=True, show_progress=False)
-            }
-            if self.recipe_installation is not None:
-                if self.policy_version.recipe_id != self.recipe_state.active_identity:
-                    raise ValueError("Learner policy version disagrees with its active recipe state")
-                self.recipe_state.validate_weights(tensors)
-            snapshot = WeightSnapshot(
-                self.policy_version,
-                self.cfg.model,
-                tensors,
-                self.recipe_state.to_dict() if self.recipe_installation is not None else None,
-            )
-            snapshot.validate()
-            snapshot._encoded_payload = encode_weight_tensors(snapshot.tensors)
-            return snapshot
-        finally:
-            torch.set_num_threads(prev_threads)
+        if self.recipe_installation is not None:
+            if self.policy_version.recipe_id != self.recipe_state.active_identity:
+                raise ValueError("Learner policy version disagrees with its active recipe state")
+        stream = self.bridge.export_hf_weights(
+            self.modules,
+            cpu=False,
+            show_progress=False,
+            conversion_tasks=self._conversion_tasks,
+        )
+        tensors, encoded, exact_bytes, finite_ok = encode_weight_stream(
+            stream, reserve_bytes=self._export_reserve_bytes
+        )
+        if exact_bytes > 0:
+            self._export_reserve_bytes = exact_bytes
+        if self.recipe_installation is not None:
+            self.recipe_state.validate_weights(tensors)
+        snapshot = WeightSnapshot(
+            self.policy_version,
+            self.cfg.model,
+            tensors,
+            self.recipe_state.to_dict() if self.recipe_installation is not None else None,
+        )
+        snapshot._encoded_payload = encoded
+        snapshot._finite_verified = finite_ok
+        snapshot.validate()
+        return snapshot
 
     def execution_report(self):
         from qorerl.validation import environment_report

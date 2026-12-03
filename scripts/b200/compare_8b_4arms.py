@@ -74,6 +74,7 @@ def prepare(args):
         gpu_memory_utilization=args.gpu_memory_utilization,
         checkpoint_every=args.steps,
         keep_checkpoints=1,
+        save_learner_weights=args.keep_pt_blobs,
         eval_every=args.eval_every,
         eval_options={
             "data_path": test_path,
@@ -462,7 +463,8 @@ def main():
     prep.add_argument("--max-new-tokens", type=int, default=256)
     prep.add_argument("--max-model-len", type=int, default=512)
     prep.add_argument("--learning-rate", type=float, default=1e-6)
-    prep.add_argument("--gpu-memory-utilization", type=float, default=0.13)
+    prep.add_argument("--gpu-memory-utilization", type=float, default=0.12)
+    prep.add_argument("--keep-pt-blobs", action="store_true")
     prep.add_argument("--eval-every", type=int, default=20)
     prep.add_argument("--calibration-every", type=int, default=10)
     prep.add_argument("--max-rows", type=int, default=256)

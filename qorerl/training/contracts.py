@@ -120,8 +120,9 @@ class WeightSnapshot:
     def validate(self):
         if not self.tensors:
             raise ValueError("Cannot publish an empty weight snapshot")
+        check_finite = not getattr(self, "_finite_verified", False)
         for name, value in self.tensors.items():
-            if value.device.type != "cpu" or not torch.isfinite(value).all():
+            if value.device.type != "cpu" or (check_finite and not torch.isfinite(value).all()):
                 raise ValueError(f"Snapshot tensor must be finite and on CPU: {name}")
 
 
@@ -222,13 +223,81 @@ def encode_weight_tensors(tensors, *, shm_dir=None):
     return payload
 
 
+def encode_weight_stream(stream, *, reserve_bytes, shm_dir=None):
+    """Stream (name, tensor) pairs directly from device/CPU into a shared mmap arena.
+
+    Validates finiteness on the source device (e.g. GPU HBM bandwidth) before copying
+    into the mmap file, eliminating intermediate CPU dictionary clones and repeated
+    single-threaded CPU BF16 scans.
+    """
+    mmap_dir = _select_mmap_dir(reserve_bytes, explicit_dir=shm_dir) if reserve_bytes > 0 else None
+    if mmap_dir is None:
+        tensors = {}
+        for name, value in stream:
+            if not torch.isfinite(value).all():
+                raise ValueError(f"Snapshot tensor must be finite: {name}")
+            tensors[name] = value.detach().cpu().contiguous()
+        payload = encode_weight_tensors(tensors, shm_dir=shm_dir)
+        return tensors, payload, sum(t.numel() * t.element_size() for t in tensors.values()), True
+
+    fd, raw_path = tempfile.mkstemp(
+        prefix=f"qorerl-snapshot-{os.getpid()}-", suffix=f"-{uuid.uuid4().hex[:8]}.bin", dir=mmap_dir
+    )
+    os.close(fd)
+    _CREATED_MMAP_PATHS.add(raw_path)
+    try:
+        arena = torch.from_file(raw_path, shared=True, size=reserve_bytes, dtype=torch.uint8)
+        tensors = {}
+        entries = []
+        offset = 0
+        for name, value in stream:
+            if value.dtype not in _DTYPE_NAMES:
+                raise ValueError(f"Unsupported weight tensor dtype for mmap stream: {name} {value.dtype}")
+            if not torch.isfinite(value).all():
+                raise ValueError(f"Snapshot tensor must be finite: {name}")
+            dt_name = _DTYPE_NAMES[value.dtype]
+            shape = tuple(value.shape)
+            nbytes = value.numel() * value.element_size()
+            if offset + nbytes > reserve_bytes:
+                raise RuntimeError(
+                    f"Weight stream exceeded reserved mmap arena ({offset + nbytes} > {reserve_bytes})"
+                )
+            if nbytes == 0:
+                view = torch.empty(shape, dtype=value.dtype)
+            else:
+                view = arena[offset : offset + nbytes].view(value.dtype).reshape(shape)
+                view.copy_(value.detach(), non_blocking=False)
+            tensors[name] = view
+            entries.append((name, dt_name, shape, offset, nbytes))
+            offset += nbytes
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        payload = {
+            "__qorerl_mmap_v1__": {
+                "path": raw_path,
+                "arena_bytes": reserve_bytes,
+                "total_bytes": offset,
+                "entries": entries,
+                "finite_verified": True,
+            }
+        }
+        return tensors, payload, offset, True
+    except BaseException:
+        try:
+            os.unlink(raw_path)
+        except OSError:
+            pass
+        _CREATED_MMAP_PATHS.discard(raw_path)
+        raise
+
+
 def decode_weight_tensors(payload):
     if not isinstance(payload, Mapping):
         raise ValueError("Encoded weight payload must be a mapping")
     if "__qorerl_mmap_v1__" in payload:
         meta = payload["__qorerl_mmap_v1__"]
-        total_bytes = meta["total_bytes"]
-        arena = torch.from_file(meta["path"], shared=False, size=total_bytes, dtype=torch.uint8)
+        arena_bytes = meta.get("arena_bytes", meta["total_bytes"])
+        arena = torch.from_file(meta["path"], shared=False, size=arena_bytes, dtype=torch.uint8)
         result = {}
         for name, dt_name, shape, offset, nbytes in meta["entries"]:
             dtype = _RAW_DTYPES[dt_name]
@@ -280,6 +349,8 @@ def _restore_weight_snapshot(policy_version, model_id, payload, recipe_state):
         policy_version, model_id, decode_weight_tensors(payload), decode_recipe_state(recipe_state)
     )
     snapshot._encoded_payload = payload
+    if isinstance(payload, Mapping) and payload.get("__qorerl_mmap_v1__", {}).get("finite_verified"):
+        snapshot._finite_verified = True
     return snapshot
 
 

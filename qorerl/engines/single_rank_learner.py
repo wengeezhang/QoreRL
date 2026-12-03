@@ -293,39 +293,58 @@ class SingleRankGRPOLearner:
             )
         for epoch in range(self.cfg.update_epochs):
             self.optimizer.zero_grad(set_to_none=True)
-            for start in range(0, count, self.cfg.micro_batch_size):
-                indices = list(range(start, min(start + self.cfg.micro_batch_size, count)))
-                microbatch = collate_microbatch(batch, indices, self.pad_id, self.device)
-                self.model.zero_grad(set_to_none=True)
-                loss, stats = grpo_loss(self.logits(microbatch.input_ids), microbatch, self.cfg.clip_epsilon)
-                if epoch == 0:
-                    # No optimizer step has happened yet. Same snapshot and
-                    # recorded tokens isolate engine mismatch from policy learning.
-                    for key in pre_update:
-                        pre_update[key] += stats[key]
-                    pre_update_max = max(pre_update_max, stats["abs_log_ratio_max"])
-                fraction = len(indices) / count
-                # Do not average microbatch means equally: the last may be smaller.
-                if active:
-                    (loss * fraction).backward()
+            with ExitStack() as grad_hooks:
+                if active and probe is None:
+                    # Stream each BF16 parameter gradient into its FP32 master buffer
+                    # and release param.grad immediately during backward(), avoiding a
+                    # full-model (~15 GiB on 8B) second gradient copy alongside master.grad.
                     for param, master in zip(self.parameters, self.master_parameters, strict=True):
-                        if param.grad is not None:
-                            grad = param.grad.detach().to(dtype=torch.float32, copy=True)
-                            if master.grad is None:
-                                master.grad = grad
-                            else:
-                                master.grad.add_(grad)
-                # The zero-advantage path has no backward to free its graph.
-                # Drop its last root before allocating any replay intermediates.
-                del loss
-                if probe is not None and epoch == 0 and start == 0:
-                    # Canonical snapshots were captured before rotation. Replay
-                    # after backward releases training activations first; no
-                    # optimizer update has changed either the weights or version.
-                    observations, probe_seconds = probe.finish()
-                sums["loss"] += stats["loss"] * fraction / self.cfg.update_epochs
-                for key in ("ratio_sum", "abs_log_ratio_sum", "clipped_tokens", "tokens"):
-                    sums[key] += stats[key]
+
+                        def _accumulate_grad(p, target=master):
+                            if p.grad is not None:
+                                if target.grad is None:
+                                    target.grad = p.grad.detach().to(dtype=torch.float32, copy=True)
+                                else:
+                                    target.grad.add_(p.grad.detach())
+                                p.grad = None
+
+                        grad_hooks.callback(param.register_post_accumulate_grad_hook(_accumulate_grad).remove)
+                for start in range(0, count, self.cfg.micro_batch_size):
+                    indices = list(range(start, min(start + self.cfg.micro_batch_size, count)))
+                    microbatch = collate_microbatch(batch, indices, self.pad_id, self.device)
+                    self.model.zero_grad(set_to_none=True)
+                    loss, stats = grpo_loss(
+                        self.logits(microbatch.input_ids), microbatch, self.cfg.clip_epsilon
+                    )
+                    if epoch == 0:
+                        # No optimizer step has happened yet. Same snapshot and
+                        # recorded tokens isolate engine mismatch from policy learning.
+                        for key in pre_update:
+                            pre_update[key] += stats[key]
+                        pre_update_max = max(pre_update_max, stats["abs_log_ratio_max"])
+                    fraction = len(indices) / count
+                    # Do not average microbatch means equally: the last may be smaller.
+                    if active:
+                        (loss * fraction).backward()
+                        if probe is not None:
+                            for param, master in zip(self.parameters, self.master_parameters, strict=True):
+                                if param.grad is not None:
+                                    grad = param.grad.detach().to(dtype=torch.float32, copy=True)
+                                    if master.grad is None:
+                                        master.grad = grad
+                                    else:
+                                        master.grad.add_(grad)
+                    # The zero-advantage path has no backward to free its graph.
+                    # Drop its last root before allocating any replay intermediates.
+                    del loss
+                    if probe is not None and epoch == 0 and start == 0:
+                        # Canonical snapshots were captured before rotation. Replay
+                        # after backward releases training activations first; no
+                        # optimizer update has changed either the weights or version.
+                        observations, probe_seconds = probe.finish()
+                    sums["loss"] += stats["loss"] * fraction / self.cfg.update_epochs
+                    for key in ("ratio_sum", "abs_log_ratio_sum", "clipped_tokens", "tokens"):
+                        sums[key] += stats[key]
             # Release model parameter gradients before optimizer.step() allocates
             # first-step AdamW state; master.grad already holds the FP32 accumulation.
             self.model.zero_grad(set_to_none=True)

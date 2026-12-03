@@ -42,15 +42,18 @@ def save_checkpoint(directory, learner, cfg, step, policy_version, *, review=Non
     target = root / name
     pending.mkdir()
     pt_path = pending / "learner.pt"
-    if hasattr(learner, "save_checkpoint_file"):
-        digest = ray.get(
-            learner.save_checkpoint_file.remote(str(pt_path), compute_sha256=(review is not None)),
-            timeout=cfg.rpc_timeout,
-        )
+    if review is not None or getattr(cfg, "save_learner_weights", True):
+        if hasattr(learner, "save_checkpoint_file"):
+            digest = ray.get(
+                learner.save_checkpoint_file.remote(str(pt_path), compute_sha256=(review is not None)),
+                timeout=cfg.rpc_timeout,
+            )
+        else:
+            payload = ray.get(learner.checkpoint.remote(), timeout=cfg.rpc_timeout)
+            pt_path.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest() if review is not None else None
     else:
-        payload = ray.get(learner.checkpoint.remote(), timeout=cfg.rpc_timeout)
-        pt_path.write_bytes(payload)
-        digest = hashlib.sha256(payload).hexdigest() if review is not None else None
+        digest = None
     pending_metadata = {}
     if review is not None:
         review["checkpoint_sha256"] = digest

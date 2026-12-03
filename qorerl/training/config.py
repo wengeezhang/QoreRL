@@ -34,6 +34,7 @@ class TrainConfig:
     gpu_memory_utilization: float | None = None
     checkpoint_every: int = 5
     keep_checkpoints: int | None = None
+    save_learner_weights: bool = True
     eval_every: int = 0
     eval_options: dict = field(default_factory=dict)
     rpc_timeout: float = 600.0
@@ -168,6 +169,8 @@ class TrainConfig:
             type(self.keep_checkpoints) is not int or self.keep_checkpoints < 1
         ):
             raise ValueError("keep_checkpoints must be a positive integer or None")
+        if type(self.save_learner_weights) is not bool:
+            raise ValueError("save_learner_weights must be a bool")
         if type(self.eval_every) is not int or self.eval_every < 0:
             raise ValueError("eval_every must be a nonnegative integer")
         if not isinstance(self.eval_options, dict):
