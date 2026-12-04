@@ -33,7 +33,9 @@ class CalibrationConfig:
     initial_artifact: str | None = None
     max_activation_relative_l2: float | None = None
     evaluation_scope: str = "local"
+    logits_metric: str = "kl"
     max_logits_relative_l2: float | None = None
+    max_logits_kl: float | None = None
     sampling_strategy: str = "prefix"
     candidate_strategy: str = "all"
     factor_mode: str = "continuous"
@@ -45,6 +47,8 @@ class CalibrationConfig:
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
             raise ValueError("evaluation_scope must be local or model_logits")
+        if self.logits_metric not in ("kl", "relative_l2"):
+            raise ValueError("logits_metric must be kl or relative_l2")
         if self.sampling_strategy not in ("prefix", "balanced"):
             raise ValueError("sampling_strategy must be prefix or balanced")
         if self.candidate_strategy not in ("all", "selective"):
@@ -64,6 +68,8 @@ class CalibrationConfig:
         if self.evaluation_scope == "model_logits" and self.discovery_only:
             raise ValueError("model_logits requires candidate evaluation, not discovery_only")
         if self.evaluation_scope != "model_logits":
+            if self.logits_metric != "kl":
+                raise ValueError("logits_metric applies to model_logits evaluation")
             if self.candidate_strategy != "all":
                 raise ValueError("selective candidate_strategy requires model_logits evaluation")
             if self.factor_mode == "both":
@@ -79,9 +85,11 @@ class CalibrationConfig:
         if self.evaluate_all_heldout and self.candidate_strategy != "selective":
             raise ValueError("evaluate_all_heldout requires selective candidate_strategy")
         if self.evaluation_scope == "model_logits" and self.max_activation_relative_l2 is not None:
-            raise ValueError("model_logits uses max_logits_relative_l2, not max_activation_relative_l2")
+            raise ValueError("model_logits uses max_logits_relative_l2 or max_logits_kl, not max_activation_relative_l2")
         if self.evaluation_scope == "local" and self.max_logits_relative_l2 is not None:
             raise ValueError("max_logits_relative_l2 requires model_logits evaluation")
+        if self.evaluation_scope == "local" and self.max_logits_kl is not None:
+            raise ValueError("max_logits_kl requires model_logits evaluation")
         if type(self.refresh_every_optimizer_steps) is not int or self.refresh_every_optimizer_steps < 0:
             raise ValueError("refresh_every_optimizer_steps must be a nonnegative integer")
         if self.initial_artifact is not None and (
@@ -115,6 +123,9 @@ class CalibrationConfig:
         bound = self.max_logits_relative_l2
         if bound is not None and (type(bound) not in (int, float) or not math.isfinite(bound) or bound < 0):
             raise ValueError("max_logits_relative_l2 must be a finite nonnegative number or None")
+        bound = self.max_logits_kl
+        if bound is not None and (type(bound) not in (int, float) or not math.isfinite(bound) or bound < 0):
+            raise ValueError("max_logits_kl must be a finite nonnegative number or None")
 
     @classmethod
     def from_dict(cls, options):

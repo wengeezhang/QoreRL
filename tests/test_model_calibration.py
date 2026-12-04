@@ -92,6 +92,7 @@ def test_joint_comparison_uses_bf16_capture_and_actual_model_logits():
     [
         ({"min_relative_improvement": 1.0}, "no_gain"),
         ({"max_logits_relative_l2": 0.0}, "error_cap_exceeded"),
+        ({"max_logits_kl": 0.0}, "error_cap_exceeded"),
     ],
 )
 def test_joint_threshold_rejection_does_not_change_live_state(overrides, status):
@@ -252,6 +253,11 @@ def test_individually_better_projections_can_fail_the_joint_gate(monkeypatch):
         },
         {"evaluation_scope": "model_logits", "evaluate_all_heldout": True},
         {"cache_prefix_activations": False},
+        {"evaluation_scope": "model_logits", "logits_metric": "unknown"},
+        {"logits_metric": "relative_l2"},
+        {"max_logits_kl": 0.01},
+        {"evaluation_scope": "model_logits", "max_logits_kl": float("nan")},
+        {"evaluation_scope": "model_logits", "max_logits_kl": -0.01},
     ],
 )
 def test_invalid_scope_and_threshold_combinations(options):
@@ -708,3 +714,86 @@ def test_max_singleton_layers_ranks_by_outlier_times_drift_and_keeps_all_fitted(
     assert "all_fitted" in labels
     all_rec = next(c for c in comp["candidates"] if c["label"] == "all_fitted")
     assert set(all_rec["targets"]) == set(names)
+
+
+def test_kl_metric_blocks_l2_trap_and_selects_true_policy_kl_winner(monkeypatch):
+    """Default logits_metric='kl' rejects L2-improving/KL-worsening updates and ranks by select_kl."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    l0, l1 = down_proj_name(0), down_proj_name(1)
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+
+    # Vocab=16: top-2 active tokens [10.0, 8.0], 14 low-probability background tokens at -12.0.
+    ref_row = torch.tensor([10.0, 8.0] + [-12.0] * 14)
+    cur_row = torch.tensor([9.95, 8.05] + [-10.0] * 14)  # Small KL, large Euclidean tail offset (+2.0).
+    l2_trap_row = torch.tensor([9.0, 9.0] + [-12.0] * 14)  # Cuts L2 sharply, but ruins top-2 KL!
+    kl_win_row = torch.tensor([10.0, 8.0] + [-9.9] * 14)  # Slightly worse tail L2, near-zero KL!
+
+    def run_scenario(metric, *, include_kl_winner):
+        cfg, learner, _ = setup(
+            recipe_options={"layers": [0, 1], "smoothquant_layers": [0, 1]},
+            logits_metric=metric,
+            sampling_strategy="balanced",
+            candidate_strategy="selective",
+            factor_mode="continuous",
+            min_relative_improvement=0.05,
+        )
+        replay = CalibrationReplay(learner, trajectories, 16)
+
+        def fake_run_splits(*, reference=False, state=None, collect_inputs=False):
+            inputs = {}
+            if collect_inputs:
+                x = torch.ones((16, 32), dtype=torch.bfloat16)
+                x[:, 0] = 32.0
+                inputs = {l0: x.clone(), l1: x.clone()}
+            if reference:
+                return inputs, ref_row.repeat(4, 1), ref_row.repeat(4, 1)
+            changed0 = state is not None and not torch.all(state.smoothing_factors[l0] == 1)
+            changed1 = state is not None and not torch.all(state.smoothing_factors[l1] == 1)
+            if not changed0 and not changed1:
+                row = cur_row
+            elif changed0 and not changed1:
+                row = l2_trap_row
+            elif changed1 and not changed0 and include_kl_winner:
+                row = kl_win_row
+            else:
+                row = l2_trap_row
+            return inputs, row.repeat(4, 1), row.repeat(4, 1)
+
+        monkeypatch.setattr(replay, "run_splits", fake_run_splits)
+        return smoothquant_model.prepare_candidate(
+            cfg, learner.recipe_state, learner.recipe_installation, replay
+        )
+
+    # 1. When all candidates worsen KL (MXFP8-like scenario), legacy relative_l2 accepts the trap,
+    #    whereas the new default 'kl' metric intercepts and rejects the window!
+    assert CalibrationConfig(evaluation_scope="model_logits").logits_metric == "kl"
+    legacy_res = run_scenario("relative_l2", include_kl_winner=False)
+    assert legacy_res.candidate is not None and legacy_res.comparison["status"] == "proposed"
+    assert legacy_res.comparison["candidate_relative_l2"] < legacy_res.comparison["current_relative_l2"]
+    assert legacy_res.comparison["candidate_kl"] > legacy_res.comparison["current_kl"]
+
+    kl_rejected = run_scenario("kl", include_kl_winner=False)
+    assert kl_rejected.candidate is None
+    assert kl_rejected.comparison["status"] == "no_gain"
+    assert kl_rejected.comparison["reason"] == "no_candidate_improved_kl_on_select"
+    assert all(r["status"] == "model_rejected" for r in kl_rejected.evidence)
+
+    # 2. When a true KL-improving candidate (only_L1) coexists with an L2-overfit candidate (only_L0),
+    #    'kl' mode ranks by select_kl, picks only_L1, and passes the held-out KL gate.
+    kl_accepted = run_scenario("kl", include_kl_winner=True)
+    assert kl_accepted.candidate is not None
+    comp = kl_accepted.comparison
+    assert comp["status"] == "proposed"
+    assert comp["logits_metric"] == "kl"
+    assert comp["selected_candidate"] == "only_L1"
+    assert comp["targets"] == [l1]
+    assert comp["candidate_kl"] < comp["current_kl"]
+    assert comp["kl_relative_improvement"] > 0.9
+    # Even though candidate_relative_l2 slightly increased, KL strictly improved and passed the gate!
+    assert comp["candidate_relative_l2"] > comp["current_relative_l2"]

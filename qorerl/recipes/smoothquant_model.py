@@ -162,6 +162,7 @@ def _evaluate_local_shadow(
     reference,
     reference_norm,
     current_select_l2,
+    current_select_kl,
     current_heldout_l2,
     current_heldout_kl,
 ):
@@ -172,12 +173,14 @@ def _evaluate_local_shadow(
     local_cfg = replace(
         config,
         evaluation_scope="local",
+        logits_metric="kl",
         candidate_strategy="all",
         factor_mode="power_of_two" if config.factor_mode == "power_of_two" else "continuous",
         compare_local=False,
         max_singleton_layers=None,
         evaluate_all_heldout=False,
         max_logits_relative_l2=None,
+        max_logits_kl=None,
     )
     local_factors, raw_local_layers = prepare_smoothquant_candidate(
         {name: installation.weights[name] for name in live_samples},
@@ -217,9 +220,11 @@ def _evaluate_local_shadow(
         "status": "no_gain",
         "targets": sorted(local_factors),
         "select_relative_l2": current_select_l2,
+        "select_kl": current_select_kl,
         "heldout_relative_l2": current_heldout_l2,
         "heldout_kl": current_heldout_kl,
         "relative_improvement": 0.0 if current_heldout_l2 > 0 else None,
+        "kl_relative_improvement": 0.0 if current_heldout_kl > 0 else None,
         "layers": local_layers,
     }
     if not local_factors:
@@ -240,23 +245,30 @@ def _evaluate_local_shadow(
         select_l2 = (
             _logits_relative_l2(local_select, ref_select, select_norm) if use_select else None
         )
+        select_kl = _logits_kl(local_select, ref_select) if use_select else None
     except NonfiniteLogits:
         shadow.update(
             status="invalid_candidate",
             select_relative_l2=None,
+            select_kl=None,
             heldout_relative_l2=None,
             heldout_kl=None,
             relative_improvement=None,
+            kl_relative_improvement=None,
         )
         return shadow
 
     shadow.update(
         status="proposed",
         select_relative_l2=select_l2,
+        select_kl=select_kl,
         heldout_relative_l2=heldout_l2,
         heldout_kl=heldout_kl,
         relative_improvement=(
             (current_heldout_l2 - heldout_l2) / current_heldout_l2 if current_heldout_l2 > 0 else None
+        ),
+        kl_relative_improvement=(
+            (current_heldout_kl - heldout_kl) / current_heldout_kl if current_heldout_kl > 0 else None
         ),
     )
     return shadow
@@ -266,9 +278,11 @@ def _evaluate_local_shadow(
 def prepare_candidate(cfg, state, installation, replay):
     config = cfg.calibration
     use_select = config.candidate_strategy == "selective"
+    use_kl = config.logits_metric == "kl"
     select_rows = getattr(replay, "select_rows", 0)
     comparison = {
         "scope": "model_logits",
+        "logits_metric": config.logits_metric,
         "reference": "full_model_bf16",
         "activation_source": "full_model_bf16",
         "reference_execution": replay.reference_execution,
@@ -277,8 +291,10 @@ def prepare_candidate(cfg, state, installation, replay):
         "current_relative_l2": None,
         "candidate_relative_l2": None,
         "relative_improvement": None,
+        "kl_relative_improvement": None,
         "min_relative_improvement": config.min_relative_improvement,
         "max_logits_relative_l2": config.max_logits_relative_l2,
+        "max_logits_kl": config.max_logits_kl,
         "targets": [],
         "status": "insufficient_rows",
         "reason": None,
@@ -295,6 +311,8 @@ def prepare_candidate(cfg, state, installation, replay):
             select_rows=select_rows,
             select_current_relative_l2=None,
             select_candidate_relative_l2=None,
+            select_current_kl=None,
+            select_candidate_kl=None,
             selected_candidate=None,
             candidates=[],
         )
@@ -412,8 +430,10 @@ def prepare_candidate(cfg, state, installation, replay):
         current_select_l2 = (
             _logits_relative_l2(cur_select, ref_select, select_norm) if use_select else None
         )
+        current_select_kl = _logits_kl(cur_select, ref_select) if use_select else None
         if use_select:
             comparison["select_current_relative_l2"] = current_select_l2
+            comparison["select_current_kl"] = current_select_kl
         del current, cur_select
 
         if config.compare_local:
@@ -429,6 +449,7 @@ def prepare_candidate(cfg, state, installation, replay):
                 reference=reference,
                 reference_norm=reference_norm,
                 current_select_l2=current_select_l2,
+                current_select_kl=current_select_kl,
                 current_heldout_l2=current_relative_l2,
                 current_heldout_kl=current_kl,
             )
@@ -467,18 +488,38 @@ def prepare_candidate(cfg, state, installation, replay):
                     )
                 else:
                     candidate_relative_l2 = comparison["candidate_relative_l2"]
+                    candidate_kl = comparison["candidate_kl"]
                     improvement = (
                         (current_relative_l2 - candidate_relative_l2) / current_relative_l2
                         if current_relative_l2 > 0
                         else None
                     )
+                    kl_improvement = (
+                        (current_kl - candidate_kl) / current_kl if current_kl > 0 else None
+                    )
                     comparison["relative_improvement"] = improvement
+                    comparison["kl_relative_improvement"] = kl_improvement
+                    cur_gate, cand_gate, gate_gain = (
+                        (current_kl, candidate_kl, kl_improvement)
+                        if use_kl
+                        else (current_relative_l2, candidate_relative_l2, improvement)
+                    )
                     if (
-                        candidate_relative_l2 >= current_relative_l2
-                        or improvement < config.min_relative_improvement
+                        cand_gate >= cur_gate
+                        or gate_gain is None
+                        or gate_gain < config.min_relative_improvement
                     ):
                         comparison.update(
-                            status="no_gain", reason="joint_logits_error_did_not_improve_enough"
+                            status="no_gain",
+                            reason=(
+                                "joint_logits_kl_did_not_improve_enough"
+                                if use_kl
+                                else "joint_logits_error_did_not_improve_enough"
+                            ),
+                        )
+                    elif config.max_logits_kl is not None and candidate_kl > config.max_logits_kl:
+                        comparison.update(
+                            status="error_cap_exceeded", reason="above_max_logits_kl"
                         )
                     elif (
                         config.max_logits_relative_l2 is not None
@@ -495,7 +536,11 @@ def prepare_candidate(cfg, state, installation, replay):
                 if row["status"] == "fitted":
                     row.update(
                         status="proposed" if accepted else "model_rejected",
-                        reason="joint_logits_gate_passed" if accepted else comparison["reason"],
+                        reason=(
+                            ("joint_logits_kl_gate_passed" if use_kl else "joint_logits_gate_passed")
+                            if accepted
+                            else comparison["reason"]
+                        ),
                     )
             artifact = (
                 make_smoothing_artifact(
@@ -543,15 +588,16 @@ def prepare_candidate(cfg, state, installation, replay):
                         start_layer=_min_layer_index(subset_factors),
                     )
                     sel_l2 = _logits_relative_l2(cand_select, ref_select, select_norm)
+                    sel_kl = _logits_kl(cand_select, ref_select)
                     if eval_all_heldout:
                         hold_l2 = _logits_relative_l2(cand_heldout, reference, reference_norm)
                         hold_kl = _logits_kl(cand_heldout, reference)
                     else:
                         hold_l2, hold_kl = None, None
-                    evaluated_by_digest[digest] = ("evaluated", sel_l2, hold_l2, hold_kl)
+                    evaluated_by_digest[digest] = ("evaluated", sel_l2, sel_kl, hold_l2, hold_kl)
                 except NonfiniteLogits:
-                    evaluated_by_digest[digest] = ("invalid_candidate", None, None, None)
-            status_tag, sel_l2, hold_l2, hold_kl = evaluated_by_digest[digest]
+                    evaluated_by_digest[digest] = ("invalid_candidate", None, None, None, None)
+            status_tag, sel_l2, sel_kl, hold_l2, hold_kl = evaluated_by_digest[digest]
             record = {
                 "label": label,
                 "kind": kind,
@@ -559,6 +605,7 @@ def prepare_candidate(cfg, state, installation, replay):
                 "targets": sorted(subset_factors),
                 "status": status_tag,
                 "select_relative_l2": sel_l2,
+                "select_kl": sel_kl,
                 "heldout_relative_l2": hold_l2,
                 "heldout_kl": hold_kl,
                 "selected": False,
@@ -581,7 +628,12 @@ def prepare_candidate(cfg, state, installation, replay):
                     mode,
                     {name: mode_factors[name]},
                 )
-                if rec["status"] == "evaluated" and rec["select_relative_l2"] < current_select_l2:
+                improved_on_select = (
+                    rec["select_kl"] < current_select_kl
+                    if use_kl
+                    else rec["select_relative_l2"] < current_select_l2
+                )
+                if rec["status"] == "evaluated" and improved_on_select:
                     improving.append(name)
             if 2 <= len(improving) < len(ordered):
                 _score_candidate(
@@ -607,12 +659,19 @@ def prepare_candidate(cfg, state, installation, replay):
                     row.update(status="model_rejected", reason=comparison["reason"])
             return CandidatePreparation(None, evidence, comparison)
 
-        # Strict selection rule: rank exclusively on select_relative_l2, never on heldout_relative_l2.
-        winner = min(valid_records, key=lambda r: (r["select_relative_l2"], len(r["targets"])))
+        # Strict selection rule: rank exclusively on the configured select-split metric, never on held-out.
+        select_key = "select_kl" if use_kl else "select_relative_l2"
+        winner = min(valid_records, key=lambda r: (r[select_key], len(r["targets"])))
         comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
+        comparison["select_candidate_kl"] = winner["select_kl"]
 
-        if winner["select_relative_l2"] >= current_select_l2:
-            comparison.update(status="no_gain", reason="no_candidate_improved_on_select", targets=[])
+        select_baseline = current_select_kl if use_kl else current_select_l2
+        if winner[select_key] >= select_baseline:
+            comparison.update(
+                status="no_gain",
+                reason="no_candidate_improved_kl_on_select" if use_kl else "no_candidate_improved_on_select",
+                targets=[],
+            )
         else:
             winner_factors = candidate_payloads[winner["label"]]
             if winner["heldout_relative_l2"] is None:
@@ -656,16 +715,39 @@ def prepare_candidate(cfg, state, installation, replay):
             comparison["selected_candidate"] = winner["label"]
             comparison["targets"] = list(winner["targets"])
             candidate_relative_l2 = winner["heldout_relative_l2"]
+            candidate_kl = winner["heldout_kl"]
             comparison["candidate_relative_l2"] = candidate_relative_l2
-            comparison["candidate_kl"] = winner["heldout_kl"]
+            comparison["candidate_kl"] = candidate_kl
             improvement = (
                 (current_relative_l2 - candidate_relative_l2) / current_relative_l2
                 if current_relative_l2 > 0
                 else None
             )
+            kl_improvement = (
+                (current_kl - candidate_kl) / current_kl if current_kl > 0 else None
+            )
             comparison["relative_improvement"] = improvement
-            if candidate_relative_l2 >= current_relative_l2 or improvement < config.min_relative_improvement:
-                comparison.update(status="no_gain", reason="joint_logits_error_did_not_improve_enough")
+            comparison["kl_relative_improvement"] = kl_improvement
+            cur_gate, cand_gate, gate_gain = (
+                (current_kl, candidate_kl, kl_improvement)
+                if use_kl
+                else (current_relative_l2, candidate_relative_l2, improvement)
+            )
+            if (
+                cand_gate >= cur_gate
+                or gate_gain is None
+                or gate_gain < config.min_relative_improvement
+            ):
+                comparison.update(
+                    status="no_gain",
+                    reason=(
+                        "joint_logits_kl_did_not_improve_enough"
+                        if use_kl
+                        else "joint_logits_error_did_not_improve_enough"
+                    ),
+                )
+            elif config.max_logits_kl is not None and candidate_kl > config.max_logits_kl:
+                comparison.update(status="error_cap_exceeded", reason="above_max_logits_kl")
             elif (
                 config.max_logits_relative_l2 is not None
                 and candidate_relative_l2 > config.max_logits_relative_l2
@@ -680,7 +762,10 @@ def prepare_candidate(cfg, state, installation, replay):
         for row in evidence:
             target = row["target"]
             if accepted and target in chosen_targets:
-                row.update(status="proposed", reason="selective_logits_gate_passed")
+                row.update(
+                    status="proposed",
+                    reason="selective_logits_kl_gate_passed" if use_kl else "selective_logits_gate_passed",
+                )
             elif accepted and row["status"] in ("fitted", "unchanged"):
                 row.update(status="not_selected", reason="excluded_by_selective_model_search")
             elif not accepted and row["status"] == "fitted":

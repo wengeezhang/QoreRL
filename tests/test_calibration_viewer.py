@@ -354,3 +354,49 @@ def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tm
     )
     assert not b200_report["warnings"]
     assert len(b200_report["calibration"]["evaluations"]) == 3
+
+    # Historical 2026-12-03 Qwen3-8B 4-arm selective evidence (legacy relative_l2) also loads cleanly.
+    b200_8b_run = (
+        Path(__file__).resolve().parents[1]
+        / "docs/experiments/2026-12-03-b200-qwen3-8b-4arms/evidence/04-selective-sq/run"
+    )
+    b200_8b_report = load_report(b200_8b_run)
+    assert not b200_8b_report["warnings"]
+    assert len(b200_8b_report["calibration"]["evaluations"]) == 4
+
+    # KL-gated selective comparison validates KL improvement (even if L2 rises) and rejects KL regressions.
+    kl_event = json.loads(json.dumps(event))
+    kl_event["comparison"].update(
+        logits_metric="kl",
+        max_logits_kl=0.01,
+        current_relative_l2=0.040,
+        candidate_relative_l2=0.045,  # L2 slightly worse, allowed under KL gate
+        current_kl=0.0042,
+        candidate_kl=0.0021,
+        select_current_kl=0.0040,
+        select_candidate_kl=0.0020,
+    )
+    kl_event["comparison"]["candidates"][0].update(
+        select_kl=0.0020, heldout_relative_l2=0.045, heldout_kl=0.0021
+    )
+    kl_event["comparison"]["candidates"][1].update(select_kl=0.0060)
+    log(run / "calibration.jsonl", kl_event)
+    kl_report = load_report(run)
+    assert not kl_report["warnings"]
+    [kl_win] = kl_report["calibration"]["evaluations"]
+    assert kl_win["comparison"]["logits_metric"] == "kl"
+    assert kl_win["comparison"]["kl_relative_improvement"] == pytest.approx(0.5)
+    kl_html = _html(kl_report, live=False)
+    assert "Final-logits KL change" in kl_html
+
+    bad_kl_event = json.loads(json.dumps(kl_event))
+    bad_kl_event["comparison"].update(
+        current_relative_l2=0.080,
+        candidate_relative_l2=0.040,  # L2 improved, but KL regressed!
+        current_kl=0.0021,
+        candidate_kl=0.0042,
+    )
+    bad_kl_event["comparison"]["candidates"][0]["heldout_kl"] = 0.0042
+    log(run / "calibration.jsonl", bad_kl_event)
+    bad_kl_report = load_report(run)
+    assert bad_kl_report["warnings"] and not bad_kl_report["calibration"]["evaluations"]

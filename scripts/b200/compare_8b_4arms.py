@@ -155,6 +155,7 @@ def prepare(args):
                 "discover_outliers": True,
                 "approval": "auto",
                 "evaluation_scope": "model_logits",
+                "logits_metric": "kl",
                 "sampling_strategy": "balanced",
                 "candidate_strategy": "selective",
                 "factor_mode": "both",
