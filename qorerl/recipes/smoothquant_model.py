@@ -628,12 +628,11 @@ def prepare_candidate(cfg, state, installation, replay):
                     mode,
                     {name: mode_factors[name]},
                 )
-                improved_on_select = (
+                if rec["status"] == "evaluated" and (
                     rec["select_kl"] < current_select_kl
                     if use_kl
                     else rec["select_relative_l2"] < current_select_l2
-                )
-                if rec["status"] == "evaluated" and improved_on_select:
+                ):
                     improving.append(name)
             if 2 <= len(improving) < len(ordered):
                 _score_candidate(

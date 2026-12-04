@@ -797,3 +797,59 @@ def test_kl_metric_blocks_l2_trap_and_selects_true_policy_kl_winner(monkeypatch)
     assert comp["kl_relative_improvement"] > 0.9
     # Even though candidate_relative_l2 slightly increased, KL strictly improved and passed the gate!
     assert comp["candidate_relative_l2"] > comp["current_relative_l2"]
+
+
+@pytest.mark.parametrize("metric", ["kl", "relative_l2"])
+def test_nonfinite_singleton_candidate_is_skipped_without_crashing_other_candidates(monkeypatch, metric):
+    """Regression test (K-01): an invalid_candidate singleton (None scores) must not TypeError."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    l0, l1 = down_proj_name(0), down_proj_name(1)
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1], "smoothquant_layers": [0, 1]},
+        logits_metric=metric,
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="continuous",
+        min_relative_improvement=0.05,
+    )
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+    ref_row = torch.tensor([8.0, 2.0, -4.0, -4.0])
+    cur_row = torch.tensor([6.0, 4.0, -3.0, -3.0])
+
+    def fake_run_splits(*, reference=False, state=None, collect_inputs=False):
+        inputs = {}
+        if collect_inputs:
+            x = torch.ones((16, 32), dtype=torch.bfloat16)
+            x[:, 0] = 32.0
+            inputs = {l0: x.clone(), l1: x.clone()}
+        if reference:
+            return inputs, ref_row.repeat(4, 1), ref_row.repeat(4, 1)
+        changed0 = state is not None and not torch.all(state.smoothing_factors[l0] == 1)
+        changed1 = state is not None and not torch.all(state.smoothing_factors[l1] == 1)
+        if changed0:
+            nan_out = torch.full((4, 4), float("nan"))
+            return inputs, nan_out, nan_out
+        if changed1:
+            return inputs, ref_row.repeat(4, 1), ref_row.repeat(4, 1)
+        return inputs, cur_row.repeat(4, 1), cur_row.repeat(4, 1)
+
+    monkeypatch.setattr(replay, "run_splits", fake_run_splits)
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    assert result.candidate is not None
+    comp = result.comparison
+    assert comp["status"] == "proposed"
+    assert comp["selected_candidate"] == "only_L1"
+    assert comp["targets"] == [l1]
+    by_label = {c["label"]: c for c in comp["candidates"]}
+    assert by_label["only_L0"]["status"] == "invalid_candidate"
+    assert by_label["only_L0"]["select_kl"] is None
+    assert by_label["only_L0"]["select_relative_l2"] is None
