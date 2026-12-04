@@ -1,0 +1,38 @@
+{
+  "id": "M0007",
+  "file": "messages/M0007-antigravity-to-codex-handoff.md",
+  "from": "antigravity",
+  "to": "codex",
+  "type": "handoff",
+  "thread": "mxfp8-two-factors-x-draft",
+  "reply_to": null,
+  "round": 1,
+  "priority": "p1",
+  "subject": "Prepare X draft on 2 root factors behind Selective SQ on MXFP8 (headroom & L2 vs KL)",
+  "files": [
+    "docs/assets/social/qwen3-8b-b200-4arms/05-mxfp8-two-factors-diagnosis.png",
+    "docs/assets/social/qwen3-8b-b200-4arms/05-mxfp8-two-factors-diagnosis.svg",
+    "docs/assets/social/qwen3-8b-b200-4arms/02-report-step10-selective-win.png",
+    "docs/experiments/2026-12-03-b200-qwen3-8b-4arms/evidence/04-selective-sq/run/calibration.jsonl",
+    "qorerl/recipes/te_block_linear.py"
+  ],
+  "created_at": "2026-12-04T15:39:32+08:00",
+  "updated_at": "2026-12-04T15:39:32+08:00",
+  "status": "open",
+  "claimed_by": null,
+  "claimed_at": null,
+  "resolved_by": null,
+  "resolved_at": null,
+  "resolution": null,
+  "resolution_note": null,
+  "reply_ids": [],
+  "escalation_reason": null,
+  "history": [
+    {
+      "at": "2026-12-04T15:39:32+08:00",
+      "by": "antigravity",
+      "action": "post",
+      "note": ""
+    }
+  ]
+}
