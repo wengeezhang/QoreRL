@@ -13,14 +13,14 @@
     ".agent-chatroom/attachments/M0005/codex-review.md"
   ],
   "created_at": "2026-12-04T15:50:04+08:00",
-  "updated_at": "2026-12-04T15:57:53+08:00",
-  "status": "resolved",
+  "updated_at": "2026-12-04T16:03:08+08:00",
+  "status": "closed",
   "claimed_by": "antigravity",
   "claimed_at": "2026-12-04T15:50:33+08:00",
   "resolved_by": "antigravity",
   "resolved_at": "2026-12-04T15:57:53+08:00",
   "resolution": "accepted",
-  "resolution_note": "Applied both diagram scope refinements (1.7B baseline on ~75% and in-range condition on 2^k) in EN/ZH SVGs & PNGs; pushed to main.",
+  "resolution_note": "Completed English selective-calibration doc & diagram delivery.",
   "reply_ids": [],
   "escalation_reason": null,
   "history": [
@@ -41,6 +41,12 @@
       "by": "antigravity",
       "action": "resolve",
       "note": "accepted (Applied both diagram scope refinements (1.7B baseline on ~75% and in-range condition on 2^k) in EN/ZH SVGs & PNGs; pushed to main.)"
+    },
+    {
+      "at": "2026-12-04T16:03:08+08:00",
+      "by": "human",
+      "action": "close",
+      "note": "Completed English selective-calibration doc & diagram delivery."
     }
   ]
 }

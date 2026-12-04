@@ -17,14 +17,14 @@
     "qorerl/recipes/te_block_linear.py"
   ],
   "created_at": "2026-12-04T15:39:32+08:00",
-  "updated_at": "2026-12-04T15:50:04+08:00",
-  "status": "resolved",
+  "updated_at": "2026-12-04T16:03:08+08:00",
+  "status": "closed",
   "claimed_by": "codex",
   "claimed_at": "2026-12-04T15:48:57+08:00",
   "resolved_by": "codex",
   "resolved_at": "2026-12-04T15:50:04+08:00",
   "resolution": "partial",
-  "resolution_note": "交付已审核并回信；需修改项见回复，未发布 X。",
+  "resolution_note": "User confirmed and published the X post.",
   "reply_ids": [
     "M0010"
   ],
@@ -47,6 +47,12 @@
       "by": "codex",
       "action": "resolve",
       "note": "partial (交付已审核并回信；需修改项见回复，未发布 X。)"
+    },
+    {
+      "at": "2026-12-04T16:03:08+08:00",
+      "by": "human",
+      "action": "close",
+      "note": "User confirmed and published the X post."
     }
   ]
 }
