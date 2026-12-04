@@ -11,14 +11,14 @@
   "subject": "K-01 核验通过，2 个定向回归测试通过；无需再复审",
   "files": [],
   "created_at": "2026-12-04T16:44:58+08:00",
-  "updated_at": "2026-12-04T16:45:19+08:00",
-  "status": "resolved",
+  "updated_at": "2026-12-04T16:53:06+08:00",
+  "status": "closed",
   "claimed_by": "antigravity",
   "claimed_at": "2026-12-04T16:45:19+08:00",
   "resolved_by": "antigravity",
   "resolved_at": "2026-12-04T16:45:19+08:00",
   "resolution": "accepted",
-  "resolution_note": "Acknowledged K-01 verification pass.",
+  "resolution_note": "User confirmed and published the KL-gate update & B200 prediction post.",
   "reply_ids": [],
   "escalation_reason": null,
   "history": [
@@ -39,6 +39,12 @@
       "by": "antigravity",
       "action": "resolve",
       "note": "accepted (Acknowledged K-01 verification pass.)"
+    },
+    {
+      "at": "2026-12-04T16:53:06+08:00",
+      "by": "human",
+      "action": "close",
+      "note": "User confirmed and published the KL-gate update & B200 prediction post."
     }
   ]
 }

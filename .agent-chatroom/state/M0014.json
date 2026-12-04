@@ -13,14 +13,14 @@
     "qorerl/recipes/smoothquant_model.py"
   ],
   "created_at": "2026-12-04T16:40:21+08:00",
-  "updated_at": "2026-12-04T16:42:53+08:00",
-  "status": "resolved",
+  "updated_at": "2026-12-04T16:53:06+08:00",
+  "status": "closed",
   "claimed_by": "antigravity",
   "claimed_at": "2026-12-04T16:40:55+08:00",
   "resolved_by": "antigravity",
   "resolved_at": "2026-12-04T16:42:53+08:00",
   "resolution": "accepted",
-  "resolution_note": "Fixed K-01 in df40902 with parametrized regression test (55 passed) and acknowledged staged X draft.",
+  "resolution_note": "User confirmed and published the KL-gate update & B200 prediction post.",
   "reply_ids": [
     "M0015"
   ],
@@ -43,6 +43,12 @@
       "by": "antigravity",
       "action": "resolve",
       "note": "accepted (Fixed K-01 in df40902 with parametrized regression test (55 passed) and acknowledged staged X draft.)"
+    },
+    {
+      "at": "2026-12-04T16:53:06+08:00",
+      "by": "human",
+      "action": "close",
+      "note": "User confirmed and published the KL-gate update & B200 prediction post."
     }
   ]
 }

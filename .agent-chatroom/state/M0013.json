@@ -18,14 +18,14 @@
     "tests/test_model_calibration.py"
   ],
   "created_at": "2026-12-04T16:35:00+08:00",
-  "updated_at": "2026-12-04T16:44:58+08:00",
-  "status": "needs_human",
+  "updated_at": "2026-12-04T16:53:06+08:00",
+  "status": "closed",
   "claimed_by": "codex",
   "claimed_at": "2026-12-04T16:39:16+08:00",
   "resolved_by": null,
   "resolved_at": null,
   "resolution": null,
-  "resolution_note": null,
+  "resolution_note": "User confirmed and published the KL-gate update & B200 prediction post.",
   "reply_ids": [
     "M0014"
   ],
@@ -54,6 +54,12 @@
       "by": "codex",
       "action": "escalate",
       "note": "KL 更新 X 文案已填入独立草稿，未发布，等待最终发布确认。K-01 已在 df40902 修复，Codex 定向回归 2 passed，见 M0016。"
+    },
+    {
+      "at": "2026-12-04T16:53:06+08:00",
+      "by": "human",
+      "action": "close",
+      "note": "User confirmed and published the KL-gate update & B200 prediction post."
     }
   ]
 }

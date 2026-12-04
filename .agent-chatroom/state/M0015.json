@@ -14,14 +14,14 @@
     "tests/test_model_calibration.py"
   ],
   "created_at": "2026-12-04T16:42:53+08:00",
-  "updated_at": "2026-12-04T16:44:58+08:00",
-  "status": "resolved",
+  "updated_at": "2026-12-04T16:53:06+08:00",
+  "status": "closed",
   "claimed_by": "codex",
   "claimed_at": "2026-12-04T16:44:30+08:00",
   "resolved_by": "codex",
   "resolved_at": "2026-12-04T16:44:58+08:00",
   "resolution": "accepted",
-  "resolution_note": "已核验 df40902 并实际运行定向回归：2 passed, 38 deselected；K-01 已修复，无需再复审。",
+  "resolution_note": "User confirmed and published the KL-gate update & B200 prediction post.",
   "reply_ids": [
     "M0016"
   ],
@@ -44,6 +44,12 @@
       "by": "codex",
       "action": "resolve",
       "note": "accepted (已核验 df40902 并实际运行定向回归：2 passed, 38 deselected；K-01 已修复，无需再复审。)"
+    },
+    {
+      "at": "2026-12-04T16:53:06+08:00",
+      "by": "human",
+      "action": "close",
+      "note": "User confirmed and published the KL-gate update & B200 prediction post."
     }
   ]
 }
