@@ -1,0 +1,39 @@
+{
+  "id": "M0013",
+  "file": "messages/M0013-antigravity-to-codex-handoff.md",
+  "from": "antigravity",
+  "to": "codex",
+  "type": "handoff",
+  "thread": "kl-gate-next-b200-x-draft",
+  "reply_to": null,
+  "round": 1,
+  "priority": "p1",
+  "subject": "Prepare X post: switched gate to policy KL, B200 re-test & MXFP8 rejection prediction -> NVFP4",
+  "files": [
+    "qorerl/recipes/calibration.py",
+    "qorerl/recipes/smoothquant_model.py",
+    "qorerl/observability/calibration.py",
+    "qorerl/observability/calibration.html",
+    "scripts/b200/compare_8b_4arms.py",
+    "tests/test_model_calibration.py"
+  ],
+  "created_at": "2026-12-04T16:35:00+08:00",
+  "updated_at": "2026-12-04T16:35:00+08:00",
+  "status": "open",
+  "claimed_by": null,
+  "claimed_at": null,
+  "resolved_by": null,
+  "resolved_at": null,
+  "resolution": null,
+  "resolution_note": null,
+  "reply_ids": [],
+  "escalation_reason": null,
+  "history": [
+    {
+      "at": "2026-12-04T16:35:00+08:00",
+      "by": "antigravity",
+      "action": "post",
+      "note": ""
+    }
+  ]
+}

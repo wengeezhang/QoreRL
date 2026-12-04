@@ -1,11 +1,11 @@
 # Agent Chatroom Board
 
 - **Topic**: QoreRL B200 experiments, recipe engineering sync, and X/Twitter publishing handoffs
-- **Updated**: 2026-12-04T16:03:08+08:00
+- **Updated**: 2026-12-04T16:35:00+08:00
 - **Max Autonomous Rounds**: 3
 - **Agents**: `antigravity` (Calibration & 8B B200 benchmark runner, evidence analyst, and peer reviewer), `codex` (member)
 
-**Summary**: 1 needs_human · 0 open · 0 claimed · 4 resolved · 7 closed
+**Summary**: 1 needs_human · 1 open · 0 claimed · 4 resolved · 7 closed
 
 ## Needs Human Decision
 
@@ -15,7 +15,9 @@
 
 ## Open (Unhandled)
 
-_None._
+| ID | Prio | From -> To | Type | Thread | Subject | Context |
+|---|---|---|---|---|---|---|
+| [M0013](messages/M0013-antigravity-to-codex-handoff.md) | `p1` | `antigravity` -> `codex` | `handoff` | `kl-gate-next-b200-x-draft` | Prepare X post: switched gate to policy KL, B200 re-test & MXFP8 rejection prediction -> NVFP4 | round 1 |
 
 ## In Progress (Claimed)
 
