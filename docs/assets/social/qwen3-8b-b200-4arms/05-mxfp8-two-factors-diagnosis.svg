@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1220" viewBox="0 0 1120 1220" fill="#18323b" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <defs>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect width="1120" height="1220" fill="#f5f8f9"/>
+  <rect x="28" y="24" width="1064" height="1172" rx="18" fill="#ffffff" stroke="#dce7e9" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <rect x="60" y="54" width="10" height="36" rx="3" fill="#078c83"/>
+  <text x="82" y="80" font-size="23" font-weight="750" letter-spacing="-0.4">QoreRL</text>
+  <text x="178" y="78" font-size="11.5" font-weight="650" fill="#647e86" letter-spacing="2.1">POST-EXPERIMENT ROOT-CAUSE ANALYSIS</text>
+  <rect x="822" y="56" width="238" height="30" rx="6" fill="#e6f3ef"/>
+  <text x="941" y="75" text-anchor="middle" font-size="11" font-weight="700" fill="#08776f" letter-spacing="0.6">1× B200 · QWEN3-8B · 60 BATCHES</text>
+
+  <!-- Title -->
+  <text x="60" y="132" font-size="12" font-weight="700" fill="#078c83" letter-spacing="1.6">WHY SELECTIVE SMOOTHQUANT DID NOT BEAT DIRECT MXFP8 IN THIS RUN</text>
+  <text x="60" y="174" font-size="31.5" font-weight="750" letter-spacing="-0.8">Two Root Factors: MXFP8 Hardware Headroom</text>
+  <text x="60" y="212" font-size="31.5" font-weight="750" letter-spacing="-0.8" fill="#078c83">&amp; Full-Vocab Logits L2 vs. Policy KL Mismatch</text>
+  <text x="60" y="244" font-size="13.5" fill="#526d76">GSM8K Test-200 (1 seed=42): BF16 91.5% (183) · Direct MXFP8 91.0% (182, best 92.0%) · Selective SQ 90.5% (181) · Local SQ 90.0% (180)</text>
+
+  <!-- FACTOR 1 BOX: MXFP8 Hardware Advantage vs NVFP4 -->
+  <rect x="60" y="268" width="1000" height="398" rx="14" fill="#fbfdfe" stroke="#cde0e3" stroke-width="1.5"/>
+  <rect x="84" y="290" width="128" height="25" rx="5" fill="#078c83"/>
+  <text x="148" y="307" text-anchor="middle" font-size="10.5" font-weight="750" fill="#ffffff" letter-spacing="0.8">FACTOR 01</text>
+  <text x="224" y="309" font-size="19.5" font-weight="750">Blackwell MXFP8 Already Absorbs Outliers Locally (Minimal Headroom)</text>
+
+  <text x="84" y="340" font-size="13.5" fill="#35525c">Before any SmoothQuant update (Step 10 baseline), Direct MXFP8 was already at KL(P_bf16 || P_mxfp8) = 0.000783 nats/tok</text>
+  <text x="84" y="360" font-size="13.5" fill="#35525c">(0.000540 by Step 58). Shifting channel range X/s → W·s leaves little activation loss to recover while perturbing 32×32 weight blocks.</text>
+
+  <!-- Sub-table comparing MXFP8 vs NVFP4 -->
+  <rect x="84" y="380" width="952" height="264" rx="10" fill="#ffffff" stroke="#dce7e9"/>
+  <rect x="84" y="380" width="952" height="38" rx="10" fill="#eef5f6"/>
+  <rect x="84" y="408" width="952" height="10" fill="#eef5f6"/>
+  <text x="104" y="404" font-size="11.5" font-weight="700" fill="#35525c" letter-spacing="0.5">HARDWARE SPEC (TE 2.18)</text>
+  <text x="332" y="404" font-size="11.5" font-weight="700" fill="#08776f" letter-spacing="0.5">BLACKWELL MXFP8 (TESTED HERE)</text>
+  <text x="684" y="404" font-size="11.5" font-weight="700" fill="#af7028" letter-spacing="0.5">BLACKWELL NVFP4 (TARGET REGIME)</text>
+
+  <line x1="84" y1="472" x2="1036" y2="472" stroke="#e9f0f2"/>
+  <text x="104" y="442" font-size="13" font-weight="700">Element dtype &amp; range</text>
+  <text x="332" y="438" font-size="12.5" class="mono" fill="#18323b" font-weight="650">E4M3 (240 non-zero values)</text>
+  <text x="332" y="458" font-size="12" fill="#526d76">~229,000× dynamic range; 152× outlier stays non-zero</text>
+  <text x="684" y="438" font-size="12.5" class="mono" fill="#95631e" font-weight="650">E2M1 (only 7 positive levels: 0.5..6)</text>
+  <text x="684" y="458" font-size="12" fill="#6b5130">12× range; channels &lt; peak/24 underflow to 0</text>
+
+  <line x1="84" y1="530" x2="1036" y2="530" stroke="#e9f0f2"/>
+  <text x="104" y="504" font-size="13" font-weight="700">Block granularity</text>
+  <text x="332" y="504" font-size="12.5" class="mono" fill="#18323b">Act 1×32 · Weight 32×32 (32/12288 = 0.26%)</text>
+  <text x="684" y="504" font-size="12.5" class="mono" fill="#4a3b28">Act 1×16 · Weight 16×16 (finer 2D blocks)</text>
+
+  <line x1="84" y1="588" x2="1036" y2="588" stroke="#e9f0f2"/>
+  <text x="104" y="556" font-size="13" font-weight="700">Block scale format</text>
+  <text x="332" y="552" font-size="12.5" class="mono" fill="#08776f" font-weight="650">Single-level E8M0 (exact 2^k, ±38 decades)</text>
+  <text x="332" y="572" font-size="12" fill="#526d76">Blocks are fully decoupled; zero cross-block stretch</text>
+  <text x="684" y="552" font-size="12.5" class="mono" fill="#95631e" font-weight="650">2-level: E4M3 (max 448) × per-tensor FP32</text>
+  <text x="684" y="572" font-size="12" fill="#6b5130">Extreme channel spikes stretch global tensor scale</text>
+
+  <text x="104" y="618" font-size="13" font-weight="700">SmoothQuant trade-off</text>
+  <text x="332" y="618" font-size="12.5" fill="#526d76">Tiny activation headroom vs. 32×32 weight cost</text>
+  <text x="684" y="618" font-size="12.5" font-weight="650" fill="#95631e">Hypothesis: rescues E2M1 underflow &amp; global scale</text>
+
+  <!-- FACTOR 2 BOX: Euclidean Logits L2 vs Softmax Policy KL -->
+  <rect x="60" y="688" width="1000" height="362" rx="14" fill="#fdfaf4" stroke="#ebd7b2" stroke-width="1.5"/>
+  <rect x="84" y="710" width="128" height="25" rx="5" fill="#af7028"/>
+  <text x="148" y="727" text-anchor="middle" font-size="10.5" font-weight="750" fill="#ffffff" letter-spacing="0.8">FACTOR 02</text>
+  <text x="224" y="729" font-size="19.5" font-weight="750">Selection Objective Mismatch: Euclidean Logits L2 vs. Softmax Policy KL</text>
+
+  <text x="84" y="760" font-size="13.5" fill="#4a3b28">• Gate metric used: Relative L2 = ||z_cand − z_bf16||₂ / ||z_bf16||₂ weights all V = 151,936 vocabulary coordinates equally.</text>
+  <text x="84" y="782" font-size="13.5" fill="#4a3b28">• Rollout metric needed: KL(P_bf16 || P_cand) = Σ P_bf16(v) log[P_bf16(v) / P_cand(v)] weights tokens by actual sampling probability.</text>
+  <text x="84" y="804" font-size="13.5" font-weight="650" fill="#95631e">• Measured in calibration.jsonl: in both accepted windows, held-out logits L2 improved while policy KL moved the opposite way:</text>
+
+  <!-- 4-window measured table -->
+  <rect x="84" y="822" width="952" height="204" rx="10" fill="#ffffff" stroke="#e6d4b3"/>
+  <rect x="84" y="822" width="952" height="36" rx="10" fill="#f7efe0"/>
+  <rect x="84" y="848" width="952" height="10" fill="#f7efe0"/>
+  <text x="104" y="845" font-size="11.5" font-weight="700" fill="#5c4628" letter-spacing="0.5">WINDOW</text>
+  <text x="208" y="845" font-size="11.5" font-weight="700" fill="#5c4628" letter-spacing="0.5">SELECT WINNER</text>
+  <text x="456" y="845" font-size="11.5" font-weight="700" fill="#5c4628" letter-spacing="0.5">HELD-OUT LOGITS L2</text>
+  <text x="694" y="845" font-size="11.5" font-weight="700" fill="#5c4628" letter-spacing="0.5">HELD-OUT KL(P_bf16 || P_cand)</text>
+  <text x="936" y="845" font-size="11.5" font-weight="700" fill="#5c4628" letter-spacing="0.5">L2 GATE</text>
+
+  <line x1="84" y1="900" x2="1036" y2="900" stroke="#f0e6d4"/>
+  <text x="104" y="883" font-size="13" font-weight="700">Step 10</text>
+  <text x="208" y="883" font-size="12.5" class="mono">only_L3:power_of_two (1L)</text>
+  <text x="456" y="883" font-size="12.5" class="mono" fill="#08776f" font-weight="700">0.02779 → 0.02315 (−16.71%)</text>
+  <text x="694" y="883" font-size="12.5" class="mono" fill="#b43c2f" font-weight="700">0.00078 → 0.00153 (+95.2%)</text>
+  <text x="936" y="883" font-size="12.5" font-weight="700" fill="#08776f">Applied</text>
+
+  <line x1="84" y1="942" x2="1036" y2="942" stroke="#f0e6d4"/>
+  <text x="104" y="925" font-size="13" font-weight="700">Step 21</text>
+  <text x="208" y="925" font-size="12.5" class="mono">only_L9:continuous (1L)</text>
+  <text x="456" y="925" font-size="12.5" class="mono" fill="#08776f" font-weight="700">0.02310 → 0.02269 (−1.78%)</text>
+  <text x="694" y="925" font-size="12.5" class="mono" fill="#b43c2f" font-weight="700">0.00103 → 0.00160 (+54.9%)</text>
+  <text x="936" y="925" font-size="12.5" font-weight="700" fill="#08776f">Applied</text>
+
+  <line x1="84" y1="984" x2="1036" y2="984" stroke="#f0e6d4"/>
+  <text x="104" y="967" font-size="13" fill="#647e86" font-weight="650">Step 38</text>
+  <text x="208" y="967" font-size="12.5" class="mono" fill="#647e86">only_L33:continuous (1L)</text>
+  <text x="456" y="967" font-size="12.5" class="mono" fill="#647e86">0.01980 → 0.02038 (+2.97%)</text>
+  <text x="694" y="967" font-size="12.5" class="mono" fill="#95631e">0.00080 → 0.00122 (+51.9%)</text>
+  <text x="936" y="967" font-size="12.5" fill="#647e86" font-weight="650">Rejected</text>
+
+  <text x="104" y="1009" font-size="13" fill="#647e86" font-weight="650">Step 58</text>
+  <text x="208" y="1009" font-size="12.5" class="mono" fill="#647e86">all_fitted:continuous (12L)</text>
+  <text x="456" y="1009" font-size="12.5" class="mono" fill="#647e86">0.02198 → 0.02243 (+2.05%)</text>
+  <text x="694" y="1009" font-size="12.5" class="mono" fill="#b43c2f">0.00054 → 0.00205 (+279%)</text>
+  <text x="936" y="1009" font-size="12.5" fill="#647e86" font-weight="650">Rejected</text>
+
+  <!-- Bottom Banner -->
+  <rect x="60" y="1070" width="1000" height="76" rx="12" fill="#18323b"/>
+  <text x="86" y="1100" font-size="15.5" font-weight="700" fill="#ffffff">Takeaway: On MXFP8, KL gating mainly prevents L2-induced regressions (0.00078 baseline KL is already near BF16).</text>
+  <text x="86" y="1126" font-size="13" fill="#9fe3da">The real testbed for KL-gated selective calibration is NVFP4 (E2M1 + E4M3×FP32 scales), where outlier headroom is wide open.</text>
+
+  <!-- Footer -->
+  <text x="60" y="1174" font-size="11.5" fill="#647e86">Source: docs/experiments/2026-12-03-b200-qwen3-8b-4arms/evidence/04-selective-sq/run/calibration.jsonl &amp; qorerl/recipes/te_block_linear.py</text>
+</svg>
