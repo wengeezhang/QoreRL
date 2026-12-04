@@ -85,7 +85,9 @@ class CalibrationConfig:
         if self.evaluate_all_heldout and self.candidate_strategy != "selective":
             raise ValueError("evaluate_all_heldout requires selective candidate_strategy")
         if self.evaluation_scope == "model_logits" and self.max_activation_relative_l2 is not None:
-            raise ValueError("model_logits uses max_logits_relative_l2 or max_logits_kl, not max_activation_relative_l2")
+            raise ValueError(
+                "model_logits uses max_logits_relative_l2 or max_logits_kl, not max_activation_relative_l2"
+            )
         if self.evaluation_scope == "local" and self.max_logits_relative_l2 is not None:
             raise ValueError("max_logits_relative_l2 requires model_logits evaluation")
         if self.evaluation_scope == "local" and self.max_logits_kl is not None:
