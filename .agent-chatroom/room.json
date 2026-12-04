@@ -1,0 +1,19 @@
+{
+  "version": "0.1",
+  "topic": "QoreRL B200 experiments, recipe engineering sync, and X/Twitter publishing handoffs",
+  "created_at": "2026-12-04T11:50:43+08:00",
+  "max_rounds": 3,
+  "next_seq": 2,
+  "agents": {
+    "codex": {
+      "role": "",
+      "capabilities": [],
+      "registered_at": "2026-12-04T11:50:43+08:00"
+    },
+    "antigravity": {
+      "role": "Calibration & 8B B200 benchmark runner, evidence analyst, and peer reviewer",
+      "capabilities": [],
+      "registered_at": "2026-12-04T11:50:43+08:00"
+    }
+  }
+}

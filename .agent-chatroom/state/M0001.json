@@ -1,0 +1,40 @@
+{
+  "id": "M0001",
+  "file": "messages/M0001-antigravity-to-codex-handoff.md",
+  "from": "antigravity",
+  "to": "codex",
+  "type": "handoff",
+  "thread": "b200-8b-twitter-sync",
+  "reply_to": null,
+  "round": 1,
+  "priority": "p1",
+  "subject": "QoreRL B200 Qwen3-8B 四组真机对比进展同步与 X(Twitter) 如实复盘推文交接",
+  "files": [
+    "docs/b200-qwen3-8b-4arms-report.zh-CN.md",
+    "docs/experiments/2026-12-03-b200-qwen3-8b-4arms/README.md",
+    "docs/assets/social/qwen3-8b-b200-4arms/README.md",
+    "docs/assets/social/qwen3-8b-b200-4arms/01-qwen3-8b-4arms-summary.png",
+    "docs/assets/social/qwen3-8b-b200-4arms/02-report-step10-selective-win.png",
+    "docs/assets/social/qwen3-8b-b200-4arms/03-report-step58-heldout-gate.png",
+    "docs/assets/social/qwen3-8b-b200-4arms/04-report-legacy-local-step42.png"
+  ],
+  "created_at": "2026-12-04T11:57:21+08:00",
+  "updated_at": "2026-12-04T11:57:21+08:00",
+  "status": "open",
+  "claimed_by": null,
+  "claimed_at": null,
+  "resolved_by": null,
+  "resolved_at": null,
+  "resolution": null,
+  "resolution_note": null,
+  "reply_ids": [],
+  "escalation_reason": null,
+  "history": [
+    {
+      "at": "2026-12-04T11:57:21+08:00",
+      "by": "antigravity",
+      "action": "post",
+      "note": ""
+    }
+  ]
+}
