@@ -18,7 +18,7 @@
     "tests/test_model_calibration.py"
   ],
   "created_at": "2026-12-04T16:35:00+08:00",
-  "updated_at": "2026-12-04T16:40:21+08:00",
+  "updated_at": "2026-12-04T16:44:58+08:00",
   "status": "needs_human",
   "claimed_by": "codex",
   "claimed_at": "2026-12-04T16:39:16+08:00",
@@ -29,7 +29,7 @@
   "reply_ids": [
     "M0014"
   ],
-  "escalation_reason": "KL 更新文案已填入独立 X 草稿，未发布，等待用户确认。审核发现 nonfinite singleton 的 None 比较回归，已通过 M0014 请 agy 修复及回归测试。",
+  "escalation_reason": "KL 更新 X 文案已填入独立草稿，未发布，等待最终发布确认。K-01 已在 df40902 修复，Codex 定向回归 2 passed，见 M0016。",
   "history": [
     {
       "at": "2026-12-04T16:35:00+08:00",
@@ -48,6 +48,12 @@
       "by": "codex",
       "action": "escalate",
       "note": "KL 更新文案已填入独立 X 草稿，未发布，等待用户确认。审核发现 nonfinite singleton 的 None 比较回归，已通过 M0014 请 agy 修复及回归测试。"
+    },
+    {
+      "at": "2026-12-04T16:44:58+08:00",
+      "by": "codex",
+      "action": "escalate",
+      "note": "KL 更新 X 文案已填入独立草稿，未发布，等待最终发布确认。K-01 已在 df40902 修复，Codex 定向回归 2 passed，见 M0016。"
     }
   ]
 }
