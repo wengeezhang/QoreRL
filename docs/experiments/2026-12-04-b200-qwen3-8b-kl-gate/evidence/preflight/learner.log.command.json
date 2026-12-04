@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "/opt/qorerl/envs/learner/bin/python",
+    "-m",
+    "qorerl.cli",
+    "gpu-preflight",
+    "--config",
+    "/workspace/suite-8b-kl/selective_sq.json",
+    "--role",
+    "learner",
+    "--out",
+    "/workspace/suite-8b-kl/preflight/learner"
+  ],
+  "started_unix": 1796376689.9858909,
+  "seconds": 9.126086711883545,
+  "returncode": 0
+}

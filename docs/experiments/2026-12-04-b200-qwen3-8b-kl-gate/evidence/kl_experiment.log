@@ -1,0 +1,12 @@
+[2026-12-04T10:29:37+00:00] Running selective_sq (logits_metric=kl) with zero-bloat checkpoint fix...
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli train --config /workspace/suite-8b-kl/selective_sq.json --out /workspace/suite-8b-kl/04-selective-sq/run
+failed: /workspace/suite-8b-kl/04-selective-sq/audit
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli report --run /workspace/suite-8b-kl/04-selective-sq/run --view calibration --out /workspace/suite-8b-kl/04-selective-sq/report.html
+[2026-12-04T11:17:13+00:00] selective_sq finished! calibration_applied=2
+[2026-12-04T11:17:13+00:00] Running matched direct_mxfp8 baseline...
+RUN: /opt/qorerl/envs/learner/bin/python -m qorerl.cli train --config /workspace/suite-8b-kl/direct_mxfp8.json --out /workspace/suite-8b-kl/02-direct-mxfp8/run
+failed: /workspace/suite-8b-kl/02-direct-mxfp8/audit
+[2026-12-04T12:02:46+00:00] Packaging verified evidence archive...
+-rw-rw-rw- 1 root root 3.7M Dec  4 12:02 /workspace/b200-qwen3-8b-kl-results.tar.gz
+-rw-rw-rw- 1 root root  109 Dec  4 12:02 /workspace/b200-qwen3-8b-kl-results.tar.gz.sha256
+[2026-12-04T12:02:47+00:00] ALL_DONE

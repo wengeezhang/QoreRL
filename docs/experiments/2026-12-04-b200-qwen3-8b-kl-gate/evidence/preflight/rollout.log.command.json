@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "/opt/qorerl/envs/rollout/bin/python",
+    "-m",
+    "qorerl.cli",
+    "gpu-preflight",
+    "--config",
+    "/workspace/suite-8b-kl/selective_sq.json",
+    "--role",
+    "rollout",
+    "--out",
+    "/workspace/suite-8b-kl/preflight/rollout"
+  ],
+  "started_unix": 1796376699.1204674,
+  "seconds": 9.138201236724854,
+  "returncode": 0
+}

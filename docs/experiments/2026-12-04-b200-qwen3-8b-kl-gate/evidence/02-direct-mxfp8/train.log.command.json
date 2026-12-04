@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "/opt/qorerl/envs/learner/bin/python",
+    "-m",
+    "qorerl.cli",
+    "train",
+    "--config",
+    "/workspace/suite-8b-kl/direct_mxfp8.json",
+    "--out",
+    "/workspace/suite-8b-kl/02-direct-mxfp8/run"
+  ],
+  "started_unix": 1796383033.7235653,
+  "seconds": 2728.4240736961365,
+  "returncode": 0
+}

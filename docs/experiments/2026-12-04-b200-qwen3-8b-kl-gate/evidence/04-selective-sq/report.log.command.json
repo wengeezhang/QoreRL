@@ -1,0 +1,17 @@
+{
+  "argv": [
+    "/opt/qorerl/envs/learner/bin/python",
+    "-m",
+    "qorerl.cli",
+    "report",
+    "--run",
+    "/workspace/suite-8b-kl/04-selective-sq/run",
+    "--view",
+    "calibration",
+    "--out",
+    "/workspace/suite-8b-kl/04-selective-sq/report.html"
+  ],
+  "started_unix": 1796383030.4063282,
+  "seconds": 2.834343910217285,
+  "returncode": 0
+}

@@ -1,0 +1,66 @@
+{
+  "learner_backend": "megatron",
+  "rollout_backend": "vllm",
+  "model": "Qwen/Qwen3-8B",
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "task_id": "gsm8k",
+  "task_options": {
+    "data_path": "/workspace/gsm8k/train-512.jsonl",
+    "sha256": "16ce54a431c5c793af019b1298565aff3a8214098770799a51ce70dced11573f"
+  },
+  "seed": 42,
+  "steps": 60,
+  "prompts_per_step": 8,
+  "group_size": 4,
+  "micro_batch_size": 1,
+  "update_epochs": 1,
+  "learning_rate": 1e-06,
+  "clip_epsilon": 0.2,
+  "max_grad_norm": 1.0,
+  "max_new_tokens": 256,
+  "max_model_len": 512,
+  "rollout_workers": 1,
+  "worker_placement": "collocate",
+  "gpu_memory_utilization": 0.12,
+  "checkpoint_every": 60,
+  "keep_checkpoints": 1,
+  "save_learner_weights": false,
+  "eval_every": 20,
+  "eval_options": {
+    "data_path": "/workspace/gsm8k/test-200.jsonl",
+    "sha256": "9f3913426da8f25de28dbf8dfe577562a87556051f16c0d2870f505450376269",
+    "max_new_tokens": 256
+  },
+  "rpc_timeout": 2400.0,
+  "recipe_id": "bf16-baseline-v1",
+  "recipe_options": {},
+  "recipe_observation": {},
+  "recipe_calibration": {},
+  "learner_runtime_env": {
+    "py_executable": "/opt/qorerl/envs/learner/bin/python",
+    "env_vars": {
+      "PYTHONPATH": "/workspace/QoreRL",
+      "OMP_NUM_THREADS": "1",
+      "TOKENIZERS_PARALLELISM": "false",
+      "HF_HOME": "/tmp/hf-cache",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "PATH": "/opt/qorerl/envs/learner/bin:/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"
+    }
+  },
+  "rollout_runtime_env": {
+    "py_executable": "/opt/qorerl/envs/rollout/bin/python",
+    "env_vars": {
+      "PYTHONPATH": "/workspace/QoreRL",
+      "OMP_NUM_THREADS": "1",
+      "TOKENIZERS_PARALLELISM": "false",
+      "HF_HOME": "/tmp/hf-cache",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1",
+      "PATH": "/opt/qorerl/envs/rollout/bin:/usr/local/cuda/bin:/usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "VLLM_BATCH_INVARIANT": "1",
+      "VLLM_WORKER_MULTIPROC_METHOD": "spawn"
+    }
+  }
+}

@@ -364,6 +364,19 @@ def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tm
     assert not b200_8b_report["warnings"]
     assert len(b200_8b_report["calibration"]["evaluations"]) == 4
 
+    # Native 2026-12-04 Qwen3-8B KL-gated selective B200 evidence also loads cleanly.
+    b200_8b_kl_run = (
+        Path(__file__).resolve().parents[1]
+        / "docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/evidence/04-selective-sq/run"
+    )
+    b200_8b_kl_report = load_report(b200_8b_kl_run)
+    assert not b200_8b_kl_report["warnings"]
+    assert len(b200_8b_kl_report["calibration"]["evaluations"]) == 4
+    assert all(
+        ev["comparison"]["logits_metric"] == "kl"
+        for ev in b200_8b_kl_report["calibration"]["evaluations"]
+    )
+
     # KL-gated selective comparison validates KL improvement (even if L2 rises) and rejects KL regressions.
     kl_event = json.loads(json.dumps(event))
     kl_event["comparison"].update(
