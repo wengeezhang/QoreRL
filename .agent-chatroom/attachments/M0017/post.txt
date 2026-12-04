@@ -1,0 +1,6 @@
+QoreRL B200 re-test (Qwen3-8B, 1 seed): we predicted most/all MXFP8 SQ updates would fail the KL gate.
+
+2/4 passed: held-out KL fell 32.4% & 52.0%, while L2 rose.
+
+GSM8K: 185 vs 182/200 for direct MXFP8. Encouraging, not conclusive. Next: NVFP4.
+https://github.com/wengeezhang/QoreRL/blob/main/docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.md

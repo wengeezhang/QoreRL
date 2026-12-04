@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="1190" viewBox="0 0 1140 1190" fill="#18323b" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="1190" height="1190" viewBox="-25 0 1190 1190" fill="#18323b" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <defs>
     <style>
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
@@ -16,9 +16,9 @@
 
   <!-- Title -->
   <text x="56" y="124" font-size="12" font-weight="700" fill="#078c83" letter-spacing="1.7">B200 RE-TEST · QWEN3-8B · 60 BATCHES · GSM8K (SEED=42)</text>
-  <text x="56" y="166" font-size="31" font-weight="750" letter-spacing="-0.9">Prediction half-overturned: KL gate blocked 2 bad windows</text>
-  <text x="56" y="204" font-size="31" font-weight="750" letter-spacing="-0.9" fill="#078c83">and found 2 mid/late-RL KL wins (-32.4%, -52.0%).</text>
-  <text x="56" y="236" font-size="13.5" fill="#526d76">Pre-run prediction (~0/4 applied) held at low KL (Steps 10 &amp; 40); online RL weight drift then doubled KL and opened real headroom.</text>
+  <text x="56" y="166" font-size="31" font-weight="750" letter-spacing="-0.9">B200 re-test: KL gate rejected 2 updates</text>
+  <text x="56" y="204" font-size="31" font-weight="750" letter-spacing="-0.9" fill="#078c83">and accepted 2 held-out KL wins (-32.4%, -52.0%).</text>
+  <text x="56" y="236" font-size="13.5" fill="#526d76">Prediction: most/all rejected. Observed: 2/4 applied. Inputs and weights vary across windows; drift causality is not isolated.</text>
 
   <!-- Section 1: Scoreboard Table -->
   <text x="56" y="272" font-size="12" font-weight="750" fill="#18323b" letter-spacing="0.9">1 · MATCHED QWEN3-8B GSM8K SCOREBOARD (SAME-POD 2026-12-04 + PRIOR-POD 2026-12-03 REFERENCE)</text>
@@ -51,7 +51,7 @@
   <!-- Row 2: Direct MXFP8 (This pod) -->
   <line x1="56" y1="436" x2="1084" y2="436" stroke="#dce7e9" stroke-dasharray="4,3"/>
   <text x="74" y="404" font-size="13.5" font-weight="700">02 · Direct MXFP8 (39 upd)</text>
-  <text x="74" y="423" font-size="11" fill="#526d76">This pod · reproduced 12-03 bit-for-bit</text>
+  <text x="74" y="423" font-size="11" fill="#526d76">This pod · same four test scores as 12-03</text>
   <text x="364" y="412" font-size="13" fill="#647e86">—</text>
   <text x="424" y="412" font-size="12.5" class="mono" fill="#2c4a52">46.0 → 88.5 → 92.0 → 91.0%</text>
   <text x="646" y="404" font-size="13.5" font-weight="750">91.0% (92.0%)</text>
@@ -120,7 +120,7 @@
   <line x1="56" y1="812" x2="1084" y2="812" stroke="#d5ebe6"/>
   <text x="74" y="756" font-size="13.5" font-weight="750" fill="#08776f">Step 21 (opt=20)</text>
   <text x="74" y="776" font-size="11.5" fill="#2c4a52">Pre-update baseline (S=1)</text>
-  <text x="74" y="795" font-size="11" fill="#08776f" font-weight="600">RL drift 2.2× KL (0.00078→0.00171)</text>
+  <text x="74" y="795" font-size="11" fill="#08776f" font-weight="600">Current KL on this window: 0.00171</text>
   <text x="276" y="756" font-size="12.5" class="mono" font-weight="700" fill="#08776f">only_L3:power_of_two</text>
   <text x="276" y="776" font-size="11.5" class="mono" fill="#2c4a52">[L3] (1 / 12 layers)</text>
   <text x="498" y="756" font-size="12" class="mono">0.00251 → 0.00022</text>
@@ -154,7 +154,7 @@
   <rect x="57" y="901" width="1026" height="86" rx="10" fill="#f1fbf9"/>
   <text x="74" y="932" font-size="13.5" font-weight="750" fill="#08776f">Step 58 (opt=40)</text>
   <text x="74" y="952" font-size="11.5" fill="#2c4a52">Active recipe (L3 updated)</text>
-  <text x="74" y="971" font-size="11" fill="#08776f" font-weight="600">Late-RL drift (0.00107→0.00196)</text>
+  <text x="74" y="971" font-size="11" fill="#08776f" font-weight="600">Current KL on this window: 0.00196</text>
   <text x="276" y="932" font-size="12.5" class="mono" font-weight="700" fill="#08776f">positive_subset:cont.</text>
   <text x="276" y="952" font-size="11.5" class="mono" fill="#2c4a52">[L3, L27, L30, L33, L34]</text>
   <text x="498" y="932" font-size="12" class="mono">0.00181 → 0.00101</text>
@@ -171,7 +171,7 @@
   <rect x="56" y="1008" width="1028" height="98" rx="12" fill="#18323b"/>
   <text x="80" y="1036" font-size="11" font-weight="750" fill="#65d7cc" letter-spacing="1.3">MIRROR-IMAGE PROOF OF L2 VS. KL · METHODOLOGICAL SCOPE · NEXT FRONTIER</text>
   <text x="80" y="1063" font-size="15" font-weight="700" fill="#ffffff">Both KL-accepted updates cut held-out KL (-32.4%, -52.0%) while raising Euclidean L2 (+3.7%, +31.8%) — L2 gating would reject both.</text>
-  <text x="80" y="1087" font-size="12" fill="#c3d9de">Scope: 185 vs. 182/200 is 1-seed (seed=42) directional evidence, not multi-seed task proof. Next battleground: NVFP4 (block-16 E2M1 + E4M3×FP32).</text>
+  <text x="80" y="1087" font-size="12" fill="#c3d9de">Scope: 185 vs. 182/200 is 1-seed (seed=42) directional evidence, not multi-seed task proof. Next experiment: NVFP4.</text>
 
   <!-- Footer -->
   <text x="56" y="1133" font-size="11.5" fill="#647e86">1× NVIDIA B200 (183,359 MiB / 179.1 GiB total) · Same-pod matched Direct MXFP8 &amp; Selective SQ [KL] · Commits f979e66..980edb8</text>
