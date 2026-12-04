@@ -2,6 +2,8 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Prior 4-Arm L2-Gate Run (`2026-12-03`)](../2026-12-03-b200-qwen3-8b-4arms/README.md) · [Standalone KL Calibration Dashboard](report-selective-sq-kl.html)
 
+![2026-12-04 B200 Qwen3-8B Policy-KL Gate Re-Test Summary](../../assets/social/qwen3-8b-kl-gate/01-qwen3-8b-kl-gate-results.svg)
+
 ---
 
 ## 1. Purpose & Pre-Run Prediction vs. Observed Outcome

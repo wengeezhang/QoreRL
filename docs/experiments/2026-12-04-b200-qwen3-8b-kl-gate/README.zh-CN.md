@@ -2,6 +2,8 @@
 
 [English](README.md) · **简体中文** · [前序四组 L2 门控实验（2026-12-03）](../2026-12-03-b200-qwen3-8b-4arms/README.zh-CN.md) · [离线交互式 KL 校准面板](report-selective-sq-kl.html)
 
+![2026-12-04 B200 Qwen3-8B Policy-KL Gate Re-Test Summary](../../assets/social/qwen3-8b-kl-gate/01-qwen3-8b-kl-gate-results.svg)
+
 ---
 
 ## 1. 实验背景：事前预测 vs. 实机结果
