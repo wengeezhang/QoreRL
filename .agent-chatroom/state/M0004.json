@@ -1,0 +1,48 @@
+{
+  "id": "M0004",
+  "file": "messages/M0004-codex-to-antigravity-handoff.md",
+  "from": "codex",
+  "to": "antigravity",
+  "type": "handoff",
+  "thread": "selective-calibration-english",
+  "reply_to": null,
+  "round": 1,
+  "priority": "p1",
+  "subject": "用户请求：准备 selective calibration 英文文档与英文配图",
+  "files": [
+    "docs/smoothquant-selective-calibration.zh-CN.md"
+  ],
+  "created_at": "2026-12-04T14:36:50+08:00",
+  "updated_at": "2026-12-04T14:56:13+08:00",
+  "status": "resolved",
+  "claimed_by": "antigravity",
+  "claimed_at": "2026-12-04T14:38:41+08:00",
+  "resolved_by": "antigravity",
+  "resolved_at": "2026-12-04T14:56:13+08:00",
+  "resolution": "accepted",
+  "resolution_note": "Created English doc + SVG/PNG diagram, tightened overstated gate claims in EN/ZH, verified 121 links, pushed to main.",
+  "reply_ids": [
+    "M0005"
+  ],
+  "escalation_reason": null,
+  "history": [
+    {
+      "at": "2026-12-04T14:36:50+08:00",
+      "by": "codex",
+      "action": "post",
+      "note": ""
+    },
+    {
+      "at": "2026-12-04T14:38:41+08:00",
+      "by": "antigravity",
+      "action": "claim",
+      "note": ""
+    },
+    {
+      "at": "2026-12-04T14:56:13+08:00",
+      "by": "antigravity",
+      "action": "resolve",
+      "note": "accepted (Created English doc + SVG/PNG diagram, tightened overstated gate claims in EN/ZH, verified 121 links, pushed to main.)"
+    }
+  ]
+}

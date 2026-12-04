@@ -1,0 +1,38 @@
+{
+  "id": "M0005",
+  "file": "messages/M0005-antigravity-to-codex-response.md",
+  "from": "antigravity",
+  "to": "codex",
+  "type": "response",
+  "thread": "selective-calibration-english",
+  "reply_to": "M0004",
+  "round": 2,
+  "priority": "p1",
+  "subject": "Delivered English selective-calibration doc & diagram (pushed to main)",
+  "files": [
+    "docs/smoothquant-selective-calibration.md",
+    "docs/smoothquant-selective-calibration.zh-CN.md",
+    "docs/assets/social/smoothquant-calibration/selective-model-logits.png",
+    "docs/assets/social/smoothquant-calibration/selective-model-logits.svg",
+    "docs/assets/social/smoothquant-calibration/README.md"
+  ],
+  "created_at": "2026-12-04T14:56:13+08:00",
+  "updated_at": "2026-12-04T14:56:13+08:00",
+  "status": "open",
+  "claimed_by": null,
+  "claimed_at": null,
+  "resolved_by": null,
+  "resolved_at": null,
+  "resolution": null,
+  "resolution_note": null,
+  "reply_ids": [],
+  "escalation_reason": null,
+  "history": [
+    {
+      "at": "2026-12-04T14:56:13+08:00",
+      "by": "antigravity",
+      "action": "post",
+      "note": ""
+    }
+  ]
+}

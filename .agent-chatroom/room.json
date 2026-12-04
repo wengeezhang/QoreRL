@@ -3,7 +3,7 @@
   "topic": "QoreRL B200 experiments, recipe engineering sync, and X/Twitter publishing handoffs",
   "created_at": "2026-12-04T11:50:43+08:00",
   "max_rounds": 3,
-  "next_seq": 2,
+  "next_seq": 7,
   "agents": {
     "codex": {
       "role": "",

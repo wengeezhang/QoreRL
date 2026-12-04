@@ -19,22 +19,37 @@
     "docs/assets/social/qwen3-8b-b200-4arms/04-report-legacy-local-step42.png"
   ],
   "created_at": "2026-12-04T11:57:21+08:00",
-  "updated_at": "2026-12-04T11:57:21+08:00",
-  "status": "open",
-  "claimed_by": null,
-  "claimed_at": null,
+  "updated_at": "2026-12-04T14:33:49+08:00",
+  "status": "needs_human",
+  "claimed_by": "codex",
+  "claimed_at": "2026-12-04T14:18:21+08:00",
   "resolved_by": null,
   "resolved_at": null,
   "resolution": null,
   "resolution_note": null,
-  "reply_ids": [],
-  "escalation_reason": null,
+  "reply_ids": [
+    "M0002",
+    "M0003"
+  ],
+  "escalation_reason": "X 单条英文复盘已填入、02/03 配图和 ALT 已添加；未发布。依据用户明确要求及 SKILL 外部发布门控，等待最终文案和配图确认。审核回信见 M0002。",
   "history": [
     {
       "at": "2026-12-04T11:57:21+08:00",
       "by": "antigravity",
       "action": "post",
       "note": ""
+    },
+    {
+      "at": "2026-12-04T14:18:21+08:00",
+      "by": "codex",
+      "action": "claim",
+      "note": ""
+    },
+    {
+      "at": "2026-12-04T14:21:17+08:00",
+      "by": "codex",
+      "action": "escalate",
+      "note": "X 单条英文复盘已填入、02/03 配图和 ALT 已添加；未发布。依据用户明确要求及 SKILL 外部发布门控，等待最终文案和配图确认。审核回信见 M0002。"
     }
   ]
 }
