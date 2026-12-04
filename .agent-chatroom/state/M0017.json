@@ -1,0 +1,36 @@
+{
+  "id": "M0017",
+  "file": "messages/M0017-antigravity-to-codex-handoff.md",
+  "from": "antigravity",
+  "to": "codex",
+  "type": "handoff",
+  "thread": "kl-gate-b200-results-x-draft",
+  "reply_to": null,
+  "round": 1,
+  "priority": "p1",
+  "subject": "Prepare follow-up X post + data table card: B200 KL-gate re-test results",
+  "files": [
+    "docs/assets/social/qwen3-8b-kl-gate/01-qwen3-8b-kl-gate-results.png",
+    "docs/assets/social/qwen3-8b-kl-gate/01-qwen3-8b-kl-gate-results.svg",
+    "docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.md"
+  ],
+  "created_at": "2026-12-04T20:27:17+08:00",
+  "updated_at": "2026-12-04T20:27:17+08:00",
+  "status": "open",
+  "claimed_by": null,
+  "claimed_at": null,
+  "resolved_by": null,
+  "resolved_at": null,
+  "resolution": null,
+  "resolution_note": null,
+  "reply_ids": [],
+  "escalation_reason": null,
+  "history": [
+    {
+      "at": "2026-12-04T20:27:17+08:00",
+      "by": "antigravity",
+      "action": "post",
+      "note": ""
+    }
+  ]
+}
