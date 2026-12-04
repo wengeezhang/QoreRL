@@ -1,6 +1,8 @@
 # SmoothQuant 动态校准改版前后对比分析：从全层捆绑到选择性整模型校准与同台观测
 
-编写日期：2026-12-02。本文梳理 QoreRL 动态 SmoothQuant 校准在 B200 原生实验暴露出的核心瓶颈、底层概念（`row` vs `sample`、`X_live` vs `X_bf16`、$2^k$ 无损尾数缩放），以及改版前后的完整机制、代码映射与方法论边界。
+[English](smoothquant-selective-calibration.md) · **简体中文**
+
+编写日期：2026-12-02（2026-12-03 增补 8B 四组实验边界）。本文梳理 QoreRL 动态 SmoothQuant 校准在 B200 原生实验暴露出的核心瓶颈、底层概念（`row` vs `sample`、`X_live` vs `X_bf16`、$2^k$ 无损尾数缩放），以及改版前后的完整机制、代码映射与方法论边界。
 
 ---
 
@@ -216,5 +218,6 @@ uv run qorerl inspect \
    - 已实现 `select`-only 按需初筛（`evaluate_all_heldout = false` 默认开启，仅对唯一 `winner` 执行 `heldout`）、多序列二维组批前向、未改动前缀层隐藏状态缓存跳过（`cache_prefix_activations = true` 默认开启），以及按 `outlier × log2 因子漂移` 预筛的 `max_singleton_layers` 开关，详见 [超大模型（60+ 层）动态校准耗时推演与四级加速架构](large-model-calibration-scaling.zh-CN.md)。
 3. **首个回答 token 的预测位偏移**：
    - Causal LM 中预测第 1 个回答 token `response_ids[0]` 的前向位置位于 `pos = len(prompt_ids) - 1`（题干最后一个 token 处），当前沿用既有口径以 `pos >= len(prompt_ids)` 统计 `response` 输入行（即从预测第 2 个回答 token 起算）。
-4. **原生 B200 真机闭环已验证（2026-12-02）**：
-   - 本文第 4.3 节来自 CPU 模拟算子；同日已在单张 NVIDIA B200（`Qwen3-1.7B + GSM8K` 同条件对照）上完成真机实测（详见顶层阶段性报告 [2026-12-02 B200 选择性校准分析与问答](b200-selective-calibration-report.zh-CN.md) 与真实导出的 [report.html](experiments/2026-12-02-b200-selective-calibration/report.html)）：Step 5 选出 `positive_subset:power_of_two`（`L7 + L25`）在独立 `heldout` 题组改善 **`-4.96%`**（同期真 `local` 为 `0%`、4 层连续捆绑恶化 `+5.25%`），Step 7 成功拦截真 `local` 误判恶化 `+0.66%` 的候选，Step 9 选出 `all_fitted:continuous` 改善 **`-12.94%`**，两次非平凡 `S` 发布均通过 `calibration_apply_and_continue` 验收。多随机种子下的端到端 RL 任务质量与吞吐收益仍作为独立基准项评估。
+4. **原生 B200 真机验证与严格结论边界（2026-12-02 `1.7B` 与 2026-12-03 `8B`）**：
+   - 本文第 4.3 节来自 CPU 模拟算子；2026-12-02 在单张 NVIDIA B200（`Qwen3-1.7B + GSM8K` 10 步同条件对照）上完成了 QoreRL 项目内首次动态校准审批、发布与续训采样闭环验证（详见 [2026-12-02 B200 选择性校准分析与问答](b200-selective-calibration-report.zh-CN.md) 与 [report.html](experiments/2026-12-02-b200-selective-calibration/report.html)）：Step 5 `positive_subset:power_of_two`（`L7 + L25`）在独立 `heldout` 题组降低整模型 logits L2 **`-4.96%`**（同期真 `local` 为 `0%`、4 层连续捆绑恶化 `+5.25%`），Step 7 留出门控拦截了在 `heldout` 恶化 `+0.66%` 的候选，Step 9 `all_fitted:continuous` 降低 **`-12.94%`**。
+   - 2026-12-03 进一步在单张 B200 上完成 `Qwen3-8B` 四组 60 批次 GSM8K 单随机种子对照（详见 [2026-12-03 8B 四组对比报告](b200-qwen3-8b-4arms-report.zh-CN.md) 与 [report-selective-sq.html](experiments/2026-12-03-b200-qwen3-8b-4arms/report-selective-sq.html)）：4 个校准窗口（单次评估均耗 `6.19s`，获批更新另含约 `14.8s` 应用发布）中通过 2 次（Step 10 `only_L3:power_of_two` 留出 logits L2 **`-16.71%`**、Step 21 `only_L9:continuous` **`-1.78%`**）、拦截 2 次 `heldout` 未达标候选（Step 38 `+2.97%`、Step 58 `+2.05%`）。**需严格区分的是：通过留出集 logits L2 门控仅衡量采样位置对当前权重的数值接近度，并不保证策略分布 KL 下降或端到端 RL 任务准确率提升**——例如 Step 10 留出 logits L2 下降 `16.71%` 的同时 `KL(P_bf16 || P_cand)` 上升了 `95.2%`，且该单种子 200 题评测终局得分为 `bf16` `183/200`、`direct_mxfp8` `182/200`、`selective_sq` `181/200`、`local_sq` `180/200`，未观察到相对直接 MXFP8 的任务准确率增益。

@@ -4,46 +4,44 @@ Visual assets and candid X/Twitter post drafts for the [2026-12-03 Native B200 4
 
 ## Included Visuals (2× Retina PNGs)
 
-1. **`01-qwen3-8b-4arms-summary.png`** ([editable SVG](01-qwen3-8b-4arms-summary.svg)): Single-glance 4-arm scoreboard (`BF16` vs. `Direct MXFP8` vs. `Legacy Local SQ` vs. `Selective Model-Logits SQ`) + side-by-side breakdown of **What Worked** vs. **What Didn't (Honest Diagnosis)**.
-2. **`02-report-step10-selective-win.png`**: Real B200 `Recipe Insights` snapshot at **Step 10 (`updates 10`)**, where `only_L3:power_of_two` isolates `L3`'s `152.3×` channel outlier and reduces held-out 36-layer full-model logits Relative L2 by **`-16.71%`** (`6.03s`), while `True local shadow` (`[L34]`) regresses held-out logits by **`+2.85%`**.
-3. **`03-report-step58-heldout-gate.png`**: Real B200 `Recipe Insights` snapshot at **Step 58 (`updates 40`)**, showing both the **4-window publication timeline** (`Step 10 Applied` → `Step 21 Applied` → `Step 38 Kept current` → `Step 58 Kept current`) and the honest late-stage failure mode: 12-layer `all_fitted:continuous` overfit the 64-token `select` split (`-12.2%`), pushed `KL` up `+279%`, and was blocked on `heldout` (`+2.1%`).
-4. **`04-report-legacy-local-step42.png`**: Legacy `local` SmoothQuant snapshot at **Step 42 (`updates 30`)**, blindly accepting a 3-layer update (`-0.3%` mean local L2, no full-model gate) right before held-out GSM8K Test-200 dipped from `91.0%` to `90.0%`.
+1. **`01-qwen3-8b-4arms-summary.png`** ([editable SVG](01-qwen3-8b-4arms-summary.svg)): Single-glance 4-arm scoreboard (`BF16` vs. `Direct MXFP8` vs. `Legacy Local SQ` vs. `Selective Model-Logits SQ`, including `37/39/38/41` actual optimizer updates) + side-by-side breakdown of **What Worked** vs. **What Didn't (Honest Diagnosis)** aligned with rigorous 1-seed scoping.
+2. **`02-report-step10-selective-win.png`**: Real B200 `Recipe Insights` snapshot at **Step 10 (`updates 10`)**, where `only_L3:power_of_two` isolates `L3`'s `152.3×` channel outlier and reduces held-out 36-layer full-model logits Relative L2 by **`-16.71%`** (`6.03s` eval), while `True local shadow` (`[L34]`) regresses held-out logits by **`+2.85%`** and 7-layer `positive_subset` regresses `select` logits by **`+4.57%`**.
+3. **`03-report-step58-heldout-gate.png`**: Real B200 `Recipe Insights` snapshot at **Step 58 (`updates 40`)**, showing both the **4-window publication timeline** (`Step 10 Applied` → `Step 21 Applied` → `Step 38 Kept current` → `Step 58 Kept current`) and the honest late-stage failure mode: 12-layer `all_fitted:continuous` overfit the 64-token `select` split (`-12.2%`), pushed `KL` up `+279%`, and was rejected on `heldout` (`+2.05%`).
+4. **`04-report-legacy-local-step42.png`**: Legacy `local` SmoothQuant snapshot at **Step 42 (`updates 30`)**, passing its configured local gate (`-0.3%` mean local L2, no full-model gate) during the second half of the run where held-out GSM8K Test-200 moved from `91.0%` to `90.0%`.
 
 ---
 
-## Option A — Concise Single-Post / 2-Post X Draft (English, matching `@wengeezhang` tone)
+## Option A — Concise Single-Post X Draft (English, `@wengeezhang` tone, aligned with publication review `R-01..R-07`)
 
-**Post 1 (Attach `01-qwen3-8b-4arms-summary.png`, `02-report-step10-selective-win.png`, `03-report-step58-heldout-gate.png`):**
+**Post 1 (Attach `02-report-step10-selective-win.png`, `03-report-step58-heldout-gate.png`, optional `01-qwen3-8b-4arms-summary.png`):**
 
-> Tested QoreRL's upgraded selective SmoothQuant calibration on a single B200: Qwen3-8B, 60 synchronous GRPO steps on GSM8K, 4 matched arms.
+> Ran a 4-arm Qwen3-8B GSM8K GRPO check on 1x B200 (60 batches, seed=42, Test-200):
+> BF16 91.5% (183/200) | Direct MXFP8 91.0% (182, best 92.0%) | Selective SQ 90.5% (181) | Local SQ 90.0% (180)
 >
-> Honest result — the new calibration mechanics worked, and also showed why scoped MXFP8 rarely needs SmoothQuant:
+> Selective SQ worked mechanically (6.19s mean 20-candidate 36L replay; Step 10 L3 152x outlier -> -16.71% held-out logits L2; Steps 38/58 rejected +2.97%/+2.05% overfit updates), yet gave no Test-200 gain over Direct MXFP8 in this 1-seed run:
+> - Step 10/21 cut held-out logits L2 (-16.71%, -1.78%) while raising KL(P_bf16||P_cand) (+95.2%, +54.9%)
+> - Direct MXFP8 (block-32) already hit 91.0% / 92.0% best here
 >
-> • Test-200 Pass@1: BF16 91.5% | Direct MXFP8 91.0% | Selective SQ 90.5% | Legacy Local SQ 90.0%
-> • Selective search caught L3's 152× outlier at Step 10 (`only_L3:2^k` → -16.7% held-out 36-layer logits L2 in 6.0s; local shadow regressed +2.9%) and blocked 2 late-stage overfit updates that pushed legacy local down to 90.0%.
-> • Why no task gain over Direct MXFP8? Blackwell MXFP8 (`block-32`) already isolates L3's outlier to 32 / 12,288 channels (0.26%). And optimizing 151,936-vocab Euclidean logits L2 (-16.7%) actually raised policy KL (+95%) by weighting ~151.9k dead tail logits equally with active tokens.
->
-> Clear takeaway: skip SmoothQuant on scoped MXFP8; move dynamic calibration to NVFP4 (`block-16` 4-bit) and gate directly on policy KL.
->
-> Full report & evidence: https://github.com/wengeezhang/QoreRL/blob/main/docs/experiments/2026-12-03-b200-qwen3-8b-4arms/README.md
+> Next ablations: KL-gated selection & NVFP4 (block-16).
+> https://github.com/wengeezhang/QoreRL/blob/main/docs/experiments/2026-12-03-b200-qwen3-8b-4arms/README.md
 
 ---
 
 ## Option B — 中文版推文草稿（真实坦诚复盘风，配图 01 + 02 + 03）
 
-> 在单张 B200 上跑完了 QoreRL 的 Qwen3-8B 四组同起点（60 步 GSM8K 同步 GRPO）实机对比，如实汇报当前的真实收益和暴露出来的问题：
+> 在单张 B200 上跑完了 QoreRL 的 Qwen3-8B 四组同起点（60 个 rollout batch、`seed=42`、GSM8K 同步 GRPO）实机对比，如实汇报当前的真实进展与暴露出来的问题：
 >
-> 📊 Test-200 贪婪评测终局：
-> BF16 `91.5%` (183/200) ｜ Direct MXFP8 `91.0%` (182) ｜ 新版选择性校准 `90.5%` (181) ｜ 旧版局部校准 `90.0%` (180)
+> 📊 Test-200 贪婪评测终局（单随机种子 200 题）：
+> BF16 `91.5%` (183/200, 37 upd) ｜ Direct MXFP8 `91.0%` (182, 峰值 `92.0%`, 39 upd) ｜ 新版选择性校准 `90.5%` (181, 41 upd) ｜ 旧版局部校准 `90.0%` (180, 38 upd)
 >
-> ✅ 跑通并验证有效的部分：
-> 1. 选择性整模型校准显著优于旧版局部校准：Step 10 精准抓出 L3 的 152× 离群通道，用无尾数舍入损耗的 `only_L3:2^k` 将 36 层留出集整模型 logits L2 一次性压低 `-16.71%`（同场真 local 影子恶化 `+2.85%`，7 层同改恶化 `+4.57%`）；后半程成功拦截两轮过拟合更新，避免了旧版 local 三轮全放行跌到 `90.0%`；
-> 2. 4 级加速架构下，8B 单轮 20 候选整模型重放仅需 `6.2s`（总耗时 `60.7m` 比旧版 local `72.0m` 更快）。
+> ✅ 跑通并验证有效的机制：
+> 1. 选择性整模型搜索与留出集门控按设计闭环工作：Step 10 抓出 L3 的 152.3× 离群通道，用 `only_L3:2^k` 将 36 层 `heldout` 整模型 logits L2 压低 `-16.71%`（同窗口 `True local shadow` 在 `heldout` 恶化 `+2.85%`，7 层 `positive_subset` 在 `select` 恶化 `+4.57%`）；Step 38/58 拦截了两轮在 `select` 刷分但在 `heldout` 倒退（`+2.97%` / `+2.05%`）的更新；
+> 2. 4 级加速重放下，8B 单轮 20 候选 36 层评估耗时 `6.19s`（命中采纳时外加 `~14.8s` 权重转换发布）。
 >
-> ⚠️ 如实暴露的两个核心问题：
-> 1. 在当前 MXFP8 设定下，动态 SmoothQuant 相比直接跑 MXFP8 没有端到端准确率收益——因为 Blackwell MXFP8 每 32 个通道就有独立硬件指数，152× 离群值只影响 0.26% 的通道，Direct MXFP8 本身已达 `91.0%`；
-> 2. 指标错位：降了 151,936 维全词表欧氏 `Relative L2`（`-16.71%`），却推高了采样分布 `KL(P_bf16 || P_cand)`（`+95%`），因为欧氏 L2 把 15 万个零概率“死词”看得和 Top-5 关键词一样重；且 64 token 的小 `select` 集在末期容易被 12 层全改过拟合刷分。
+> ⚠️ 如实暴露的两个关键发现：
+> 1. 在本次单随机种子 60 batch 实验中，动态 SmoothQuant 相比 Direct MXFP8 未观测到端到端准确率正收益（`180–183/200` 仅差 1–3 题，假设与 MXFP8 `block-32` 局部共享指数已限制单离群通道受影响范围有关）；
+> 2. 实测指标方向背离：Step 10 / 21 虽然降低了全词表 `heldout` `Relative L2`（`-16.71%` / `-1.78%`），但 `KL(P_bf16 || P_cand)` 反而升高（`+95.2%` / `+54.9%`）；且 64 token 的小 `select` 集在 Step 58 出现了 12 层全改过拟合挤出单层候选的现象。
 >
-> 下一步很清晰：MXFP8 直接轻装上阵；把动态校准主战场转向真正怕离群的 NVFP4（4-bit），并将选优门控从欧氏 L2 切换为现成已算出的策略 KL。
+> 下一步待验证方向：在当前配置下优先直接用 Direct MXFP8；下一步实验聚焦基于已记录 `candidate_kl` 的策略 KL 门控消融，以及硬件量化粒度更受限的 NVFP4（`block-16` 4-bit）。
 >
 > 完整报告与离线面板：https://github.com/wengeezhang/QoreRL/blob/main/docs/b200-qwen3-8b-4arms-report.zh-CN.md

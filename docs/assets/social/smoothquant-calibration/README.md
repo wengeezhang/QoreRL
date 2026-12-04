@@ -6,7 +6,10 @@ Two matching diagrams explain the calibration modes documented in the [calibrati
 
 - **Local calibration:** [PNG](local-projection.png) · [editable SVG](local-projection.svg). Replay the current recipe, capture projection inputs before their local transform, and compare each projection independently against a local BF16 reference.
 - **Full-model logits calibration:** [PNG](model-logits.png) · [editable SVG](model-logits.svg). Fit from full-model BF16 activations and evaluate the entire candidate set against BF16 logits at the same held-out token positions.
-- **Selective full-model logits calibration (zh-CN, upgraded v2):** [PNG](selective-model-logits.zh-CN.png) · [editable SVG](selective-model-logits.zh-CN.svg). Balanced response sampling across prompt groups (`fit / select / heldout`), parallel `local_shadow` comparison, `continuous / power_of_two` selective candidate ranking on `select`, and one-shot locked `heldout` gating (documented in [smoothquant-selective-calibration.zh-CN.md](../../../smoothquant-selective-calibration.zh-CN.md)).
+- **Selective full-model logits calibration (upgraded v2):**
+  - **English:** [PNG](selective-model-logits.png) · [editable SVG](selective-model-logits.svg), documented in [smoothquant-selective-calibration.md](../../../smoothquant-selective-calibration.md).
+  - **简体中文:** [PNG](selective-model-logits.zh-CN.png) · [editable SVG](selective-model-logits.zh-CN.svg), documented in [smoothquant-selective-calibration.zh-CN.md](../../../smoothquant-selective-calibration.zh-CN.md).
+  - Shows balanced response sampling across prompt groups (`fit / select / heldout`), parallel `local_shadow` comparison, `continuous / power_of_two` selective candidate ranking on `select`, and one-shot locked `heldout` logits L2 gating.
 
 The diagrams show design and control flow, not benchmark results. Implementation and CPU tests were complete at publication; native GPU validation remained pending. S means SmoothQuant smoothing factors. Layer labels refer to their `down_proj` projections. The BF16 reference executes the current weights; it does not reconstruct an all-BF16 training history.
 

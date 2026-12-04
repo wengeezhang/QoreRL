@@ -15,16 +15,16 @@
   <text x="895" y="76" text-anchor="middle" font-size="11" font-weight="700" fill="#08776f" letter-spacing="0.8">NATIVE B200 · QWEN3-8B</text>
 
   <!-- Title -->
-  <text x="62" y="132" font-size="12" font-weight="700" fill="#078c83" letter-spacing="1.8">REAL-DATA 4-ARM GRPO BENCHMARK · 60 STEPS · GSM8K</text>
-  <text x="62" y="176" font-size="34" font-weight="750" letter-spacing="-1.0">Selective calibration works as designed —</text>
-  <text x="62" y="216" font-size="34" font-weight="750" letter-spacing="-1.0" fill="#078c83">and shows why MXFP8 rarely needs SmoothQuant.</text>
-  <text x="62" y="248" font-size="14" fill="#526d76">Matched seed=42 · 12 scoped mlp.down_proj layers · 480 train groups (1,920 rollouts) · greedy Test-200 Pass@1</text>
+  <text x="62" y="132" font-size="12" font-weight="700" fill="#078c83" letter-spacing="1.8">REAL-DATA 4-ARM GRPO BENCHMARK · 60 BATCHES · GSM8K</text>
+  <text x="62" y="176" font-size="33" font-weight="750" letter-spacing="-1.0">Selective calibration pipeline ran cleanly —</text>
+  <text x="62" y="216" font-size="33" font-weight="750" letter-spacing="-1.0" fill="#078c83">no accuracy gain over Direct MXFP8 in this run.</text>
+  <text x="62" y="248" font-size="13.5" fill="#526d76">1 seed (42) · 12 scoped mlp.down_proj layers · 37/39/38/41 optimizer updates · greedy Test-200 Pass@1</text>
 
   <!-- Section 1: 4-Arm Scoreboard Table -->
   <rect x="62" y="272" width="926" height="266" rx="12" fill="#fbfcfd" stroke="#dce7e9"/>
   <rect x="62" y="272" width="926" height="42" rx="12" fill="#eef5f5"/>
   <rect x="62" y="302" width="926" height="12" fill="#eef5f5"/>
-  <text x="82" y="298" font-size="11.5" font-weight="700" fill="#35525c" letter-spacing="0.6">ARM (QWEN3-8B · 36L)</text>
+  <text x="82" y="298" font-size="11.5" font-weight="700" fill="#35525c" letter-spacing="0.6">ARM (QWEN3-8B · UPD)</text>
   <text x="315" y="298" font-size="11.5" font-weight="700" fill="#35525c" letter-spacing="0.6">TEST-200 (0→20→40→60)</text>
   <text x="556" y="298" font-size="11.5" font-weight="700" fill="#35525c" letter-spacing="0.6">FINAL / BEST</text>
   <text x="678" y="298" font-size="11.5" font-weight="700" fill="#35525c" letter-spacing="0.6">MEAN |ΔLOG P|</text>
@@ -33,7 +33,7 @@
 
   <!-- Row 1: BF16 -->
   <line x1="62" y1="368" x2="988" y2="368" stroke="#e9f0f2"/>
-  <text x="82" y="346" font-size="14" font-weight="700">01 · BF16 baseline</text>
+  <text x="82" y="346" font-size="14" font-weight="700">01 · BF16 (37 upd)</text>
   <text x="315" y="346" font-size="13" class="mono" fill="#48636c">42.5 → 85.5 → 91.0 → 91.5%</text>
   <text x="556" y="346" font-size="14" font-weight="750">91.5% / 91.5%</text>
   <text x="678" y="346" font-size="13" class="mono" fill="#08776f" font-weight="700">0.00578</text>
@@ -42,7 +42,7 @@
 
   <!-- Row 2: Direct MXFP8 -->
   <line x1="62" y1="424" x2="988" y2="424" stroke="#e9f0f2"/>
-  <text x="82" y="402" font-size="14" font-weight="700">02 · Direct MXFP8 (block-32)</text>
+  <text x="82" y="402" font-size="14" font-weight="700">02 · Direct MXFP8 (39 upd)</text>
   <text x="315" y="402" font-size="13" class="mono" fill="#48636c">46.0 → 88.5 → 92.0 → 91.0%</text>
   <text x="556" y="402" font-size="14" font-weight="750">91.0% / 92.0%</text>
   <text x="678" y="402" font-size="13" class="mono" fill="#95631e">0.00975 (+69%)</text>
@@ -51,71 +51,71 @@
 
   <!-- Row 3: Legacy Local SQ -->
   <line x1="62" y1="480" x2="988" y2="480" stroke="#e9f0f2"/>
-  <text x="82" y="458" font-size="14" font-weight="650" fill="#526d76">03 · Legacy Local SQ</text>
+  <text x="82" y="458" font-size="14" font-weight="650" fill="#526d76">03 · Legacy Local SQ (38 upd)</text>
   <text x="315" y="458" font-size="13" class="mono" fill="#647e86">46.0 → 86.0 → 91.0 → 90.0%</text>
   <text x="556" y="458" font-size="14" font-weight="700" fill="#95631e">90.0% / 91.0%</text>
   <text x="678" y="458" font-size="13" class="mono" fill="#48636c">0.00926</text>
-  <text x="802" y="458" font-size="13" fill="#95631e" font-weight="650">3 / 3 (blind)</text>
+  <text x="802" y="458" font-size="13" fill="#95631e" font-weight="650">3 / 3 (local)</text>
   <text x="920" y="458" font-size="13" class="mono" fill="#647e86">72.0m</text>
 
   <!-- Row 4: Selective SQ (highlighted) -->
   <rect x="63" y="481" width="924" height="56" rx="10" fill="#f0faf8"/>
-  <text x="82" y="515" font-size="14" font-weight="750" fill="#08776f">04 · Selective Model-Logits SQ</text>
+  <text x="82" y="515" font-size="14" font-weight="750" fill="#08776f">04 · Selective SQ (41 upd)</text>
   <text x="315" y="515" font-size="13" class="mono">46.0 → 84.5 → 91.0 → 90.5%</text>
   <text x="556" y="515" font-size="14" font-weight="750" fill="#08776f">90.5% / 91.0%</text>
   <text x="678" y="515" font-size="13" class="mono">0.00932</text>
-  <text x="802" y="515" font-size="13" fill="#08776f" font-weight="700">2 / 4 (6.2s)</text>
+  <text x="802" y="515" font-size="13" fill="#08776f" font-weight="700">2 / 4 (6.2s eval)</text>
   <text x="920" y="515" font-size="13" class="mono" font-weight="700">60.7m</text>
 
   <!-- Section 2: Two side-by-side cards -->
   <rect x="62" y="560" width="450" height="442" rx="12" fill="#f4fbf9" stroke="#bce3dc" stroke-width="1.5"/>
   <rect x="84" y="582" width="142" height="25" rx="5" fill="#078c83"/>
   <text x="155" y="599" text-anchor="middle" font-size="10.5" font-weight="750" fill="#ffffff" letter-spacing="0.8">WHAT WORKED</text>
-  <text x="84" y="636" font-size="18.5" font-weight="750">1. Selective search beat legacy local</text>
-  <text x="84" y="664" font-size="13" fill="#2c4a52">• Step 10: caught L3 extreme outlier (152.3× peak/mean)</text>
-  <text x="96" y="685" font-size="13" fill="#2c4a52">and picked only_L3:power_of_two → -16.71% held-out</text>
-  <text x="96" y="706" font-size="13" fill="#2c4a52">36-layer logits L2 (local shadow regressed +2.85%;</text>
-  <text x="96" y="727" font-size="13" fill="#2c4a52">7-layer positive_subset regressed +4.57%).</text>
-  <text x="84" y="754" font-size="13" fill="#2c4a52">• Step 21: picked only_L9:continuous (-1.78% held-out),</text>
-  <text x="96" y="775" font-size="13" fill="#2c4a52">while 12-layer all_fitted regressed +24.5%.</text>
-  <text x="84" y="802" font-size="13" fill="#2c4a52">• Steps 38 &amp; 58: held-out gate blocked overfit updates</text>
-  <text x="96" y="823" font-size="13" fill="#2c4a52">(+2.97% &amp; +2.05% worse); legacy local applied 3/3</text>
-  <text x="96" y="844" font-size="13" fill="#2c4a52">and dipped from 91.0% → 90.0%.</text>
+  <text x="84" y="636" font-size="18.5" font-weight="750">1. Selective search &amp; held-out gate</text>
+  <text x="84" y="664" font-size="13" fill="#2c4a52">• Step 10: isolated L3 outlier (152.3× peak/mean) via</text>
+  <text x="96" y="685" font-size="13" fill="#2c4a52">only_L3:power_of_two → -16.71% held-out 36-layer</text>
+  <text x="96" y="706" font-size="13" fill="#2c4a52">logits L2 (local shadow regressed +2.85% on heldout;</text>
+  <text x="96" y="727" font-size="13" fill="#2c4a52">7-layer positive_subset regressed +4.57% on select).</text>
+  <text x="84" y="754" font-size="13" fill="#2c4a52">• Step 21: picked only_L9:continuous (-1.78% heldout),</text>
+  <text x="96" y="775" font-size="13" fill="#2c4a52">while 12-layer all_fitted regressed +24.5% on select.</text>
+  <text x="84" y="802" font-size="13" fill="#2c4a52">• Steps 38 &amp; 58: held-out gate rejected select winners</text>
+  <text x="96" y="823" font-size="13" fill="#2c4a52">(+2.97% &amp; +2.05% worse on heldout); legacy local</text>
+  <text x="96" y="844" font-size="13" fill="#2c4a52">passed 3/3 local gates without a full-model check.</text>
 
-  <text x="84" y="882" font-size="18.5" font-weight="750">2. Fast 8B full-model calibration</text>
+  <text x="84" y="882" font-size="18.5" font-weight="750">2. Bounded 8B replay latency</text>
   <text x="84" y="910" font-size="13" fill="#2c4a52">• 4-stage replay (select-only screening, 2D batching,</text>
-  <text x="96" y="931" font-size="13" fill="#2c4a52">prefix activation cache, top-8 singletons) ran 20</text>
-  <text x="96" y="952" font-size="13" fill="#2c4a52">36-layer candidates in 6.19 s/window (faster overall</text>
-  <text x="96" y="973" font-size="13" fill="#2c4a52">than unbatched legacy local: 60.7m vs 72.0m).</text>
+  <text x="96" y="931" font-size="13" fill="#2c4a52">prefix activation cache, top-8 singletons) scored 20</text>
+  <text x="96" y="952" font-size="13" fill="#2c4a52">36-layer candidates in 6.19s mean eval (+ ~14.8s</text>
+  <text x="96" y="973" font-size="13" fill="#2c4a52">weight publish on the 2 accepted windows).</text>
 
   <!-- Right Card -->
   <rect x="538" y="560" width="450" height="442" rx="12" fill="#fdfaf4" stroke="#ebd7b2" stroke-width="1.5"/>
   <rect x="560" y="582" width="234" height="25" rx="5" fill="#af7028"/>
   <text x="677" y="599" text-anchor="middle" font-size="10.5" font-weight="750" fill="#ffffff" letter-spacing="0.8">WHAT DIDN'T · HONEST DIAGNOSIS</text>
-  <text x="560" y="636" font-size="18.5" font-weight="750">1. No end-to-end gain over Direct MXFP8</text>
+  <text x="560" y="636" font-size="18.5" font-weight="750">1. No Test-200 gain in this 1-seed run</text>
   <text x="560" y="664" font-size="13" fill="#4a3b28">• Final Test-200: BF16 183/200 (91.5%), Direct MXFP8</text>
-  <text x="572" y="685" font-size="13" fill="#4a3b28">182/200 (91.0%), Selective SQ 181/200 (90.5%).</text>
-  <text x="560" y="712" font-size="13" fill="#4a3b28">• Why: Blackwell MXFP8 (e4m3-e8m0-block32) gives</text>
-  <text x="572" y="733" font-size="13" fill="#4a3b28">every 32 channels its own hardware exponent. L3's</text>
-  <text x="572" y="754" font-size="13" fill="#4a3b28">152× outlier only touches 32 / 12,288 channels</text>
-  <text x="572" y="775" font-size="13" fill="#4a3b28">(0.26%), leaving almost zero accuracy loss to fix.</text>
+  <text x="572" y="685" font-size="13" fill="#4a3b28">182/200 (91.0%), Selective 181 (90.5%), Local 180.</text>
+  <text x="560" y="712" font-size="13" fill="#4a3b28">• Hypothesis: MXFP8 (e4m3-e8m0-block32) already</text>
+  <text x="572" y="733" font-size="13" fill="#4a3b28">tracks 32-channel exponents locally (32 / 12,288 =</text>
+  <text x="572" y="754" font-size="13" fill="#4a3b28">0.26% per block), leaving little headroom over the</text>
+  <text x="572" y="775" font-size="13" fill="#4a3b28">91.0% / 92.0% Direct MXFP8 baseline here.</text>
 
-  <text x="560" y="813" font-size="18.5" font-weight="750">2. Vocab L2 vs. policy KL divergence</text>
-  <text x="560" y="841" font-size="13" fill="#4a3b28">• At Step 10, only_L3:2^k cut 151,936-vocab logits L2</text>
-  <text x="572" y="862" font-size="13" fill="#4a3b28">by -16.71%, yet KL(P_bf16 || P_cand) rose +95%</text>
-  <text x="572" y="883" font-size="13" fill="#4a3b28">(0.00078 → 0.00153): Euclidean L2 weights ~151.9k</text>
-  <text x="572" y="904" font-size="13" fill="#4a3b28">near-zero tail logits equally with top active tokens.</text>
+  <text x="560" y="813" font-size="18.5" font-weight="750">2. Logits L2 vs. policy KL mismatch</text>
+  <text x="560" y="841" font-size="13" fill="#4a3b28">• Measured opposite moves: Step 10 cut held-out L2</text>
+  <text x="572" y="862" font-size="13" fill="#4a3b28">by -16.71% while KL(P_bf16 || P_cand) rose +95.2%</text>
+  <text x="572" y="883" font-size="13" fill="#4a3b28">(0.00078 → 0.00153); Step 21 cut L2 by -1.78%</text>
+  <text x="572" y="904" font-size="13" fill="#4a3b28">while KL rose +54.9% (0.00103 → 0.00160).</text>
   <text x="560" y="931" font-size="13" fill="#4a3b28">• At Step 58, 12-layer all_fitted overfit the 64-token</text>
   <text x="572" y="952" font-size="13" fill="#4a3b28">select split (-12.2%) and crowded out single-layer</text>
   <text x="572" y="973" font-size="13" fill="#4a3b28">candidates before failing on held-out (+2.05%).</text>
 
   <!-- Bottom Action / Next Step Banner -->
   <rect x="62" y="1024" width="926" height="106" rx="12" fill="#18323b"/>
-  <text x="88" y="1055" font-size="11.5" font-weight="750" fill="#65d7cc" letter-spacing="1.4">NEXT ARCHITECTURAL DECISION</text>
-  <text x="88" y="1084" font-size="16" font-weight="700" fill="#ffffff">Skip SmoothQuant on scoped MXFP8; target NVFP4 (block-16 4-bit) &amp; gate directly on policy KL.</text>
-  <text x="88" y="1109" font-size="12.5" fill="#c3d9de">CalibrationReplay already records candidate_kl — ranking &amp; gating on KL(P_bf16 || P_cand) aligns calibration with RL sampling.</text>
+  <text x="88" y="1055" font-size="11.5" font-weight="750" fill="#65d7cc" letter-spacing="1.4">NEXT EXPERIMENTS TO TEST</text>
+  <text x="88" y="1084" font-size="16" font-weight="700" fill="#ffffff">Keep Direct MXFP8 as default here; test KL-gated selection &amp; NVFP4 (block-16 4-bit) regimes.</text>
+  <text x="88" y="1109" font-size="12.5" fill="#c3d9de">CalibrationReplay already logs candidate_kl — ranking &amp; gating on KL(P_bf16 || P_cand) is the direct next ablation.</text>
 
   <!-- Footer -->
-  <text x="62" y="1166" font-size="11.5" fill="#647e86">1× NVIDIA B200 (183 GiB) · Megatron Core 0.19.2 + vLLM 0.32 collocated · Commit c10285e / 2ee9ad8</text>
-  <text x="62" y="1186" font-size="11.5" fill="#647e86">github.com/wengeezhang/QoreRL · docs/b200-qwen3-8b-4arms-report.zh-CN.md</text>
+  <text x="62" y="1166" font-size="11.5" fill="#647e86">1× NVIDIA B200 (183 GiB · 171.5–174.8 GiB peak) · Megatron Core 0.19.2 + vLLM 0.32 collocated · Commit c10285e / 2ee9ad8</text>
+  <text x="62" y="1186" font-size="11.5" fill="#647e86">github.com/wengeezhang/QoreRL · docs/experiments/2026-12-03-b200-qwen3-8b-4arms/README.md</text>
 </svg>
