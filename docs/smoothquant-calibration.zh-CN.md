@@ -188,22 +188,24 @@ outlier 分数描述本层各输入通道幅度的不均衡程度，不是 outli
 ```json
 "recipe_calibration": {
   "evaluation_scope": "model_logits",
+  "logits_metric": "kl",
   "refresh_every_optimizer_steps": 20,
   "max_rows": 128,
   "discover_outliers": true,
   "min_relative_improvement": 0.0,
+  "max_logits_kl": null,
   "max_logits_relative_l2": null,
   "approval": "manual"
 }
 ```
 
-`max_logits_relative_l2` 可选，用于限制整组候选的 logits 相对误差；不能与只适用于局部模式的 `max_activation_relative_l2` 混用。层范围、SmoothQuant 扩展权限和批准方式保持原语义。只发现不调整仍使用 `local`；整模型评估需要 recipe 支持候选。
+`logits_metric` 指定 `model_logits` 模式的主评估指标：**`"kl"`**（自 2026-12-04 起默认，衡量 softmax 策略分布散度 $\mathrm{KL}(P_{\text{bf16}} \,\|\, P_{\text{cand}})$，单位 nats）或 `"relative_l2"`（全词表欧氏相对 L2）。两个指标均会同步写入 `calibration.jsonl`。`max_logits_kl` 与 `max_logits_relative_l2` 可选，分别用于限制候选在留出集上的 KL 或相对 L2 上限，且不能与只适用于局部模式的 `max_activation_relative_l2` 混用。层范围、SmoothQuant 扩展权限和批准方式保持原语义。只发现不调整仍使用 `local`；整模型评估需要 recipe 支持候选。如需开启选择性子集搜索（`candidate_strategy: "selective"`）、跨题均衡采样与 $2^k$ 因子竞选，请参见 [smoothquant-selective-calibration.zh-CN.md](smoothquant-selective-calibration.zh-CN.md)。
 
 1. **参考与发现。** `CalibrationReplay` 用去重、限量后的上下文重放，临时绕过全部已安装的低精度投影。原生适配器调用保存的原始 BF16 forward，使用原始 W；即使某个低精度投影不允许更新 SmoothQuant，也会在参考重放中被绕过。只采集授权目标，前半不同 token 行用于拟合，后半位置用于保留 BF16 logits。
 2. **拟合整组方案。** `smoothquant_model._fit_joint_factors` 在 BF16 路径的拟合行上发现 outlier，给选中层拟合 S，其他层保留原状态。**不会先按局部投影误差筛掉某一层。** 没有改变的因子不进入候选。
 3. **当前与候选分别完整重放。** 固定权重和记录的 token，执行当前低精度方案，再用包含**全部拟合改动**的私有状态执行候选。两次执行各自产生下游激活，因此候选第 7 层的改动会真正传播到第 20 层。不会重新采样回答。
-4. **比较最终 logits。** 在相同留出位置、整个词表上，计算 `current_relative_l2 = ||Z_current - Z_bf16||₂ / ||Z_bf16||₂` 和 `candidate_relative_l2 = ||Z_candidate - Z_bf16||₂ / ||Z_bf16||₂`。范数覆盖全部保留元素，不是逐层误差均值。候选必须严格变好、达到 `min_relative_improvement`，且不超过可选 logits 上限。候选 logits 非有限或任何拟合因子无效时拒绝整组；参考范数为零时不提出候选。后端执行异常直接报告失败，不伪装成数值候选被拒。
-5. **整组审核、整组应用。** 只有联合比较通过才创建 artifact。联合证据与因子、源策略及检查点绑定到同一个审核摘要；拒绝保持当前方案。当前不自动搜索更优子集。获批后仍经过保存、recipe 应用、协同发布，所有 rollout 确认后才进入下一批。
+4. **比较最终 logits。** 在相同留出位置、整个词表上，同时计算 softmax 策略 KL 散度（`current_kl = KL(P_bf16 || P_current)`、`candidate_kl = KL(P_bf16 || P_candidate)` 及 `kl_relative_improvement`）与欧氏相对 L2（`current_relative_l2 = ||Z_current - Z_bf16||₂ / ||Z_bf16||₂`、`candidate_relative_l2 = ||Z_candidate - Z_bf16||₂ / ||Z_bf16||₂`）。主门控按 `logits_metric`（默认 `"kl"`）执行：候选必须严格改善、达到 `min_relative_improvement`，且不超过可选上限（`max_logits_kl` / `max_logits_relative_l2`）。候选 logits 非有限或任何拟合因子无效时拒绝整组；参考指标为零时不提出候选。后端执行异常直接报告失败，不伪装成数值候选被拒。
+5. **整组审核、整组应用。** 只有联合比较通过才创建 artifact。联合证据与因子、源策略及检查点绑定到同一个审核摘要；拒绝保持当前方案。默认 `candidate_strategy: "all"` 不做子集搜索；开启 `candidate_strategy: "selective"` 可进行 `select`/`heldout` 两阶段子集筛查（见[选择性校准设计文档](smoothquant-selective-calibration.zh-CN.md)）。`approval: "manual"` 时会写入 `learner.pt` 以支持暂停续训；`approval: "auto"` 且 `save_learner_weights: false` 时跳过写入 `learner.pt` 以消除超大权重磁盘开销，同时完整保留审核元数据与协同发布流程。
 
 准备期间不更新原始参数或 optimizer。临时执行隔离 recipe 状态及其设备缓存、关闭观测探针，在 eval/no-grad 下运行；即使异常，也恢复原状态引用、各模块模式、调用计数和 Torch CPU/CUDA RNG。原生执行仍限于现有的单模型 rank 适配器。本地测试包含原生适配器桩测试，不等于 GPU 验证。
 

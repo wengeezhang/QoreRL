@@ -2,7 +2,7 @@
 
 [English](smoothquant-selective-calibration.md) · **简体中文**
 
-编写日期：2026-12-02（2026-12-03 增补 8B 四组实验边界）。本文梳理 QoreRL 动态 SmoothQuant 校准在 B200 原生实验暴露出的核心瓶颈、底层概念（`row` vs `sample`、`X_live` vs `X_bf16`、$2^k$ 无损尾数缩放），以及改版前后的完整机制、代码映射与方法论边界。
+编写日期：2026-12-02（2026-12-03 增补 8B 四组实验边界；2026-12-04 升级为 **Policy-KL 选拔与门控方案** 并增补同机复测与 `MXFP8` vs. `NVFP4` 设计演进）。本文梳理 QoreRL 动态 SmoothQuant 校准在 B200 原生实验暴露出的核心瓶颈、底层概念（`row` vs `sample`、`X_live` vs `X_bf16`、$2^k$ 无损尾数缩放），以及最新 `logits_metric="kl"` 选择性整模型方案的完整机制、代码映射与方法论边界。
 
 ---
 
@@ -102,18 +102,20 @@ w_smooth = (w * S).to(torch.bfloat16)
   3. 第 2 遍当前量化模型前向：算后 64 行基线 `Z_current` 相对 `Z_bf16` 的误差；
   4. 第 3 遍候选前向：**把所有拟合层强行绑成一包**算 `Z_candidate` 误差，不达标则整包拒绝。
 
-### 3.2 改版后：新增 4 个正交配置开关
+### 3.2 改版后：正交配置开关与 Policy-KL 选拔/门控升级
 
-所有新开关默认保持原版行为（100% 向后兼容旧配置与历史日志），按需在 `recipe_calibration` 中启用：
+在保持向后兼容的前提下，2026-12-04 起 **`logits_metric` 默认切为 `"kl"`**（提交 `f979e66`、`df40902`），以解决 2026-12-03 实测暴露出的全词表欧氏 `L2` 与策略分布 `KL` 反向变动问题（`"relative_l2"` 仍保留为显式可选项）：
 
 | 配置字段 | 可选值（粗体为默认） | 解决的问题与运行机制 |
 | --- | --- | --- |
+| `logits_metric` | **`"kl"`** \| `"relative_l2"` | 指定 `model_logits` 路径下用于 `select` 排序、`positive_subset` 组装与锁定 `heldout` 验收门控的主目标函数。`"kl"` 直接优化 softmax 策略分布散度 $\mathrm{KL}(P_{\text{bf16}} \,\|\, P_{\text{cand}})$（单位 nats）；`"relative_l2"` 使用全词表欧氏相对 L2。两个指标均会同时落盘留痕。 |
+| `max_logits_kl` | **`null`** \| `float > 0` | 可选的留出集候选 `KL(P_bf16 \|\| P_cand)` 绝对上限（仅适用于 `model_logits`，与 `max_logits_relative_l2` 对偶）。 |
 | `sampling_strategy` | **`"prefix"`** \| `"balanced"` | `"balanced"` 将 `max_rows` 预算按不同题目 `group_id` 水位均衡平分，且每题优先截取模型生成的 **response 区域**（保留完整题干前向以维持正确因果注意力，但仅将回答位置计入采样窗口），解决第 1 题题干独吞预算的问题。 |
-| `candidate_strategy` | **`"all"`** \| `"selective"` | `"selective"` 将数据按独立题组切成互不重叠的三段（`fit` 拟合集 / `select` 半决赛选拔集 / `heldout` 决赛验收集）；枚举各单层 `only_L*`、正向单层并集 `positive_subset` 与全层 `all_fitted`，**严格只在 `select` 上选出唯一冠军 `winner`，再送入锁定的 `heldout` 做一次性门控验收**，既救回单层有效候选，又杜绝在验收集上挑赢家。 |
+| `candidate_strategy` | **`"all"`** \| `"selective"` | `"selective"` 将数据按独立题组切成互不重叠的三段（`fit` 拟合集 / `select` 半决赛选拔集 / `heldout` 决赛验收集）；枚举各单层 `only_L*`、正向单层并集 `positive_subset` 与全层 `all_fitted`，**严格只在 `select` 上按 `logits_metric` 选出唯一冠军 `winner`，再送入锁定的 `heldout` 做一次性门控验收**，既救回单层有效候选，又杜绝在验收集上挑赢家。 |
 | `factor_mode` | **`"continuous"`** \| `"power_of_two"` \| `"both"` | 支持只用连续实数 `S`、只用无尾数舍入损耗的 $2^k$ `S`，或在 `"selective"` 下开启 `"both"` 让两类因子一并进入 `select` 池同场竞选。 |
 | `compare_local` | **`false`** \| `true` | **方案 B 影子对照（仅记录证据，不改变主训练决策）**：利用第 2 遍基线前向零额外整模型开销抓下的真实 `X_live`，运行原版 `local` 校准，并将 `local` 挑出的层组合放到同一个 `heldout` 整模型参考 `Z_bf16` 下测算真实得分，供 `inspect` 同屏对比。 |
 
-此外，`model_logits` 新增整模型词表预测分布的 **平均 KL 散度** $\mathrm{KL}(P_{\text{bf16}} \,\|\, P_{\text{model}})$（单位 nats），比未归一化的 logits L2 更直接反映 RL 采样分布偏移。
+此外，当采用自动审批模式（`approval="auto"` 且 `save_learner_weights=false`，提交 `980edb8`）时，校准边界会跳过写入约 98 GB 的 `learner.pt` 审查权重（仅 `approval="manual"` 暂停续训时落盘），使 `Qwen3-8B` 60 步套件磁盘占用压至 `26 MB`、端到端耗时控制在 `Direct MXFP8` 的 `+2.1 分钟`（`+4.6%`）以内。
 
 ### 3.3 改版后 `smoothquant_model.prepare_candidate` 完整执行流
 
@@ -145,9 +147,9 @@ w_smooth = (w * S).to(torch.bfloat16)
        ├─ (a) 用 X_bf16(题0,1) 拟合各层 S（按 factor_mode 生成 continuous / power_of_two）
        ├─ (b) 若 candidate_strategy == "selective"：
        │        评估 [各单层 only_L* / 正向子集 positive_subset / 全层 all_fitted]
-       │        严格只按【题 2 select】上的整模型 logits L2 选出唯一冠军 winner（必须优于 current）
+       │        严格只按【题 2 select】上的主指标（`logits_metric`，默认 `kl`）选出唯一冠军 winner
        └─ (c) 拿唯一 winner 在锁定的【题 3 heldout】上对比 Z_bf16：
-                降幅 ≥ min_relative_improvement 且未超上限？
+                主指标降幅 ≥ min_relative_improvement 且未超上限？
                   ├── 是 ──► 仅打包 winner 所含层生成正式候选（进入 awaiting_review / applied）
                   └── 否 ──► 拒绝，保持当前模型不变（绝不反悔去换题 3 上分更高的落选候选）
 ```
@@ -220,4 +222,11 @@ uv run qorerl inspect \
    - Causal LM 中预测第 1 个回答 token `response_ids[0]` 的前向位置位于 `pos = len(prompt_ids) - 1`（题干最后一个 token 处），当前沿用既有口径以 `pos >= len(prompt_ids)` 统计 `response` 输入行（即从预测第 2 个回答 token 起算）。
 4. **原生 B200 真机验证与严格结论边界（2026-12-02 `1.7B` 与 2026-12-03 `8B`）**：
    - 本文第 4.3 节来自 CPU 模拟算子；2026-12-02 在单张 NVIDIA B200（`Qwen3-1.7B + GSM8K` 10 步同条件对照）上完成了 QoreRL 项目内首次动态校准审批、发布与续训采样闭环验证（详见 [2026-12-02 B200 选择性校准分析与问答](b200-selective-calibration-report.zh-CN.md) 与 [report.html](experiments/2026-12-02-b200-selective-calibration/report.html)）：Step 5 `positive_subset:power_of_two`（`L7 + L25`）在独立 `heldout` 题组降低整模型 logits L2 **`-4.96%`**（同期真 `local` 为 `0%`、4 层连续捆绑恶化 `+5.25%`），Step 7 留出门控拦截了在 `heldout` 恶化 `+0.66%` 的候选，Step 9 `all_fitted:continuous` 降低 **`-12.94%`**。
-   - 2026-12-03 进一步在单张 B200 上完成 `Qwen3-8B` 四组 60 批次 GSM8K 单随机种子对照（详见 [2026-12-03 8B 四组对比报告](b200-qwen3-8b-4arms-report.zh-CN.md) 与 [report-selective-sq.html](experiments/2026-12-03-b200-qwen3-8b-4arms/report-selective-sq.html)）：4 个校准窗口（单次评估均耗 `6.19s`，获批更新另含约 `14.8s` 应用发布）中通过 2 次（Step 10 `only_L3:power_of_two` 留出 logits L2 **`-16.71%`**、Step 21 `only_L9:continuous` **`-1.78%`**）、拦截 2 次 `heldout` 未达标候选（Step 38 `+2.97%`、Step 58 `+2.05%`）。**需严格区分的是：通过留出集 logits L2 门控仅衡量采样位置对当前权重的数值接近度，并不保证策略分布 KL 下降或端到端 RL 任务准确率提升**——例如 Step 10 留出 logits L2 下降 `16.71%` 的同时 `KL(P_bf16 || P_cand)` 上升了 `95.2%`，且该单种子 200 题评测终局得分为 `bf16` `183/200`、`direct_mxfp8` `182/200`、`selective_sq` `181/200`、`local_sq` `180/200`，未观察到相对直接 MXFP8 的任务准确率增益。
+   - 2026-12-03 进一步在单张 B200 上完成 `Qwen3-8B` 四组 60 批次 GSM8K 单随机种子对照（详见 [2026-12-03 8B 四组对比报告](b200-qwen3-8b-4arms-report.zh-CN.md) 与 [report-selective-sq.html](experiments/2026-12-03-b200-qwen3-8b-4arms/report-selective-sq.html)）：在 `relative_l2` 门控下，4 个校准窗口（单次评估均耗 `6.19s`，获批更新另含约 `14.8s` 应用发布）中通过 2 次（Step 10 `only_L3:power_of_two` 留出 logits L2 **`-16.71%`**、Step 21 `only_L9:continuous` **`-1.78%`**）、拦截 2 次 `heldout` 未达标候选（Step 38 `+2.97%`、Step 58 `+2.05%`）。**但该实验揭示了欧氏 L2 与策略 KL 的目标错位**：Step 10 与 Step 21 在降低 L2 的同时，`KL(P_bf16 || P_cand)` 反而分别恶化 **`+95.2%`** 和 **`+54.9%`**，终局 `Test-200` 为 `bf16` `183/200`、`direct_mxfp8` `182/200`、`selective_sq` `181/200`、`local_sq` `180/200`。
+   - **2026-12-04 策略 KL 门控同机复测（[2026-12-04 复测报告](experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.zh-CN.md) 与 [report-selective-sq-kl.html](experiments/2026-12-04-b200-qwen3-8b-kl-gate/report-selective-sq-kl.html)）**：将 `select` 排序与 `heldout` 门控统一升级为 `logits_metric="kl"` 后，在单张 B200 同机复测 `seed=42` 60 批次 GSM8K，形成了与前一日完全镜像的反向印证：
+     - **低 KL 窗口精准拦截（Step 10、Step 40）**：`only_L34:continuous`（`heldout_kl +70.44%`）与 `only_L24:continuous`（`+67.10%`）均被门控拒之门外，消除了前一日 Step 10 误更新带来的早中期掉点（Step 20 `Test-200` 保持 `88.5%`，`177/200`）。
+     - **中后期窗口斩获真实留出集 KL 大降（Step 21、Step 58）**：`only_L3:power_of_two` 将留出集 `KL` 压低 **`-32.37%`**（`0.001712 → 0.001158`），5 层 `positive_subset:continuous`（`[L3, L27, L30, L33, L34]`）将留出集 `KL` 压低 **`-52.02%`**（`0.001962 → 0.000941`）——**而这两次有效更新的欧氏 `heldout_l2` 反而升高了 `+3.74%` 和 `+31.78%`（旧版 L2 门控会将两者全部误杀）**。（注：跨窗口同时包含权重更新与当轮在线采样输入变化，未固定输入做纯权重漂移的单独因果拆解。）
+     - **同机 `Test-200` 与耗时（单随机种子）**：同机 `direct_mxfp8` 在 4 个评测点复现了昨日得分（`46.0 → 88.5 → 92.0 → 91.0%`，`182/200`，耗时 `45.5m`），`KL` 门控 `selective_sq` 达 **`92.5%`（`185/200`）**，耗时 `47.6m`（仅 `+2.1m` 额外开销）。单随机种子 200 题上的 `185 vs. 182` 属于积极方向性证据而非跨种子统计证明；确定性结论是四窗口 `KL` 与 `L2` 的反向机制验证。
+5. **量化物理机制与下一阶段 `NVFP4`（`e2m1-e4m3-block16`）演进判断**：
+   - 在 `MXFP8`（`E4M3` + `block-32 E8M0`）下，块内非零动态跨度 `>256×`，离群通道仅影响同块 32 个邻居（`0.26%`），因此 `Direct MXFP8` 本身已接近 `BF16` 平台（`91.0%` vs. `91.5%`），`KL` 选择性校准主要作为低开销的在线漂移保险丝。
+   - 进入 **`NVFP4`**（`E2M1` + `block-16 E4M3` + 全局 `FP32`）后，非负码字骤缩至 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`（块内非零动态跨度仅 **`12×`**，低于块峰值 `1/24` 即直接归零）。面对 `Qwen3-8B` 实测 `38×～152×` 的通道尖峰，未校准 `NVFP4` 从 Step 0 起就会把同微块邻居压成 `0`，而盲目全层 SmoothQuant 又容易撑爆 4-bit 权重微块——因此**选择性子集 + 整网 `KL` 门控**（后续可按需补充更温和的 `alpha` 候选）将在 `NVFP4` RL 训练中成为直接决定收敛稳定性的核心武器。
