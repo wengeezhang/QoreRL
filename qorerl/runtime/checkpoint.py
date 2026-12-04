@@ -42,7 +42,10 @@ def save_checkpoint(directory, learner, cfg, step, policy_version, *, review=Non
     target = root / name
     pending.mkdir()
     pt_path = pending / "learner.pt"
-    if review is not None or getattr(cfg, "save_learner_weights", True):
+    save_weights = getattr(cfg, "save_learner_weights", True) or (
+        review is not None and cfg.calibration.approval == "manual"
+    )
+    if save_weights:
         if hasattr(learner, "save_checkpoint_file"):
             digest = ray.get(
                 learner.save_checkpoint_file.remote(str(pt_path), compute_sha256=(review is not None)),
