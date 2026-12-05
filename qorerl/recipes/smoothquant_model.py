@@ -30,8 +30,12 @@ def _min_layer_index(targets):
     return min(valid) if valid and len(valid) == len(indices) else None
 
 
-def _candidate_label(base, mode, configured_mode):
-    return base if configured_mode != "both" else f"{base}:{mode}"
+def _candidate_label(base, mode, configured_mode, *, alpha=None, multi_alpha=False):
+    label = base if configured_mode != "both" else f"{base}:{mode}"
+    if multi_alpha and alpha is not None:
+        sep = "@" if configured_mode == "both" else ":"
+        return f"{label}{sep}a{alpha:g}"
+    return label
 
 
 def _select_singleton_targets(ordered, mode_factors, mode_ev, current_factors, max_singleton_layers):
@@ -55,16 +59,26 @@ def _select_singleton_targets(ordered, mode_factors, mode_ev, current_factors, m
 
 
 def _fit_joint_factors(
-    samples, weights, current_factors, config, *, fit_indices=None, eval_indices=None, power_of_two=False
+    samples,
+    weights,
+    current_factors,
+    config,
+    *,
+    fit_indices=None,
+    eval_indices=None,
+    power_of_two=False,
+    alpha=None,
 ):
     """Fit all selected layers; no local-error filter can qualify a joint proposal."""
     factors, evidence = {}, []
+    fit_alpha = config.alpha if alpha is None else alpha
     window_kwargs = (
         {"fit_indices": fit_indices, "eval_indices": eval_indices} if fit_indices is not None else {}
     )
     for name, maxima, _, event in activation_windows(
         samples, config, explicit_targets=current_factors, **window_kwargs
     ):
+        event["alpha"] = fit_alpha
         event["action"] = "refresh" if name in current_factors else "activate"
         evidence.append(event)
         if event["status"] != "discovered":
@@ -80,7 +94,7 @@ def _fit_joint_factors(
             raise ValueError(f"Expected matching finite canonical BF16 weights for {name}")
         current_factor = current_factors.get(name, torch.ones(weight.shape[1], dtype=torch.float32))
         factor = _fit_smoothing_factor(
-            maxima, weight, current_factor, config.alpha, power_of_two=power_of_two
+            maxima, weight, current_factor, fit_alpha, power_of_two=power_of_two
         )
         if not torch.isfinite(factor).all().item() or not (factor > 0).all().item():
             event.update(status="invalid_candidate", reason="smoothing_factor_outside_positive_fp32_range")
@@ -177,6 +191,9 @@ def _evaluate_local_shadow(
         candidate_strategy="all",
         factor_mode="power_of_two" if config.factor_mode == "power_of_two" else "continuous",
         compare_local=False,
+        alpha_candidates=None,
+        first_refresh_optimizer_steps=None,
+        frozen_probe_max_rows=0,
         max_singleton_layers=None,
         evaluate_all_heldout=False,
         max_logits_relative_l2=None,
@@ -274,6 +291,72 @@ def _evaluate_local_shadow(
     return shadow
 
 
+def _evaluate_frozen_probe(state, replay, selected_factors=None):
+    """Diagnostic-only fixed-input probe to isolate RL weight drift from rollout input shift."""
+    probe = getattr(replay, "frozen_probe", None)
+    if not probe or not probe.get("plan") or not hasattr(replay, "run_frozen_probe"):
+        return None
+    result = {
+        "rows": int(probe["rows"]),
+        "sequences": int(probe["sequences"]),
+        "digest": str(probe["digest"]),
+        "status": "evaluated",
+        "uncalibrated_relative_l2": None,
+        "uncalibrated_kl": None,
+        "current_relative_l2": None,
+        "current_kl": None,
+        "candidate_relative_l2": None,
+        "candidate_kl": None,
+        "kl_relative_improvement": None,
+    }
+    try:
+        ref_logits = replay.run_frozen_probe(reference=True)
+        if ref_logits.numel() == 0:
+            result["status"] = "insufficient_rows"
+            return result
+        ref_norm = torch.linalg.vector_norm(ref_logits.double()).item()
+        if not math.isfinite(ref_norm) or ref_norm == 0:
+            result["status"] = "insufficient_signal"
+            return result
+        cur_logits = replay.run_frozen_probe(state=None)
+        cur_l2 = _logits_relative_l2(cur_logits, ref_logits, ref_norm)
+        cur_kl = _logits_kl(cur_logits, ref_logits)
+        del cur_logits
+        result["current_relative_l2"] = cur_l2
+        result["current_kl"] = cur_kl
+
+        has_non_unit = any(
+            not torch.equal(factor, torch.ones_like(factor))
+            for factor in state.smoothing_factors.values()
+        )
+        if has_non_unit:
+            uncal_state = deepcopy(state)
+            uncal_state.install_smoothing_factors(
+                {name: torch.ones_like(factor) for name, factor in state.smoothing_factors.items()}
+            )
+            uncal_logits = replay.run_frozen_probe(state=uncal_state)
+            result["uncalibrated_relative_l2"] = _logits_relative_l2(uncal_logits, ref_logits, ref_norm)
+            result["uncalibrated_kl"] = _logits_kl(uncal_logits, ref_logits)
+            del uncal_logits
+        else:
+            result["uncalibrated_relative_l2"] = cur_l2
+            result["uncalibrated_kl"] = cur_kl
+
+        if selected_factors:
+            cand_state = deepcopy(state)
+            apply_smoothquant_candidate(cand_state, selected_factors)
+            cand_logits = replay.run_frozen_probe(state=cand_state)
+            cand_l2 = _logits_relative_l2(cand_logits, ref_logits, ref_norm)
+            cand_kl = _logits_kl(cand_logits, ref_logits)
+            del cand_logits
+            result["candidate_relative_l2"] = cand_l2
+            result["candidate_kl"] = cand_kl
+            result["kl_relative_improvement"] = (cur_kl - cand_kl) / cur_kl if cur_kl > 0 else None
+    except NonfiniteLogits:
+        result["status"] = "invalid_candidate"
+    return result
+
+
 @torch.no_grad()
 def prepare_candidate(cfg, state, installation, replay):
     config = cfg.calibration
@@ -306,6 +389,8 @@ def prepare_candidate(cfg, state, installation, replay):
         comparison["factor_mode"] = config.factor_mode
     if config.max_singleton_layers is not None:
         comparison["max_singleton_layers"] = config.max_singleton_layers
+    if config.alpha_candidates is not None:
+        comparison["alpha_candidates"] = list(config.alpha_candidates)
     if use_select:
         comparison.update(
             select_rows=select_rows,
@@ -378,10 +463,13 @@ def prepare_candidate(cfg, state, installation, replay):
             modes = (
                 ("continuous", "power_of_two") if config.factor_mode == "both" else (config.factor_mode,)
             )
+            alphas = config.alpha_candidates if config.alpha_candidates is not None else (config.alpha,)
+            multi_alpha = len(alphas) > 1
+            fit_specs = [(mode, alpha_val) for mode in modes for alpha_val in alphas]
             mode_fits = {}
             mode_singletons = {}
             primary_evidence = None
-            for mode in modes:
+            for mode, alpha_val in fit_specs:
                 fitted, ev = _fit_joint_factors(
                     samples,
                     installation.weights,
@@ -390,15 +478,16 @@ def prepare_candidate(cfg, state, installation, replay):
                     fit_indices=fit_idx,
                     eval_indices=heldout_idx,
                     power_of_two=(mode == "power_of_two"),
+                    alpha=alpha_val,
                 )
-                if primary_evidence is None:
+                if primary_evidence is None or (mode == modes[0] and alpha_val == config.alpha):
                     primary_evidence = ev
-                mode_fits[mode] = (fitted, ev)
+                mode_fits[(mode, alpha_val)] = (fitted, ev)
                 ordered_names = sorted(fitted, key=_layer_index)
                 singletons = _select_singleton_targets(
                     ordered_names, fitted, ev, state.smoothing_factors, config.max_singleton_layers
                 )
-                mode_singletons[mode] = singletons
+                mode_singletons[(mode, alpha_val)] = singletons
                 for name in singletons:
                     idx = _layer_index(name)
                     if idx >= 0:
@@ -542,6 +631,11 @@ def prepare_candidate(cfg, state, installation, replay):
                             else comparison["reason"]
                         ),
                     )
+            frozen_result = _evaluate_frozen_probe(
+                state, replay, selected_factors=factors if accepted else None
+            )
+            if frozen_result is not None:
+                comparison["frozen_probe"] = frozen_result
             artifact = (
                 make_smoothing_artifact(
                     factors,
@@ -566,14 +660,18 @@ def prepare_candidate(cfg, state, installation, replay):
             for row in evidence:
                 if row["status"] == "fitted":
                     row.update(status="model_rejected", reason=comparison["reason"])
+            frozen_result = _evaluate_frozen_probe(state, replay)
+            if frozen_result is not None:
+                comparison["frozen_probe"] = frozen_result
             return CandidatePreparation(None, evidence, comparison)
 
         evaluated_by_digest = {}
         candidate_records = []
         candidate_payloads = {}
+        candidate_alphas = {}
         eval_all_heldout = bool(config.evaluate_all_heldout)
 
-        def _score_candidate(label, kind, mode, subset_factors):
+        def _score_candidate(label, kind, mode, alpha_val, subset_factors):
             merged = state.smoothing_factors | subset_factors
             digest = smoothing_factor_digest(merged)
             if digest not in evaluated_by_digest:
@@ -602,6 +700,7 @@ def prepare_candidate(cfg, state, installation, replay):
                 "label": label,
                 "kind": kind,
                 "factor_mode": mode,
+                **({"alpha": alpha_val} if multi_alpha else {}),
                 "targets": sorted(subset_factors),
                 "status": status_tag,
                 "select_relative_l2": sel_l2,
@@ -612,20 +711,28 @@ def prepare_candidate(cfg, state, installation, replay):
             }
             candidate_records.append(record)
             candidate_payloads[label] = subset_factors
+            candidate_alphas[label] = alpha_val
             return record
 
-        for mode in modes:
-            mode_factors, mode_ev = mode_fits[mode]
+        for mode, alpha_val in fit_specs:
+            mode_factors, mode_ev = mode_fits[(mode, alpha_val)]
             if any(r["status"] == "invalid_candidate" for r in mode_ev) or not mode_factors:
                 continue
             ordered = sorted(mode_factors, key=_layer_index)
-            singleton_targets = mode_singletons[mode]
+            singleton_targets = mode_singletons[(mode, alpha_val)]
             improving = []
             for name in singleton_targets:
                 rec = _score_candidate(
-                    _candidate_label(f"only_L{_layer_index(name)}", mode, config.factor_mode),
+                    _candidate_label(
+                        f"only_L{_layer_index(name)}",
+                        mode,
+                        config.factor_mode,
+                        alpha=alpha_val,
+                        multi_alpha=multi_alpha,
+                    ),
                     "single_layer",
                     mode,
+                    alpha_val,
                     {name: mode_factors[name]},
                 )
                 if rec["status"] == "evaluated" and (
@@ -636,16 +743,30 @@ def prepare_candidate(cfg, state, installation, replay):
                     improving.append(name)
             if 2 <= len(improving) < len(ordered):
                 _score_candidate(
-                    _candidate_label("positive_subset", mode, config.factor_mode),
+                    _candidate_label(
+                        "positive_subset",
+                        mode,
+                        config.factor_mode,
+                        alpha=alpha_val,
+                        multi_alpha=multi_alpha,
+                    ),
                     "positive_subset",
                     mode,
+                    alpha_val,
                     {name: mode_factors[name] for name in improving},
                 )
             if len(ordered) > 1:
                 _score_candidate(
-                    _candidate_label("all_fitted", mode, config.factor_mode),
+                    _candidate_label(
+                        "all_fitted",
+                        mode,
+                        config.factor_mode,
+                        alpha=alpha_val,
+                        multi_alpha=multi_alpha,
+                    ),
                     "all_layers",
                     mode,
+                    alpha_val,
                     dict(mode_factors),
                 )
 
@@ -758,17 +879,25 @@ def prepare_candidate(cfg, state, installation, replay):
         accepted = comparison["status"] == "proposed"
         chosen_targets = set(comparison["targets"]) if accepted else set()
         selected_factors = candidate_payloads[winner["label"]] if accepted else None
+        selected_alpha = candidate_alphas[winner["label"]] if accepted else None
         for row in evidence:
             target = row["target"]
             if accepted and target in chosen_targets:
                 row.update(
                     status="proposed",
                     reason="selective_logits_kl_gate_passed" if use_kl else "selective_logits_gate_passed",
+                    **({"alpha": selected_alpha} if selected_alpha is not None else {}),
                 )
             elif accepted and row["status"] in ("fitted", "unchanged"):
                 row.update(status="not_selected", reason="excluded_by_selective_model_search")
             elif not accepted and row["status"] == "fitted":
                 row.update(status="model_rejected", reason=comparison["reason"])
+
+        frozen_result = _evaluate_frozen_probe(
+            state, replay, selected_factors=selected_factors if accepted else None
+        )
+        if frozen_result is not None:
+            comparison["frozen_probe"] = frozen_result
 
         artifact = (
             make_smoothing_artifact(

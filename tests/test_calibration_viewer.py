@@ -413,3 +413,29 @@ def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tm
     log(run / "calibration.jsonl", bad_kl_event)
     bad_kl_report = load_report(run)
     assert bad_kl_report["warnings"] and not bad_kl_report["calibration"]["evaluations"]
+
+    # Multi-alpha candidates and frozen_probe metadata pass strict schema validation cleanly.
+    fp_event = json.loads(json.dumps(kl_event))
+    fp_event["comparison"]["alpha_candidates"] = [0.25, 0.5]
+    fp_event["comparison"]["candidates"][0]["alpha"] = 0.25
+    fp_event["comparison"]["candidates"][1]["alpha"] = 0.5
+    fp_event["comparison"]["frozen_probe"] = {
+        "rows": 64,
+        "sequences": 4,
+        "digest": "0123456789abcdef",
+        "status": "evaluated",
+        "uncalibrated_relative_l2": 0.050,
+        "uncalibrated_kl": 0.0060,
+        "current_relative_l2": 0.042,
+        "current_kl": 0.0040,
+        "candidate_relative_l2": 0.045,
+        "candidate_kl": 0.0020,
+        "kl_relative_improvement": 0.5,
+    }
+    log(run / "calibration.jsonl", fp_event)
+    fp_report = load_report(run)
+    assert not fp_report["warnings"]
+    [fp_win] = fp_report["calibration"]["evaluations"]
+    assert fp_win["comparison"]["alpha_candidates"] == [0.25, 0.5]
+    assert fp_win["comparison"]["frozen_probe"]["digest"] == "0123456789abcdef"
+    assert fp_win["comparison"]["frozen_probe"]["kl_relative_improvement"] == pytest.approx(0.5)

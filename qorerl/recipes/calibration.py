@@ -23,11 +23,13 @@ class CandidatePreparation:
 @dataclass(frozen=True)
 class CalibrationConfig:
     refresh_every_optimizer_steps: int = 20
+    first_refresh_optimizer_steps: int | None = None
     approval: str = "manual"
     discover_outliers: bool = True
     discovery_only: bool = False
     outlier_threshold: float = 4.0
     alpha: float = 0.5
+    alpha_candidates: tuple[float, ...] | None = None
     max_rows: int = 128
     min_relative_improvement: float = 0.0
     initial_artifact: str | None = None
@@ -43,6 +45,7 @@ class CalibrationConfig:
     max_singleton_layers: int | None = None
     evaluate_all_heldout: bool = False
     cache_prefix_activations: bool = True
+    frozen_probe_max_rows: int = 0
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -65,6 +68,24 @@ class CalibrationConfig:
             type(self.max_singleton_layers) is not int or self.max_singleton_layers < 1
         ):
             raise ValueError("max_singleton_layers must be a positive integer or None")
+        if type(self.frozen_probe_max_rows) is not int or self.frozen_probe_max_rows < 0:
+            raise ValueError("frozen_probe_max_rows must be a nonnegative integer")
+        if self.alpha_candidates is not None:
+            if isinstance(self.alpha_candidates, list):
+                object.__setattr__(self, "alpha_candidates", tuple(self.alpha_candidates))
+            if (
+                not isinstance(self.alpha_candidates, tuple)
+                or not self.alpha_candidates
+                or any(
+                    type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
+                    for v in self.alpha_candidates
+                )
+            ):
+                raise ValueError("alpha_candidates must be a nonempty sequence of numbers in [0, 1]")
+            normalized = tuple(float(v) for v in self.alpha_candidates)
+            if len(set(normalized)) != len(normalized):
+                raise ValueError("alpha_candidates must not contain duplicate values")
+            object.__setattr__(self, "alpha_candidates", normalized)
         if self.evaluation_scope == "model_logits" and self.discovery_only:
             raise ValueError("model_logits requires candidate evaluation, not discovery_only")
         if self.evaluation_scope != "model_logits":
@@ -78,8 +99,14 @@ class CalibrationConfig:
                 raise ValueError("compare_local requires model_logits evaluation")
             if not self.cache_prefix_activations:
                 raise ValueError("cache_prefix_activations applies to model_logits evaluation")
+            if self.alpha_candidates is not None:
+                raise ValueError("alpha_candidates requires model_logits evaluation")
+            if self.frozen_probe_max_rows > 0:
+                raise ValueError("frozen_probe_max_rows requires model_logits evaluation")
         if self.factor_mode == "both" and self.candidate_strategy != "selective":
             raise ValueError("factor_mode='both' requires selective candidate_strategy")
+        if self.alpha_candidates is not None and self.candidate_strategy != "selective":
+            raise ValueError("alpha_candidates requires selective candidate_strategy")
         if self.max_singleton_layers is not None and self.candidate_strategy != "selective":
             raise ValueError("max_singleton_layers requires selective candidate_strategy")
         if self.evaluate_all_heldout and self.candidate_strategy != "selective":
@@ -94,6 +121,20 @@ class CalibrationConfig:
             raise ValueError("max_logits_kl requires model_logits evaluation")
         if type(self.refresh_every_optimizer_steps) is not int or self.refresh_every_optimizer_steps < 0:
             raise ValueError("refresh_every_optimizer_steps must be a nonnegative integer")
+        if self.first_refresh_optimizer_steps is not None:
+            if (
+                type(self.first_refresh_optimizer_steps) is not int
+                or self.first_refresh_optimizer_steps < 1
+            ):
+                raise ValueError("first_refresh_optimizer_steps must be a positive integer or None")
+            if not self.refresh_every_optimizer_steps:
+                raise ValueError(
+                    "first_refresh_optimizer_steps requires refresh_every_optimizer_steps > 0"
+                )
+            if self.first_refresh_optimizer_steps > self.refresh_every_optimizer_steps:
+                raise ValueError(
+                    "first_refresh_optimizer_steps must be <= refresh_every_optimizer_steps"
+                )
         if self.initial_artifact is not None and (
             not isinstance(self.initial_artifact, str) or not self.initial_artifact.strip()
         ):

@@ -5,6 +5,8 @@ recorded contexts with canonical, active or provisional recipe state. It never
 updates optimizer state or publishes a policy.
 """
 
+import hashlib
+import json
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 
@@ -12,6 +14,30 @@ import torch
 
 from qorerl.engines.single_rank_learner import _CalibrationInputs, calibration_sequences
 from qorerl.recipes.calibration import NonfiniteLogits
+
+
+def build_frozen_probe_plan(trajectories, max_rows, *, strategy="balanced"):
+    """Freeze a bounded, deterministic (tokens, positions) evaluation plan for cross-window drift tracking."""
+    entries = list(calibration_sequences(trajectories, max_rows, strategy=strategy))
+    plan = []
+    total_rows = 0
+    for seq_idx, (tokens, shared, _, _) in enumerate(entries):
+        positions = list(range(shared, len(tokens)))
+        if positions:
+            plan.append((seq_idx, list(tokens), positions))
+            total_rows += len(positions)
+    if not plan:
+        return None
+    canonical = [[tokens, positions] for _, tokens, positions in plan]
+    digest = hashlib.sha256(
+        json.dumps(canonical, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return {
+        "plan": plan,
+        "rows": total_rows,
+        "sequences": len(plan),
+        "digest": digest,
+    }
 
 
 def _clone_cached(value):
@@ -62,8 +88,18 @@ def _assign_splits(row_meta, *, strategy, use_select):
 
 
 class CalibrationReplay:
-    def __init__(self, learner, trajectories, max_rows, *, sampling_strategy=None, use_select=None):
+    def __init__(
+        self,
+        learner,
+        trajectories,
+        max_rows,
+        *,
+        sampling_strategy=None,
+        use_select=None,
+        frozen_probe=None,
+    ):
         self.learner = learner
+        self.frozen_probe = frozen_probe
         cal_cfg = getattr(learner.cfg, "calibration", None)
         if sampling_strategy is None:
             sampling_strategy = getattr(cal_cfg, "sampling_strategy", "prefix")
@@ -357,6 +393,33 @@ class CalibrationReplay:
             need_select=self.use_select,
             need_heldout=True,
         )
+
+    def run_frozen_probe(self, *, reference=False, state=None):
+        """Evaluate logits on the locked frozen-input probe without touching prefix caches."""
+        if not self.frozen_probe or not self.frozen_probe.get("plan"):
+            return torch.empty(0, 0)
+        plan = self.frozen_probe["plan"]
+        pad_id = getattr(self.learner, "pad_id", 0)
+        max_len = max(len(tokens) for _, tokens, _ in plan)
+        with self._execution(reference=reference, state=state, capture=None):
+            if len(plan) == 1:
+                batch_ids = torch.tensor([plan[0][1]], dtype=torch.long, device=self.learner.device)
+            else:
+                batch_ids = torch.full(
+                    (len(plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
+                )
+                for row_idx, (_, tokens, _) in enumerate(plan):
+                    batch_ids[row_idx, : len(tokens)] = torch.tensor(
+                        tokens, dtype=torch.long, device=self.learner.device
+                    )
+            logits = self.learner.logits(batch_ids)
+        self._validate_logits(logits, len(plan), max_len)
+        parts = [
+            logits[row_idx, positions].detach().float().cpu().clone()
+            for row_idx, (_, _, positions) in enumerate(plan)
+        ]
+        del logits
+        return torch.cat(parts) if parts else torch.empty(0, 0)
 
     def run(self, *, reference=False, state=None, collect_inputs=False):
         """Return bounded projection inputs and held-out logits on CPU."""

@@ -291,7 +291,10 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
             )
             applied = False
             if calibration and crosses_interval(
-                completed_updates, metrics["optimizer_steps"], calibration.refresh_every_optimizer_steps
+                completed_updates,
+                metrics["optimizer_steps"],
+                calibration.refresh_every_optimizer_steps,
+                first=calibration.first_refresh_optimizer_steps,
             ):
                 evaluation_start = time.perf_counter()
                 preparation = ray.get(learner.prepare_candidate.remote(batch_ref), timeout=cfg.rpc_timeout)

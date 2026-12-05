@@ -243,9 +243,21 @@ class SingleRankGRPOLearner:
         ):
             raise ValueError("Calibration requires a nonempty rollout batch with consistent policy identity")
         if config.evaluation_scope == "model_logits":
-            from qorerl.engines.calibration_replay import CalibrationReplay
+            from qorerl.engines.calibration_replay import CalibrationReplay, build_frozen_probe_plan
 
-            replay = CalibrationReplay(self, batch.trajectories, config.max_rows)
+            frozen_probe = None
+            if config.frozen_probe_max_rows > 0:
+                frozen_probe = getattr(self, "_frozen_probe_plan", None)
+                if frozen_probe is None:
+                    frozen_probe = build_frozen_probe_plan(
+                        batch.trajectories,
+                        config.frozen_probe_max_rows,
+                        strategy=config.sampling_strategy,
+                    )
+                    self._frozen_probe_plan = frozen_probe
+            replay = CalibrationReplay(
+                self, batch.trajectories, config.max_rows, frozen_probe=frozen_probe
+            )
             return handler.prepare_model_candidate(
                 self.cfg, self.recipe_state, self.recipe_installation, replay
             )

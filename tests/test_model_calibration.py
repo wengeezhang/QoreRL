@@ -853,3 +853,96 @@ def test_nonfinite_singleton_candidate_is_skipped_without_crashing_other_candida
     assert by_label["only_L0"]["status"] == "invalid_candidate"
     assert by_label["only_L0"]["select_kl"] is None
     assert by_label["only_L0"]["select_relative_l2"] is None
+
+
+def test_calibration_config_validates_alpha_candidates_first_refresh_and_frozen_probe():
+    cfg = CalibrationConfig.from_dict(
+        {
+            "evaluation_scope": "model_logits",
+            "candidate_strategy": "selective",
+            "factor_mode": "both",
+            "refresh_every_optimizer_steps": 10,
+            "first_refresh_optimizer_steps": 1,
+            "alpha_candidates": [0.25, 0.5],
+            "frozen_probe_max_rows": 64,
+        }
+    )
+    assert cfg.alpha_candidates == (0.25, 0.5)
+    assert cfg.first_refresh_optimizer_steps == 1
+    assert cfg.frozen_probe_max_rows == 64
+
+    with pytest.raises(ValueError, match="alpha_candidates"):
+        CalibrationConfig(evaluation_scope="local", alpha_candidates=(0.25, 0.5))
+    with pytest.raises(ValueError, match="alpha_candidates"):
+        CalibrationConfig(
+            evaluation_scope="model_logits", candidate_strategy="all", alpha_candidates=(0.25, 0.5)
+        )
+    with pytest.raises(ValueError, match="duplicate"):
+        CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            alpha_candidates=(0.5, 0.5),
+        )
+    with pytest.raises(ValueError, match="first_refresh_optimizer_steps"):
+        CalibrationConfig(refresh_every_optimizer_steps=10, first_refresh_optimizer_steps=11)
+    with pytest.raises(ValueError, match="frozen_probe_max_rows"):
+        CalibrationConfig(evaluation_scope="local", frozen_probe_max_rows=16)
+
+
+def test_crosses_interval_supports_early_first_refresh():
+    from qorerl.runtime.calibration import crosses_interval
+
+    triggered = [
+        after
+        for after in range(1, 25)
+        if crosses_interval(after - 1, after, 10, first=1)
+    ]
+    assert triggered == [1, 10, 20]
+    assert [after for after in range(1, 25) if crosses_interval(after - 1, after, 10)] == [10, 20]
+    assert not crosses_interval(0, 1, 0, first=1)
+
+
+def test_multi_alpha_selective_search_and_frozen_probe_isolation():
+    cfg, learner, batch = setup(
+        recipe_options={"layers": [0, 1], "smoothquant_layers": [0, 1]},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="both",
+        alpha=0.5,
+        alpha_candidates=[0.25, 0.5],
+        compare_local=True,
+        frozen_probe_max_rows=8,
+        min_relative_improvement=0.0,
+    )
+    before = snapshot(learner)
+    r1 = learner.prepare_candidate(batch)
+    comp1 = r1.comparison
+    assert comp1["alpha_candidates"] == [0.25, 0.5]
+    labels = [c["label"] for c in comp1["candidates"]]
+    assert any("@a0.25" in lbl for lbl in labels)
+    assert any("@a0.5" in lbl for lbl in labels)
+    assert all("alpha" in c for c in comp1["candidates"])
+    fp1 = comp1["frozen_probe"]
+    assert fp1["status"] == "evaluated"
+    assert fp1["rows"] > 0 and fp1["sequences"] > 0 and len(fp1["digest"]) == 16
+    # Before any candidate is applied, uncalibrated == current on the frozen probe.
+    assert fp1["uncalibrated_kl"] == pytest.approx(fp1["current_kl"])
+    assert_unchanged(snapshot(learner), before)
+
+    # Apply the accepted candidate, then run a second window: the frozen probe digest must stay locked,
+    # while uncalibrated_kl (S=1) and current_kl (active non-unit S) are measured independently.
+    if r1.candidate is not None:
+        assert fp1["candidate_kl"] is not None
+        learner.apply_candidate(r1.candidate)
+        batch2 = TrainingBatch(
+            [replace(t, policy_version=learner.policy_version) for t in batch.trajectories],
+            batch.rewards,
+            batch.advantages,
+            learner.policy_version,
+        )
+        r2 = learner.prepare_candidate(batch2)
+        fp2 = r2.comparison["frozen_probe"]
+        assert fp2["digest"] == fp1["digest"]
+        assert fp2["rows"] == fp1["rows"]
+        assert fp2["uncalibrated_kl"] == pytest.approx(fp1["uncalibrated_kl"])
+        assert fp2["current_kl"] == pytest.approx(fp1["candidate_kl"])

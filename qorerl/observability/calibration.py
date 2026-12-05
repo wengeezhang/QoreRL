@@ -197,6 +197,10 @@ def _candidate_record(row, *, metric="relative_l2"):
         "heldout_kl": None,
         "selected": selected,
     }
+    if "alpha" in row and row["alpha"] is not None:
+        if not _number(row["alpha"]) or row["alpha"] > 1:
+            raise ValueError("invalid candidate alpha")
+        record["alpha"] = float(row["alpha"])
     if not record["targets"]:
         raise ValueError("candidate record requires nonempty targets")
     for key in ("select_relative_l2", "select_kl", "heldout_relative_l2", "heldout_kl"):
@@ -257,6 +261,42 @@ def _local_shadow(value, current_heldout, current_kl=None):
     )
     if status == "proposed" and (not result["targets"] or heldout is None):
         raise ValueError("proposed local_shadow requires targets and heldout_relative_l2")
+    return result
+
+
+def _frozen_probe(value):
+    if not isinstance(value, dict):
+        raise ValueError("invalid frozen_probe object")
+    status = value.get("status")
+    digest = value.get("digest")
+    if (
+        status not in ("evaluated", "invalid_candidate", "insufficient_rows", "insufficient_signal")
+        or not isinstance(digest, str)
+        or not 0 < len(digest) <= 64
+    ):
+        raise ValueError("invalid frozen_probe metadata")
+    result = {"status": status, "digest": digest}
+    for key in ("rows", "sequences"):
+        item = value.get(key)
+        if not _number(item, integer=True):
+            raise ValueError(f"invalid frozen_probe {key}")
+        result[key] = item
+    for key in (
+        "uncalibrated_relative_l2",
+        "uncalibrated_kl",
+        "current_relative_l2",
+        "current_kl",
+        "candidate_relative_l2",
+        "candidate_kl",
+    ):
+        item = value.get(key)
+        if item is not None and not _number(item):
+            raise ValueError(f"invalid frozen_probe {key}")
+        result[key] = item
+    cur_kl, cand_kl = result["current_kl"], result["candidate_kl"]
+    result["kl_relative_improvement"] = (
+        (cur_kl - cand_kl) / cur_kl if cur_kl and cand_kl is not None else None
+    )
     return result
 
 
@@ -330,6 +370,16 @@ def _comparison(value):
         if max_single is not None and (not _number(max_single, integer=True) or max_single < 1):
             raise ValueError("invalid max_singleton_layers")
         result["max_singleton_layers"] = max_single
+    if "alpha_candidates" in value:
+        raw_alphas = value["alpha_candidates"]
+        if (
+            not isinstance(raw_alphas, list)
+            or not raw_alphas
+            or len(raw_alphas) > 32
+            or any(not _number(a) or a > 1 for a in raw_alphas)
+        ):
+            raise ValueError("invalid comparison alpha_candidates")
+        result["alpha_candidates"] = [float(a) for a in raw_alphas]
     if "select_rows" in value:
         if not _number(value["select_rows"], integer=True):
             raise ValueError("invalid comparison select_rows")
@@ -360,6 +410,8 @@ def _comparison(value):
         result["candidates"] = parsed_candidates
     if "local_shadow" in value and value["local_shadow"] is not None:
         result["local_shadow"] = _local_shadow(value["local_shadow"], current, cur_kl)
+    if "frozen_probe" in value and value["frozen_probe"] is not None:
+        result["frozen_probe"] = _frozen_probe(value["frozen_probe"])
 
     if result["status"] == "proposed":
         max_l2 = result.get("max_logits_relative_l2")

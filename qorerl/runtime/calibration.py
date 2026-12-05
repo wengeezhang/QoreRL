@@ -64,5 +64,9 @@ def read_payload(checkpoint, review):
     return payload
 
 
-def crosses_interval(before, after, interval):
-    return interval > 0 and before // interval < after // interval
+def crosses_interval(before, after, interval, *, first=None):
+    if interval <= 0:
+        return False
+    if first is not None and before < first <= after:
+        return True
+    return before // interval < after // interval
