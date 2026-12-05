@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "/opt/qorerl/envs/learner/bin/python",
+    "-m",
+    "qorerl.cli",
+    "train",
+    "--config",
+    "/workspace/suite-nvfp4/nvfp4_selective_sq.json",
+    "--out",
+    "/workspace/suite-nvfp4/03-nvfp4-selective-sq/run"
+  ],
+  "started_unix": 1796445149.6462107,
+  "seconds": 2217.6496679782867,
+  "returncode": 0
+}

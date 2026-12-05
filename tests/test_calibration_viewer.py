@@ -377,6 +377,19 @@ def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tm
         for ev in b200_8b_kl_report["calibration"]["evaluations"]
     )
 
+    # Native 2026-12-05 Qwen3-8B NVFP4 KL-gated + frozen-probe B200 evidence also loads cleanly.
+    b200_8b_nvfp4_run = (
+        Path(__file__).resolve().parents[1]
+        / "docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/evidence/03-nvfp4-selective-sq/run"
+    )
+    b200_8b_nvfp4_report = load_report(b200_8b_nvfp4_run)
+    assert not b200_8b_nvfp4_report["warnings"]
+    assert len(b200_8b_nvfp4_report["calibration"]["evaluations"]) == 5
+    assert all(
+        ev["comparison"]["frozen_probe"]["digest"] == "d3ea736bd9df5023"
+        for ev in b200_8b_nvfp4_report["calibration"]["evaluations"]
+    )
+
     # KL-gated selective comparison validates KL improvement (even if L2 rises) and rejects KL regressions.
     kl_event = json.loads(json.dumps(event))
     kl_event["comparison"].update(
