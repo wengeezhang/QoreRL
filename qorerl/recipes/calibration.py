@@ -46,6 +46,8 @@ class CalibrationConfig:
     evaluate_all_heldout: bool = False
     cache_prefix_activations: bool = True
     frozen_probe_max_rows: int = 0
+    include_all_fitted: bool = True
+    min_select_group_improve_fraction: float = 0.0
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -64,6 +66,14 @@ class CalibrationConfig:
             raise ValueError("evaluate_all_heldout must be boolean")
         if type(self.cache_prefix_activations) is not bool:
             raise ValueError("cache_prefix_activations must be boolean")
+        if type(self.include_all_fitted) is not bool:
+            raise ValueError("include_all_fitted must be boolean")
+        if (
+            type(self.min_select_group_improve_fraction) not in (int, float)
+            or not math.isfinite(self.min_select_group_improve_fraction)
+            or not 0 <= self.min_select_group_improve_fraction <= 1
+        ):
+            raise ValueError("min_select_group_improve_fraction must be a finite number in [0, 1]")
         if self.max_singleton_layers is not None and (
             type(self.max_singleton_layers) is not int or self.max_singleton_layers < 1
         ):
@@ -103,10 +113,20 @@ class CalibrationConfig:
                 raise ValueError("alpha_candidates requires model_logits evaluation")
             if self.frozen_probe_max_rows > 0:
                 raise ValueError("frozen_probe_max_rows requires model_logits evaluation")
+            if not self.include_all_fitted:
+                raise ValueError("include_all_fitted applies to selective model_logits evaluation")
+            if self.min_select_group_improve_fraction > 0:
+                raise ValueError(
+                    "min_select_group_improve_fraction requires selective model_logits evaluation"
+                )
         if self.factor_mode == "both" and self.candidate_strategy != "selective":
             raise ValueError("factor_mode='both' requires selective candidate_strategy")
         if self.alpha_candidates is not None and self.candidate_strategy != "selective":
             raise ValueError("alpha_candidates requires selective candidate_strategy")
+        if not self.include_all_fitted and self.candidate_strategy != "selective":
+            raise ValueError("include_all_fitted=False requires selective candidate_strategy")
+        if self.min_select_group_improve_fraction > 0 and self.candidate_strategy != "selective":
+            raise ValueError("min_select_group_improve_fraction requires selective candidate_strategy")
         if self.max_singleton_layers is not None and self.candidate_strategy != "selective":
             raise ValueError("max_singleton_layers requires selective candidate_strategy")
         if self.evaluate_all_heldout and self.candidate_strategy != "selective":

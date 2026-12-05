@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 MAX_BYTES = 16 * 1024 * 1024
-_TARGET = re.compile(r"model\.layers\.(\d+)\.mlp\.down_proj(?:\.weight)?$")
+_TARGET = re.compile(r"model\.layers\.(\d+)\.mlp\.(?:down_proj|gate_up_proj)(?:\.weight)?$")
 _EVENTS = {"evaluated", "awaiting_review", "applied", "rejected", "imported"}
 
 
@@ -201,6 +201,10 @@ def _candidate_record(row, *, metric="relative_l2"):
         if not _number(row["alpha"]) or row["alpha"] > 1:
             raise ValueError("invalid candidate alpha")
         record["alpha"] = float(row["alpha"])
+    if "select_group_improve_fraction" in row and row["select_group_improve_fraction"] is not None:
+        if not _number(row["select_group_improve_fraction"]) or row["select_group_improve_fraction"] > 1:
+            raise ValueError("invalid candidate select_group_improve_fraction")
+        record["select_group_improve_fraction"] = float(row["select_group_improve_fraction"])
     if not record["targets"]:
         raise ValueError("candidate record requires nonempty targets")
     for key in ("select_relative_l2", "select_kl", "heldout_relative_l2", "heldout_kl"):
@@ -380,6 +384,15 @@ def _comparison(value):
         ):
             raise ValueError("invalid comparison alpha_candidates")
         result["alpha_candidates"] = [float(a) for a in raw_alphas]
+    if "include_all_fitted" in value:
+        if type(value["include_all_fitted"]) is not bool:
+            raise ValueError("invalid comparison include_all_fitted")
+        result["include_all_fitted"] = value["include_all_fitted"]
+    if "min_select_group_improve_fraction" in value:
+        frac = value["min_select_group_improve_fraction"]
+        if not _number(frac) or frac > 1:
+            raise ValueError("invalid comparison min_select_group_improve_fraction")
+        result["min_select_group_improve_fraction"] = float(frac)
     if "select_rows" in value:
         if not _number(value["select_rows"], integer=True):
             raise ValueError("invalid comparison select_rows")
