@@ -232,6 +232,9 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
         if not resume:
             run_eval(first_step, completed_updates)
         pending_id = None
+        calibrations_run = 0
+        recent_abs_lr, recent_clip = [], []
+        baseline_abs_lr, baseline_clip = None, None
         step, metrics = first_step, None
         for step in range(first_step + 1, cfg.steps + 1):
             tick = time.perf_counter()
@@ -290,76 +293,151 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
                 },
             )
             applied = False
+            abs_lr_val = metrics.get("abs_log_ratio_mean")
+            if isinstance(abs_lr_val, (int, float)) and abs_lr_val >= 0:
+                recent_abs_lr.append(float(abs_lr_val))
+            clip_val = metrics.get("clip_fraction")
+            if isinstance(clip_val, (int, float)) and clip_val >= 0:
+                recent_clip.append(float(clip_val))
             if calibration and crosses_interval(
                 completed_updates,
                 metrics["optimizer_steps"],
                 calibration.refresh_every_optimizer_steps,
                 first=calibration.first_refresh_optimizer_steps,
             ):
-                evaluation_start = time.perf_counter()
-                preparation = ray.get(learner.prepare_candidate.remote(batch_ref), timeout=cfg.rpc_timeout)
-                candidate, evidence = preparation.candidate, preparation.evidence
-                evaluation_id = uuid.uuid4().hex
-                append_json(
-                    event_log,
-                    {
-                        "event": "evaluated",
-                        "evaluation_id": evaluation_id,
-                        "step": step,
-                        "policy": asdict(policy_version),
-                        "optimizer_steps": metrics["optimizer_steps"],
-                        "sample_policy": asdict(batch.policy_version),
-                        "evaluation_seconds": time.perf_counter() - evaluation_start,
-                        "evidence": evidence,
-                        **(
-                            {"comparison": preparation.comparison}
-                            if preparation.comparison is not None
-                            else {}
-                        ),
-                    },
+                cur_abs_lr = (
+                    sum(recent_abs_lr) / len(recent_abs_lr) if recent_abs_lr else None
                 )
-                if candidate is not None:
-                    review = prepare_review(
-                        policy_version,
-                        metrics["optimizer_steps"],
-                        candidate,
-                        evidence,
-                        comparison=preparation.comparison,
+                cur_clip = sum(recent_clip) / len(recent_clip) if recent_clip else None
+                recent_abs_lr.clear()
+                recent_clip.clear()
+                metric_ratio = calibration.drift_trigger_metric_ratio
+                kl_ratio = calibration.drift_trigger_kl_ratio
+                metric_spiked = False
+                if calibrations_run > 0 and metric_ratio is not None:
+                    abs_spiked = (
+                        baseline_abs_lr is not None
+                        and cur_abs_lr is not None
+                        and baseline_abs_lr > 0
+                        and cur_abs_lr >= baseline_abs_lr * metric_ratio
                     )
-                    review["evaluation_id"] = evaluation_id
-                    last_checkpoint = save_checkpoint(
-                        directory, learner, cfg, step, policy_version, review=review
+                    clip_spiked = (
+                        baseline_clip is not None
+                        and cur_clip is not None
+                        and baseline_clip > 0
+                        and cur_clip >= baseline_clip * metric_ratio
                     )
-                    candidate_id = review_id(review)
-                    if calibration.approval == "manual":
-                        pending_id = candidate_id
-                        append_json(
-                            event_log,
-                            {
-                                "event": "awaiting_review",
-                                "evaluation_id": evaluation_id,
-                                "policy": asdict(policy_version),
-                                "step": step,
-                                "candidate_id": pending_id,
-                                "checkpoint": last_checkpoint,
-                            },
+                    metric_spiked = abs_spiked or clip_spiked
+                skip_metric_only = (
+                    calibrations_run > 0
+                    and metric_ratio is not None
+                    and kl_ratio is None
+                    and not metric_spiked
+                )
+                if skip_metric_only:
+                    if cur_abs_lr is not None:
+                        baseline_abs_lr = (
+                            min(baseline_abs_lr, cur_abs_lr)
+                            if baseline_abs_lr is not None
+                            else cur_abs_lr
                         )
-                        break
-                    apply_started = time.perf_counter()
-                    policy_version = apply_and_publish(candidate)
-                    applied = True
+                    if cur_clip is not None:
+                        baseline_clip = (
+                            min(baseline_clip, cur_clip)
+                            if baseline_clip is not None
+                            else cur_clip
+                        )
+                else:
+                    evaluation_start = time.perf_counter()
+                    if metric_spiked:
+                        preparation = ray.get(
+                            learner.prepare_candidate.remote(batch_ref, force_refresh=True),
+                            timeout=cfg.rpc_timeout,
+                        )
+                    else:
+                        preparation = ray.get(
+                            learner.prepare_candidate.remote(batch_ref),
+                            timeout=cfg.rpc_timeout,
+                        )
+                    calibrations_run += 1
+                    skipped_by_kl = (
+                        isinstance(preparation.comparison, dict)
+                        and preparation.comparison.get("reason") == "drift_below_trigger_threshold"
+                    )
+                    if cur_abs_lr is not None:
+                        baseline_abs_lr = (
+                            min(baseline_abs_lr, cur_abs_lr)
+                            if skipped_by_kl and baseline_abs_lr is not None
+                            else cur_abs_lr
+                        )
+                    if cur_clip is not None:
+                        baseline_clip = (
+                            min(baseline_clip, cur_clip)
+                            if skipped_by_kl and baseline_clip is not None
+                            else cur_clip
+                        )
+                    candidate, evidence = preparation.candidate, preparation.evidence
+                    evaluation_id = uuid.uuid4().hex
                     append_json(
                         event_log,
                         {
-                            "event": "applied",
+                            "event": "evaluated",
                             "evaluation_id": evaluation_id,
-                            "apply_publish_seconds": time.perf_counter() - apply_started,
                             "step": step,
-                            "candidate_id": candidate_id,
                             "policy": asdict(policy_version),
-                            "source_checkpoint": last_checkpoint,
+                            "optimizer_steps": metrics["optimizer_steps"],
+                            "sample_policy": asdict(batch.policy_version),
+                            "evaluation_seconds": time.perf_counter() - evaluation_start,
+                            "evidence": evidence,
+                            **(
+                                {"comparison": preparation.comparison}
+                                if preparation.comparison is not None
+                                else {}
+                            ),
                         },
                     )
+                    if candidate is not None:
+                        review = prepare_review(
+                            policy_version,
+                            metrics["optimizer_steps"],
+                            candidate,
+                            evidence,
+                            comparison=preparation.comparison,
+                        )
+                        review["evaluation_id"] = evaluation_id
+                        last_checkpoint = save_checkpoint(
+                            directory, learner, cfg, step, policy_version, review=review
+                        )
+                        candidate_id = review_id(review)
+                        if calibration.approval == "manual":
+                            pending_id = candidate_id
+                            append_json(
+                                event_log,
+                                {
+                                    "event": "awaiting_review",
+                                    "evaluation_id": evaluation_id,
+                                    "policy": asdict(policy_version),
+                                    "step": step,
+                                    "candidate_id": pending_id,
+                                    "checkpoint": last_checkpoint,
+                                },
+                            )
+                            break
+                        apply_started = time.perf_counter()
+                        policy_version = apply_and_publish(candidate)
+                        applied = True
+                        append_json(
+                            event_log,
+                            {
+                                "event": "applied",
+                                "evaluation_id": evaluation_id,
+                                "apply_publish_seconds": time.perf_counter() - apply_started,
+                                "step": step,
+                                "candidate_id": candidate_id,
+                                "policy": asdict(policy_version),
+                                "source_checkpoint": last_checkpoint,
+                            },
+                        )
             completed_updates = metrics["optimizer_steps"]
             if eval_suite is not None and (step % cfg.eval_every == 0 or step == cfg.steps):
                 run_eval(step, completed_updates)

@@ -35,7 +35,9 @@ class RayLearnerWorker:
     def completed_updates(self):
         return self.engine.optimizer_steps
 
-    def prepare_candidate(self, batch):
+    def prepare_candidate(self, batch, *, force_refresh=False):
+        if force_refresh:
+            return self.engine.prepare_candidate(batch, force_refresh=True)
         return self.engine.prepare_candidate(batch)
 
     def apply_candidate(self, artifact, *, initial=False):

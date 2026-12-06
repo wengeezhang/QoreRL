@@ -226,7 +226,7 @@ class SingleRankGRPOLearner:
         return {name: torch.cat(parts) for name, parts in capture.rows.items()}
 
     @torch.no_grad()
-    def prepare_candidate(self, batch):
+    def prepare_candidate(self, batch, *, force_refresh=False):
         """Replay a bounded activation window and let the recipe evaluate a possible update."""
         from qorerl.recipes.calibration import outlier_report
 
@@ -259,7 +259,11 @@ class SingleRankGRPOLearner:
                 self, batch.trajectories, config.max_rows, frozen_probe=frozen_probe
             )
             return handler.prepare_model_candidate(
-                self.cfg, self.recipe_state, self.recipe_installation, replay
+                self.cfg,
+                self.recipe_state,
+                self.recipe_installation,
+                replay,
+                force_refresh=force_refresh,
             )
         samples = self._sample_calibration_inputs(batch.trajectories, config.max_rows)
         if not samples:
