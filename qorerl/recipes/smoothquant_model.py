@@ -16,12 +16,23 @@ from qorerl.recipes.smoothquant import (
 )
 from qorerl.recipes.state import smoothing_factor_digest
 
-_LAYER_RE = re.compile(r"model\.layers\.(\d+)\.mlp\.down_proj\.weight$")
+_LAYER_RE = re.compile(r"model\.layers\.(\d+)\.mlp\.(down_proj|gate_up_proj)\.weight$")
 
 
 def _layer_index(name):
     match = _LAYER_RE.fullmatch(name)
     return int(match[1]) if match else -1
+
+
+def _singleton_base_label(name, uses_full_mlp):
+    match = _LAYER_RE.fullmatch(name)
+    if match is None:
+        return f"only_L{_layer_index(name)}"
+    idx, proj = int(match[1]), match[2]
+    if not uses_full_mlp:
+        return f"only_L{idx}"
+    tag = "fc1" if proj == "gate_up_proj" else "down"
+    return f"only_L{idx}_{tag}"
 
 
 def _min_layer_index(targets):
@@ -38,8 +49,37 @@ def _candidate_label(base, mode, configured_mode, *, alpha=None, multi_alpha=Fal
     return label
 
 
-def _select_singleton_targets(ordered, mode_factors, mode_ev, current_factors, max_singleton_layers):
-    """Cap single-layer evaluations to the highest (outlier * log2-drift) layers when configured."""
+def _live_outlier_scores(live_samples, config, *, fit_indices=None):
+    """Compute per-target channel peak-to-mean outlier scores on live recipe fit rows."""
+    scores = {}
+    if not live_samples:
+        return scores
+    for name, x in live_samples.items():
+        if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[1] == 0:
+            continue
+        rows = x[: config.max_rows].detach()
+        fit = rows[fit_indices] if fit_indices is not None else rows[: len(rows) // 2]
+        if not len(fit) or not torch.isfinite(fit).all().item():
+            continue
+        maxima = fit.abs().amax(0).double()
+        peak = maxima.max().item()
+        if peak > 0:
+            score = peak / maxima.mean().item()
+            if math.isfinite(score):
+                scores[name] = float(score)
+    return scores
+
+
+def _select_singleton_targets(
+    ordered,
+    mode_factors,
+    mode_ev,
+    current_factors,
+    max_singleton_layers,
+    *,
+    live_outliers=None,
+):
+    """Cap single-layer evaluations to the highest (min(bf16, live) outlier * log2-drift) layers."""
     if max_singleton_layers is None or len(ordered) <= max_singleton_layers:
         return list(ordered)
     ev_by_target = {row["target"]: row for row in mode_ev}
@@ -52,6 +92,10 @@ def _select_singleton_targets(ordered, mode_factors, mode_ev, current_factors, m
         drift = torch.log2(factor.double() / cur.double()).abs().max().item()
         outlier = ev_by_target.get(name, {}).get("outlier_score")
         outlier_val = float(outlier) if outlier is not None and math.isfinite(outlier) else 1.0
+        if live_outliers is not None and name in live_outliers:
+            live_val = live_outliers[name]
+            if math.isfinite(live_val):
+                outlier_val = min(outlier_val, float(live_val))
         scored.append((outlier_val * drift, _layer_index(name), name))
     scored.sort(key=lambda item: (-item[0], item[1]))
     chosen = {name for _, _, name in scored[:max_singleton_layers]}
@@ -126,6 +170,47 @@ def _logits_kl(logits, reference):
     return kl
 
 
+def _per_group_select_scores(logits, reference, group_ids, *, use_kl):
+    """Compute per-prompt-group mean KL or relative L2 on select rows (0 extra forwards)."""
+    if not group_ids or len(group_ids) != logits.shape[0]:
+        return {}
+    buckets = {}
+    for idx, gid in enumerate(group_ids):
+        buckets.setdefault(gid, []).append(idx)
+    if len(buckets) < 2:
+        return {}
+    scores = {}
+    if use_kl:
+        ref_logp = torch.log_softmax(reference.double(), dim=-1)
+        cand_logp = torch.log_softmax(logits.double(), dim=-1)
+        per_row = (ref_logp.exp() * (ref_logp - cand_logp)).sum(dim=-1).clamp_min(0.0)
+        for gid, idxs in buckets.items():
+            val = per_row[idxs].mean().item()
+            if not math.isfinite(val):
+                raise NonfiniteLogits("Nonfinite per-group select KL divergence")
+            scores[gid] = val
+    else:
+        diff = logits.double() - reference.double()
+        ref_d = reference.double()
+        for gid, idxs in buckets.items():
+            ref_norm = torch.linalg.vector_norm(ref_d[idxs]).item()
+            if not math.isfinite(ref_norm) or ref_norm == 0:
+                continue
+            val = (torch.linalg.vector_norm(diff[idxs]) / ref_norm).item()
+            if not math.isfinite(val):
+                raise NonfiniteLogits("Nonfinite per-group select relative L2")
+            scores[gid] = val
+    return scores
+
+
+def _group_improve_fraction(cand_scores, base_scores):
+    shared = [gid for gid in base_scores if gid in cand_scores]
+    if not shared:
+        return None
+    improved = sum(1 for gid in shared if cand_scores[gid] < base_scores[gid])
+    return improved / len(shared)
+
+
 def _has_native_selective_replay(replay):
     cls_fn = getattr(type(replay), "run_splits", None)
     inst_fn = getattr(replay, "run_splits", None)
@@ -194,6 +279,8 @@ def _evaluate_local_shadow(
         alpha_candidates=None,
         first_refresh_optimizer_steps=None,
         frozen_probe_max_rows=0,
+        include_all_fitted=True,
+        min_select_group_improve_fraction=0.0,
         max_singleton_layers=None,
         evaluate_all_heldout=False,
         max_logits_relative_l2=None,
@@ -391,6 +478,10 @@ def prepare_candidate(cfg, state, installation, replay):
         comparison["max_singleton_layers"] = config.max_singleton_layers
     if config.alpha_candidates is not None:
         comparison["alpha_candidates"] = list(config.alpha_candidates)
+    if not config.include_all_fitted:
+        comparison["include_all_fitted"] = False
+    if config.min_select_group_improve_fraction > 0:
+        comparison["min_select_group_improve_fraction"] = float(config.min_select_group_improve_fraction)
     if use_select:
         comparison.update(
             select_rows=select_rows,
@@ -483,18 +574,6 @@ def prepare_candidate(cfg, state, installation, replay):
                 if primary_evidence is None or (mode == modes[0] and alpha_val == config.alpha):
                     primary_evidence = ev
                 mode_fits[(mode, alpha_val)] = (fitted, ev)
-                ordered_names = sorted(fitted, key=_layer_index)
-                singletons = _select_singleton_targets(
-                    ordered_names, fitted, ev, state.smoothing_factors, config.max_singleton_layers
-                )
-                mode_singletons[(mode, alpha_val)] = singletons
-                for name in singletons:
-                    idx = _layer_index(name)
-                    if idx >= 0:
-                        needed_prefix_layers.add(idx)
-                min_all = _min_layer_index(ordered_names)
-                if min_all is not None:
-                    needed_prefix_layers.add(min_all)
             evidence = primary_evidence or []
         del samples
 
@@ -504,13 +583,86 @@ def prepare_candidate(cfg, state, installation, replay):
                 if idx >= 0:
                     needed_prefix_layers.add(idx)
 
-        live_samples, cur_select, current = _run_replay(
-            replay,
-            collect_inputs=config.compare_local,
-            need_select=use_select,
-            need_heldout=True,
-            record_prefix_layers=sorted(needed_prefix_layers),
+        need_live_rank = use_select and config.max_singleton_layers is not None
+        need_live_inputs = config.compare_local or need_live_rank
+        can_split_capture = (
+            need_live_rank
+            and hasattr(replay, "run_selective")
+            and getattr(replay, "sequences", None) == getattr(replay, "_initial_sequences", None)
         )
+        if can_split_capture:
+            # Capture live recipe fit activations first (zero extra forwards) so Top-M singleton
+            # ranking uses min(bf16_outlier, live_outlier) before recording exact prefix caches.
+            live_samples, _, _ = _run_replay(
+                replay,
+                collect_inputs=True,
+                need_select=False,
+                need_heldout=False,
+            )
+            live_outliers = _live_outlier_scores(live_samples, config, fit_indices=fit_idx)
+            for mode, alpha_val in fit_specs:
+                fitted, ev = mode_fits[(mode, alpha_val)]
+                ordered_names = sorted(fitted, key=_layer_index)
+                singletons = _select_singleton_targets(
+                    ordered_names,
+                    fitted,
+                    ev,
+                    state.smoothing_factors,
+                    config.max_singleton_layers,
+                    live_outliers=live_outliers,
+                )
+                mode_singletons[(mode, alpha_val)] = singletons
+                for name in singletons:
+                    idx = _layer_index(name)
+                    if idx >= 0:
+                        needed_prefix_layers.add(idx)
+                min_all = _min_layer_index(ordered_names)
+                if min_all is not None:
+                    needed_prefix_layers.add(min_all)
+            _, cur_select, current = _run_replay(
+                replay,
+                collect_inputs=False,
+                need_select=use_select,
+                need_heldout=True,
+                record_prefix_layers=sorted(needed_prefix_layers),
+            )
+        else:
+            if use_select and not need_live_rank:
+                for mode, alpha_val in fit_specs:
+                    fitted, ev = mode_fits[(mode, alpha_val)]
+                    ordered_names = sorted(fitted, key=_layer_index)
+                    mode_singletons[(mode, alpha_val)] = list(ordered_names)
+                    for name in ordered_names:
+                        idx = _layer_index(name)
+                        if idx >= 0:
+                            needed_prefix_layers.add(idx)
+            elif use_select:
+                for mode, alpha_val in fit_specs:
+                    fitted, _ = mode_fits[(mode, alpha_val)]
+                    for name in fitted:
+                        idx = _layer_index(name)
+                        if idx >= 0:
+                            needed_prefix_layers.add(idx)
+            live_samples, cur_select, current = _run_replay(
+                replay,
+                collect_inputs=need_live_inputs,
+                need_select=use_select,
+                need_heldout=True,
+                record_prefix_layers=sorted(needed_prefix_layers),
+            )
+            if need_live_rank:
+                live_outliers = _live_outlier_scores(live_samples, config, fit_indices=fit_idx)
+                for mode, alpha_val in fit_specs:
+                    fitted, ev = mode_fits[(mode, alpha_val)]
+                    ordered_names = sorted(fitted, key=_layer_index)
+                    mode_singletons[(mode, alpha_val)] = _select_singleton_targets(
+                        ordered_names,
+                        fitted,
+                        ev,
+                        state.smoothing_factors,
+                        config.max_singleton_layers,
+                        live_outliers=live_outliers,
+                    )
         current_relative_l2 = _logits_relative_l2(current, reference, reference_norm)
         current_kl = _logits_kl(current, reference)
         comparison["current_relative_l2"] = current_relative_l2
@@ -520,6 +672,12 @@ def prepare_candidate(cfg, state, installation, replay):
             _logits_relative_l2(cur_select, ref_select, select_norm) if use_select else None
         )
         current_select_kl = _logits_kl(cur_select, ref_select) if use_select else None
+        select_group_ids = getattr(replay, "select_group_ids", None) if use_select else None
+        current_select_group_scores = (
+            _per_group_select_scores(cur_select, ref_select, select_group_ids, use_kl=use_kl)
+            if use_select and select_group_ids
+            else {}
+        )
         if use_select:
             comparison["select_current_relative_l2"] = current_select_l2
             comparison["select_current_kl"] = current_select_kl
@@ -687,20 +845,38 @@ def prepare_candidate(cfg, state, installation, replay):
                     )
                     sel_l2 = _logits_relative_l2(cand_select, ref_select, select_norm)
                     sel_kl = _logits_kl(cand_select, ref_select)
+                    grp_frac = (
+                        _group_improve_fraction(
+                            _per_group_select_scores(
+                                cand_select, ref_select, select_group_ids, use_kl=use_kl
+                            ),
+                            current_select_group_scores,
+                        )
+                        if current_select_group_scores
+                        else None
+                    )
                     if eval_all_heldout:
                         hold_l2 = _logits_relative_l2(cand_heldout, reference, reference_norm)
                         hold_kl = _logits_kl(cand_heldout, reference)
                     else:
                         hold_l2, hold_kl = None, None
-                    evaluated_by_digest[digest] = ("evaluated", sel_l2, sel_kl, hold_l2, hold_kl)
+                    evaluated_by_digest[digest] = (
+                        "evaluated",
+                        sel_l2,
+                        sel_kl,
+                        hold_l2,
+                        hold_kl,
+                        grp_frac,
+                    )
                 except NonfiniteLogits:
-                    evaluated_by_digest[digest] = ("invalid_candidate", None, None, None, None)
-            status_tag, sel_l2, sel_kl, hold_l2, hold_kl = evaluated_by_digest[digest]
+                    evaluated_by_digest[digest] = ("invalid_candidate", None, None, None, None, None)
+            status_tag, sel_l2, sel_kl, hold_l2, hold_kl, grp_frac = evaluated_by_digest[digest]
             record = {
                 "label": label,
                 "kind": kind,
                 "factor_mode": mode,
                 **({"alpha": alpha_val} if multi_alpha else {}),
+                **({"select_group_improve_fraction": grp_frac} if grp_frac is not None else {}),
                 "targets": sorted(subset_factors),
                 "status": status_tag,
                 "select_relative_l2": sel_l2,
@@ -714,17 +890,18 @@ def prepare_candidate(cfg, state, installation, replay):
             candidate_alphas[label] = alpha_val
             return record
 
+        uses_full_mlp = bool(getattr(state.spec, "uses_full_mlp", False))
         for mode, alpha_val in fit_specs:
             mode_factors, mode_ev = mode_fits[(mode, alpha_val)]
             if any(r["status"] == "invalid_candidate" for r in mode_ev) or not mode_factors:
                 continue
-            ordered = sorted(mode_factors, key=_layer_index)
+            ordered = sorted(mode_factors, key=lambda n: (_layer_index(n), n))
             singleton_targets = mode_singletons[(mode, alpha_val)]
             improving = []
             for name in singleton_targets:
                 rec = _score_candidate(
                     _candidate_label(
-                        f"only_L{_layer_index(name)}",
+                        _singleton_base_label(name, uses_full_mlp),
                         mode,
                         config.factor_mode,
                         alpha=alpha_val,
@@ -741,7 +918,9 @@ def prepare_candidate(cfg, state, installation, replay):
                     else rec["select_relative_l2"] < current_select_l2
                 ):
                     improving.append(name)
-            if 2 <= len(improving) < len(ordered):
+            if 2 <= len(improving) < len(ordered) or (
+                not config.include_all_fitted and len(improving) >= 2
+            ):
                 _score_candidate(
                     _candidate_label(
                         "positive_subset",
@@ -755,7 +934,7 @@ def prepare_candidate(cfg, state, installation, replay):
                     alpha_val,
                     {name: mode_factors[name] for name in improving},
                 )
-            if len(ordered) > 1:
+            if config.include_all_fitted and len(ordered) > 1:
                 _score_candidate(
                     _candidate_label(
                         "all_fitted",
@@ -781,12 +960,35 @@ def prepare_candidate(cfg, state, installation, replay):
 
         # Strict selection rule: rank exclusively on the configured select-split metric, never on held-out.
         select_key = "select_kl" if use_kl else "select_relative_l2"
-        winner = min(valid_records, key=lambda r: (r[select_key], len(r["targets"])))
-        comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
-        comparison["select_candidate_kl"] = winner["select_kl"]
-
         select_baseline = current_select_kl if use_kl else current_select_l2
-        if winner[select_key] >= select_baseline:
+        min_grp_frac = float(config.min_select_group_improve_fraction)
+        if min_grp_frac > 0 and current_select_group_scores:
+            consistent_records = [
+                r
+                for r in valid_records
+                if r[select_key] < select_baseline
+                and r.get("select_group_improve_fraction", 0.0) >= min_grp_frac
+            ]
+        else:
+            consistent_records = valid_records
+
+        if not consistent_records:
+            winner = min(valid_records, key=lambda r: (r[select_key], len(r["targets"])))
+            comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
+            comparison["select_candidate_kl"] = winner["select_kl"]
+            comparison.update(
+                status="no_gain",
+                reason="no_candidate_passed_select_group_consistency",
+                targets=[],
+            )
+        else:
+            winner = min(consistent_records, key=lambda r: (r[select_key], len(r["targets"])))
+            comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
+            comparison["select_candidate_kl"] = winner["select_kl"]
+
+        if comparison["reason"] == "no_candidate_passed_select_group_consistency":
+            pass
+        elif winner[select_key] >= select_baseline:
             comparison.update(
                 status="no_gain",
                 reason="no_candidate_improved_kl_on_select" if use_kl else "no_candidate_improved_on_select",

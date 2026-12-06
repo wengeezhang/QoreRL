@@ -14,9 +14,14 @@ import torch
 from torch.nn import functional as F
 
 from qorerl.recipes.calibration import activation_windows, outlier_report
-from qorerl.recipes.state import down_proj_name, smooth_input, smooth_weight, smoothing_factor_digest
+from qorerl.recipes.state import (
+    mlp_projection_name,
+    smooth_input,
+    smooth_weight,
+    smoothing_factor_digest,
+)
 
-_TARGET = re.compile(r"model\.layers\.(0|[1-9][0-9]*)\.mlp\.down_proj\.weight")
+_TARGET = re.compile(r"model\.layers\.(0|[1-9][0-9]*)\.mlp\.(?:down_proj|gate_up_proj)\.weight")
 
 
 def _check_names(names):
@@ -321,7 +326,9 @@ def apply_candidate(cfg, state, artifact, *, initial=False):
     if initial:
         initial_layers = recipe.layers if recipe.smoothquant_layers is None else recipe.smoothquant_layers
         if initial_layers is not None and smoothing_factors.keys() - {
-            down_proj_name(i) for i in initial_layers
+            mlp_projection_name(i, proj)
+            for i in initial_layers
+            for proj in recipe.target_projections
         }:
             raise ValueError("Startup artifact names a layer outside the initial SmoothQuant targets")
     apply_smoothquant_candidate(state, smoothing_factors)

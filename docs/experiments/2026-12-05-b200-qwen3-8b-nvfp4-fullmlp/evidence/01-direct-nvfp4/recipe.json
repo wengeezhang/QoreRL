@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "name": "nvfp4-mlp-v1",
+  "scope": "mlp",
+  "layers": null,
+  "hadamard_block_size": null,
+  "seed": 0,
+  "transform": null,
+  "quantization": "e2m1-e4m3-block16",
+  "identity": "nvfp4-mlp-v1:eadc14fb20be132a"
+}

@@ -17,6 +17,16 @@ def down_proj_name(index):
     return f"model.layers.{index}.mlp.down_proj.weight"
 
 
+def gate_up_proj_name(index):
+    return f"model.layers.{index}.mlp.gate_up_proj.weight"
+
+
+def mlp_projection_name(index, projection="down_proj"):
+    if projection not in ("down_proj", "gate_up_proj"):
+        raise ValueError(f"Unsupported MLP projection: {projection!r}")
+    return f"model.layers.{index}.mlp.{projection}.weight"
+
+
 def smoothing_factor_digest(smoothing_factors):
     """SHA-256 of sorted target names and their length-framed little-endian FP32 vectors."""
     if not isinstance(smoothing_factors, dict) or any(
@@ -98,8 +108,10 @@ class RecipeState:
             return self._smoothing_factors.keys()
         return self.targets.keys()
 
-    def add_target(self, index, weight, *, active=None):
-        name = down_proj_name(index)
+    def add_target(self, index, weight, *, projection="down_proj", active=None):
+        if projection not in self.spec.target_projections:
+            raise ValueError(f"Projection {projection!r} outside recipe scope {self.spec.target_projections}")
+        name = mlp_projection_name(index, projection)
         if name in self.targets:
             raise ValueError(f"Duplicate recipe target: {name}")
         if self.spec.layers is not None and index not in self.spec.layers:
@@ -117,7 +129,8 @@ class RecipeState:
         if self.spec.uses_hadamard:
             if weight.shape[1] % self.spec.hadamard_block_size:
                 raise ValueError(f"Hadamard block_size does not divide input channels: {name}")
-            self._signs[name] = make_signs(weight.shape[1], self.spec.seed + index)
+            seed_offset = 0 if projection == "down_proj" else 100003
+            self._signs[name] = make_signs(weight.shape[1], self.spec.seed + index + seed_offset)
             self._transforms[name] = PreparedHadamard(self._signs[name], self.spec.hadamard_block_size)
         if self.spec.uses_smoothquant and active:
             self._initial_smoothing_targets.add(name)
@@ -216,11 +229,26 @@ class RecipeState:
 
     def validate_weights(self, tensors):
         for name, shape in self.targets.items():
-            weight = tensors.get(name)
-            if not isinstance(weight, torch.Tensor) or tuple(weight.shape) != shape:
-                raise ValueError(f"Missing or incorrectly shaped canonical recipe weight: {name}")
-            if weight.dtype != torch.bfloat16:
-                raise ValueError(f"Canonical recipe weight must be BF16: {name}")
+            if name in tensors:
+                weight = tensors.get(name)
+                if not isinstance(weight, torch.Tensor) or tuple(weight.shape) != shape:
+                    raise ValueError(f"Missing or incorrectly shaped canonical recipe weight: {name}")
+                if weight.dtype != torch.bfloat16:
+                    raise ValueError(f"Canonical recipe weight must be BF16: {name}")
+                continue
+            if name.endswith(".mlp.gate_up_proj.weight") and shape[0] % 2 == 0:
+                prefix = name[: -len(".mlp.gate_up_proj.weight")]
+                half_shape = (shape[0] // 2, shape[1])
+                for split_name in (f"{prefix}.mlp.gate_proj.weight", f"{prefix}.mlp.up_proj.weight"):
+                    weight = tensors.get(split_name)
+                    if not isinstance(weight, torch.Tensor) or tuple(weight.shape) != half_shape:
+                        raise ValueError(
+                            f"Missing or incorrectly shaped canonical recipe weight: {split_name}"
+                        )
+                    if weight.dtype != torch.bfloat16:
+                        raise ValueError(f"Canonical recipe weight must be BF16: {split_name}")
+                continue
+            raise ValueError(f"Missing or incorrectly shaped canonical recipe weight: {name}")
 
     def report(self):
         report = {

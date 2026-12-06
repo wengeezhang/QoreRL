@@ -126,28 +126,39 @@ def prepare(args):
         },
     }
 
+    full_mlp = args.scope == "mlp_full_36"
+    target_layers = None if full_mlp else list(SCOPED_LAYERS)
+    initial_sq_layers = None if full_mlp else list(INITIAL_SQ_LAYERS)
     configs = {}
     for arm in ARMS:
         cfg = dict(shared)
         if arm == "direct_nvfp4":
-            cfg["recipe_id"] = "mlp-down-v1"
-            cfg["recipe_options"] = {"precision": "nvfp4", "layers": list(SCOPED_LAYERS)}
+            cfg["recipe_id"] = "mlp-v1" if full_mlp else "mlp-down-v1"
+            opts = {"precision": "nvfp4"}
+            if target_layers is not None:
+                opts["layers"] = target_layers
+            cfg["recipe_options"] = opts
         elif arm == "nvfp4_hadamard":
-            cfg["recipe_id"] = "hadamard-mlp-down-v1"
-            cfg["recipe_options"] = {
+            cfg["recipe_id"] = "hadamard-mlp-v1" if full_mlp else "hadamard-mlp-down-v1"
+            opts = {
                 "precision": "nvfp4",
-                "layers": list(SCOPED_LAYERS),
                 "block_size": args.hadamard_block_size,
                 "seed": args.seed,
             }
+            if target_layers is not None:
+                opts["layers"] = target_layers
+            cfg["recipe_options"] = opts
         elif arm == "nvfp4_selective_sq":
-            cfg["recipe_id"] = "smoothquant-mlp-down-v1"
-            cfg["recipe_options"] = {
+            cfg["recipe_id"] = "smoothquant-mlp-v1" if full_mlp else "smoothquant-mlp-down-v1"
+            opts = {
                 "precision": "nvfp4",
-                "layers": list(SCOPED_LAYERS),
-                "smoothquant_layers": list(INITIAL_SQ_LAYERS),
                 "allow_layer_expansion": True,
             }
+            if target_layers is not None:
+                opts["layers"] = target_layers
+            if initial_sq_layers is not None:
+                opts["smoothquant_layers"] = initial_sq_layers
+            cfg["recipe_options"] = opts
             cal_cfg = {
                 "refresh_every_optimizer_steps": args.calibration_every,
                 "first_refresh_optimizer_steps": args.first_calibration_step,
@@ -160,6 +171,8 @@ def prepare(args):
                 "factor_mode": "both",
                 "alpha": alpha_candidates[-1],
                 "alpha_candidates": alpha_candidates,
+                "include_all_fitted": args.allow_all_fitted,
+                "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
                 "compare_local": True,
                 "max_singleton_layers": args.max_singleton_layers,
                 "evaluate_all_heldout": False,
@@ -181,13 +194,16 @@ def prepare(args):
         {
             "schema": 1,
             "precision": "nvfp4",
+            "scope": args.scope,
             "model": MODEL,
             "model_revision": REVISION,
             "arms": list(ARMS),
-            "scoped_layers": list(SCOPED_LAYERS),
-            "initial_smoothquant_layers": list(INITIAL_SQ_LAYERS),
+            "scoped_layers": target_layers,
+            "initial_smoothquant_layers": initial_sq_layers,
             "hadamard_block_size": args.hadamard_block_size,
             "alpha_candidates": alpha_candidates,
+            "include_all_fitted": args.allow_all_fitted,
+            "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
             "first_calibration_step": args.first_calibration_step or None,
             "frozen_probe_rows": args.frozen_probe_rows,
             "steps": args.steps,
@@ -512,15 +528,18 @@ def main():
     prep.add_argument("--max-new-tokens", type=int, default=256)
     prep.add_argument("--max-model-len", type=int, default=512)
     prep.add_argument("--learning-rate", type=float, default=1e-6)
-    prep.add_argument("--gpu-memory-utilization", type=float, default=0.12)
+    prep.add_argument("--gpu-memory-utilization", type=float, default=0.13)
     prep.add_argument("--keep-pt-blobs", action="store_true")
     prep.add_argument("--eval-every", type=int, default=20)
     prep.add_argument("--calibration-every", type=int, default=10)
     prep.add_argument("--first-calibration-step", type=int, default=1)
+    prep.add_argument("--scope", choices=("mlp_full_36", "mlp_down_12"), default="mlp_full_36")
     prep.add_argument("--alpha-candidates", default="0.25,0.5")
+    prep.add_argument("--allow-all-fitted", action="store_true")
+    prep.add_argument("--min-select-group-improve-fraction", type=float, default=0.6)
     prep.add_argument("--frozen-probe-rows", type=int, default=64)
     prep.add_argument("--hadamard-block-size", type=int, default=128)
-    prep.add_argument("--max-rows", type=int, default=256)
+    prep.add_argument("--max-rows", type=int, default=1024)
     prep.add_argument("--max-singleton-layers", type=int, default=8)
 
     run = sub.add_parser("run")

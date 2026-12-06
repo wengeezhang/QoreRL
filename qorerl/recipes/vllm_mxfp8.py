@@ -10,6 +10,7 @@ The explicit FlashInfer CUTLASS GEMM and CuTe-DSL quantizer have no BF16 fallbac
 NVFP4 uses the learner's Transformer Engine packer and native forward GEMM.
 """
 
+import sys
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
@@ -27,6 +28,7 @@ class _MXFP8Backend:
     linear: Any
     unquantized: Any
     metadata: dict
+    column_linear: Any = None
 
     def make_kernel(self, shape, name):
         config = self.config(weight_shape=shape)
@@ -63,6 +65,7 @@ class _NVFP4Backend:
     linear: Any
     unquantized: Any
     metadata: dict
+    column_linear: Any = None
 
     @staticmethod
     def make_kernel(shape, name):
@@ -98,13 +101,20 @@ def _load_nvfp4_backend():
     vllm_version = _vllm_version()
     from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
 
+    vllm_linear = sys.modules["vllm.model_executor.layers.linear"]
+
     metadata = {
         **validate_native_nvfp4(),
         "backend": "vllm_transformer_engine_native_nvfp4",
         "vllm_version": vllm_version,
         "train_rollout_numerical_agreement": "unvalidated",
     }
-    return _NVFP4Backend(RowParallelLinear, UnquantizedLinearMethod, metadata)
+    return _NVFP4Backend(
+        RowParallelLinear,
+        UnquantizedLinearMethod,
+        metadata,
+        getattr(vllm_linear, "ColumnParallelLinear", None),
+    )
 
 
 def _load_mxfp8_backend():
@@ -126,6 +136,8 @@ def _load_mxfp8_backend():
         from vllm.model_executor.layers.linear import RowParallelLinear, UnquantizedLinearMethod
         from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize
         from vllm.utils.flashinfer import has_flashinfer_cutedsl
+
+        vllm_linear = sys.modules["vllm.model_executor.layers.linear"]
     except (ImportError, OSError) as exc:
         raise RuntimeError("The vLLM native MXFP8/FlashInfer CUDA extension could not be loaded") from exc
     supported, reason = FlashInferCutlassMxfp8LinearKernel.is_supported()
@@ -149,6 +161,7 @@ def _load_mxfp8_backend():
             "quantizer": "vllm.mxfp8_e4m3_quantize/flashinfer_cute_dsl",
             "train_rollout_numerical_agreement": "unvalidated",
         },
+        getattr(vllm_linear, "ColumnParallelLinear", None),
     )
 
 
@@ -284,16 +297,27 @@ def install(model, recipe):
     installation = VLLMRecipeInstallation(state, backend, [])
     modules = dict(model.named_modules())
     for index in selected:
-        runtime_name = f"model.layers.{index}.mlp.down_proj"
-        layer = modules.get(runtime_name)
-        if not isinstance(layer, backend.linear) or getattr(layer, "tp_size", None) != 1:
-            raise ValueError(f"Expected a single-rank vLLM RowParallelLinear: {runtime_name}")
-        if not isinstance(layer.quant_method, backend.unquantized):
-            raise ValueError(f"Expected a BF16 target; recipe installation is one-time: {runtime_name}")
-        _validate_weight(layer.weight, runtime_name)
-        name = state.add_target(index, layer.weight)
-        kernel = backend.make_kernel(tuple(layer.weight.shape), name)
-        installation.methods.append(_CachedLinearMethod(installation, name, runtime_name, layer, kernel))
+        for proj in recipe.target_projections:
+            runtime_name = f"model.layers.{index}.mlp.{proj}"
+            layer = modules.get(runtime_name)
+            expected_cls = backend.column_linear if proj == "gate_up_proj" else backend.linear
+            if (
+                expected_cls is None
+                or not isinstance(layer, expected_cls)
+                or getattr(layer, "tp_size", None) != 1
+            ):
+                role = "ColumnParallelLinear" if proj == "gate_up_proj" else "RowParallelLinear"
+                raise ValueError(f"Expected a single-rank vLLM {role}: {runtime_name}")
+            if not isinstance(layer.quant_method, backend.unquantized):
+                raise ValueError(
+                    f"Expected a BF16 target; recipe installation is one-time: {runtime_name}"
+                )
+            _validate_weight(layer.weight, runtime_name)
+            name = state.add_target(index, layer.weight, projection=proj)
+            kernel = backend.make_kernel(tuple(layer.weight.shape), name)
+            installation.methods.append(
+                _CachedLinearMethod(installation, name, runtime_name, layer, kernel)
+            )
     installation.refresh()
     # Attach only after every target has been validated and its cache built.
     for method in installation.methods:

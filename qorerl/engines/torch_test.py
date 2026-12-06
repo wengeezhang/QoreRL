@@ -8,7 +8,7 @@ from torch.nn import functional as F
 
 from qorerl.engines.base import validate_install
 from qorerl.engines.single_rank_learner import SingleRankGRPOLearner, cpu_tree
-from qorerl.recipes.state import RecipeState, down_proj_name
+from qorerl.recipes.state import RecipeState, down_proj_name, gate_up_proj_name
 from qorerl.training.contracts import Trajectory, WeightSnapshot
 
 
@@ -32,25 +32,39 @@ def _emulated_mxfp8_linear(x, weight):
 class TestProjection(nn.Module):
     """Known per-channel imbalance makes held-out selection measurable on the CPU fixture."""
 
-    def __init__(self, index):
+    def __init__(self, index, *, full_mlp=False):
         super().__init__()
+        self.full_mlp = full_mlp
+        if full_mlp:
+            self.gate_up_proj = nn.Linear(32, 64, bias=False, dtype=torch.bfloat16)
         self.down_proj = nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
         gain = torch.ones(32, dtype=torch.bfloat16)
         gain[index] = (65536, 2048, 1)[index]
         self.register_buffer("gain", gain, persistent=False)
         with torch.no_grad():
             self.down_proj.weight.div_(gain)
+            if full_mlp:
+                self.gate_up_proj.weight.div_(gain)
 
-    def forward(self, x, name, installation):
-        x = x.to(torch.bfloat16) * self.gain
+    def _run_proj(self, module, x, name, installation):
         if installation.calibrator is not None and name in installation.weights:
             installation.calibrator.capture(name, x)
         state = installation.state
         if installation.reference_mode or name not in state.targets:
-            return self.down_proj(x)
+            return module(x)
         return installation.linear(
-            state.transform_input(x, name), state.transform_weight(self.down_proj.weight, name)
+            state.transform_input(x, name), state.transform_weight(module.weight, name)
         )
+
+    def forward(self, x, index, installation):
+        if self.full_mlp:
+            x_fc1 = x.to(torch.bfloat16) * self.gain
+            fc1_out = self._run_proj(self.gate_up_proj, x_fc1, gate_up_proj_name(index), installation)
+            gate, up = fc1_out.chunk(2, dim=-1)
+            x_down = (F.silu(gate.float()) * up.float()).to(torch.bfloat16) * self.gain
+            return self._run_proj(self.down_proj, x_down, down_proj_name(index), installation)
+        x = x.to(torch.bfloat16) * self.gain
+        return self._run_proj(self.down_proj, x, down_proj_name(index), installation)
 
 
 class TestLM(nn.Module):
@@ -69,11 +83,12 @@ class TestLM(nn.Module):
             selected = recipe.select_layers(3)
             for index in range(3):
                 layer = nn.Module()
-                layer.mlp = TestProjection(index)
+                layer.mlp = TestProjection(index, full_mlp=recipe.uses_full_mlp)
                 self.model.layers.append(layer)
                 if index in selected:
-                    weight = layer.mlp.down_proj.weight
-                    weights[state.add_target(index, weight)] = weight
+                    for proj in recipe.target_projections:
+                        mod = layer.mlp.gate_up_proj if proj == "gate_up_proj" else layer.mlp.down_proj
+                        weights[state.add_target(index, mod.weight, projection=proj)] = mod.weight
             self.installation = SimpleNamespace(
                 state=state,
                 weights=weights,
@@ -90,7 +105,7 @@ class TestLM(nn.Module):
             x = cache["state"].clone()
             if self.installation is not None:
                 for index in range(start, len(self.model.layers)):
-                    mlp_out = self.model.layers[index].mlp(x, down_proj_name(index), self.installation)
+                    mlp_out = self.model.layers[index].mlp(x, index, self.installation)
                     x = x + mlp_out.float().tanh()
             return self.head(x)
         x = self.rnn(self.embedding(ids))[0]
@@ -100,7 +115,7 @@ class TestLM(nn.Module):
             for index, layer in enumerate(self.model.layers):
                 if store is not None and index in targets:
                     store[index] = x.detach().clone()
-                x = x + layer.mlp(x, down_proj_name(index), self.installation).float().tanh()
+                x = x + layer.mlp(x, index, self.installation).float().tanh()
         return self.head(x)
 
     def execution_report(self):

@@ -123,6 +123,7 @@ class CalibrationReplay:
         self.fit_rows = len(self.fit_indices)
         self.select_rows = len(self.select_indices)
         self.heldout_rows = len(self.heldout_indices)
+        self.select_group_ids = [row_meta[i][0] for i in self.select_indices]
         self.reference_execution = "cpu_fixture" if learner.cfg.is_cpu_test else "bf16"
         self._select_plan, self._heldout_plan = self._build_split_plans()
         self._prefix_caches = {"select": {}, "heldout": {}}

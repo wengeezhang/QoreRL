@@ -946,3 +946,191 @@ def test_multi_alpha_selective_search_and_frozen_probe_isolation():
         assert fp2["rows"] == fp1["rows"]
         assert fp2["uncalibrated_kl"] == pytest.approx(fp1["uncalibrated_kl"])
         assert fp2["current_kl"] == pytest.approx(fp1["candidate_kl"])
+
+
+def test_select_per_group_consistency_blocks_single_outlier_overfit_and_excludes_all_fitted(monkeypatch):
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    l0, l1 = down_proj_name(0), down_proj_name(1)
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1], "smoothquant_layers": [0, 1]},
+        logits_metric="kl",
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="continuous",
+        include_all_fitted=False,
+        min_select_group_improve_fraction=0.6,
+        min_relative_improvement=0.05,
+    )
+    # 12 prompt groups -> 4 groups in select, 3 in heldout, 5 in fit
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + (g % 5)), response_ids=(5, 6, 7, 8, 2))
+        for g in range(12)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 48)
+    distinct_sel_groups = list(dict.fromkeys(replay.select_group_ids))
+    assert len(distinct_sel_groups) >= 3
+
+    ref_row = torch.tensor([8.0, 2.0, -4.0, -4.0])
+    # Group 0 in select has a huge baseline KL outlier; all other select groups have tiny baseline KL.
+    bad_g0 = torch.tensor([2.0, 5.0, -3.0, -3.0])
+    mild_cur = torch.tensor([7.4, 2.2, -3.8, -3.8])
+    worse_norm = torch.tensor([6.5, 2.8, -3.5, -3.5])
+    good_g0 = torch.tensor([7.8, 2.05, -3.95, -3.95])
+    mid_g0 = torch.tensor([3.0, 4.5, -3.0, -3.0])
+    better_norm = torch.tensor([7.8, 2.05, -3.95, -3.95])
+
+    first_gid = distinct_sel_groups[0]
+    n_sel = len(replay.select_group_ids)
+    n_hold = replay.heldout_rows
+
+    def _build_sel(g0_vec, other_vec):
+        return torch.stack(
+            [g0_vec if gid == first_gid else other_vec for gid in replay.select_group_ids]
+        )
+
+    def fake_run_splits(*, reference=False, state=None, collect_inputs=False):
+        inputs = {}
+        if collect_inputs:
+            x = torch.ones((replay.total_rows, 32), dtype=torch.bfloat16)
+            x[:, 0] = 32.0
+            inputs = {l0: x.clone(), l1: x.clone()}
+        if reference:
+            return inputs, ref_row.repeat(n_sel, 1), ref_row.repeat(n_hold, 1)
+        changed0 = state is not None and not torch.all(state.smoothing_factors[l0] == 1)
+        changed1 = state is not None and not torch.all(state.smoothing_factors[l1] == 1)
+        if changed0 and not changed1:
+            # Candidate L0 fixes ONLY group 0 (lowest overall mean KL) but worsens all other groups!
+            return inputs, _build_sel(good_g0, worse_norm), worse_norm.repeat(n_hold, 1)
+        if changed1 and not changed0:
+            # Candidate L1 improves EVERY group consistently (higher mean KL than L0, but 100% groups).
+            return inputs, _build_sel(mid_g0, better_norm), better_norm.repeat(n_hold, 1)
+        if changed0 and changed1:
+            return inputs, _build_sel(bad_g0, worse_norm), worse_norm.repeat(n_hold, 1)
+        return inputs, _build_sel(bad_g0, mild_cur), mild_cur.repeat(n_hold, 1)
+
+    monkeypatch.setattr(replay, "run_splits", fake_run_splits)
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    comp = result.comparison
+    assert result.candidate is not None
+    assert comp["status"] == "proposed"
+    assert comp["include_all_fitted"] is False
+    assert comp["min_select_group_improve_fraction"] == pytest.approx(0.6)
+    # all_fitted must be excluded when include_all_fitted=False.
+    assert all(c["kind"] != "all_layers" for c in comp["candidates"])
+    # L0 had lower mean select_kl via 1 outlier group, but only improved 1/N groups -> filtered out!
+    by_label = {c["label"]: c for c in comp["candidates"]}
+    assert by_label["only_L0"]["select_kl"] < by_label["only_L1"]["select_kl"]
+    assert by_label["only_L0"]["select_group_improve_fraction"] < 0.5
+    assert by_label["only_L1"]["select_group_improve_fraction"] == pytest.approx(1.0)
+    assert comp["selected_candidate"] == "only_L1"
+    assert comp["targets"] == [l1]
+
+
+def test_full_mlp_recipe_supports_gate_up_and_down_proj_end_to_end():
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState, gate_up_proj_name
+
+    spec = resolve_recipe("nvfp4-smoothquant-mlp-v1", {"layers": [0, 1], "allow_layer_expansion": True})
+    assert spec.precision == "nvfp4" and spec.uses_full_mlp and spec.uses_smoothquant
+    assert spec.target_projections == ("gate_up_proj", "down_proj")
+    assert spec.to_dict()["scope"] == "mlp"
+
+    # validate_weights must accept split HF gate_proj + up_proj weights for fused gate_up_proj targets.
+    state = RecipeState(spec)
+    state.add_target(0, torch.zeros((64, 32), dtype=torch.bfloat16), projection="gate_up_proj")
+    state.add_target(0, torch.zeros((32, 32), dtype=torch.bfloat16), projection="down_proj")
+    state.validate_weights(
+        {
+            "model.layers.0.mlp.gate_proj.weight": torch.zeros((32, 32), dtype=torch.bfloat16),
+            "model.layers.0.mlp.up_proj.weight": torch.zeros((32, 32), dtype=torch.bfloat16),
+            "model.layers.0.mlp.down_proj.weight": torch.zeros((32, 32), dtype=torch.bfloat16),
+        }
+    )
+
+    # Full-MLP selective SmoothQuant calibration runs cleanly on CPU fixture with distinct fc1/down labels.
+    cfg = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        model="cpu-fixture",
+        recipe_id="mxfp8-smoothquant-mlp-v1",
+        group_size=8,
+        max_new_tokens=1,
+        recipe_options={"layers": [0, 1], "smoothquant_layers": [0, 1]},
+        recipe_calibration={
+            "evaluation_scope": "model_logits",
+            "logits_metric": "kl",
+            "sampling_strategy": "balanced",
+            "candidate_strategy": "selective",
+            "factor_mode": "continuous",
+            "include_all_fitted": False,
+        },
+    )
+    learner, rollout = make_learner_engine(cfg), make_rollout_engine(cfg)
+    assert gate_up_proj_name(0) in learner.recipe_state.targets
+    assert down_proj_name(0) in learner.recipe_state.targets
+    policy = rollout.install_weights(learner.export_weights())
+    prompts = CopyTask().batch(1, cfg.prompts_per_step, cfg.seed)
+    trajectories = rollout.generate(prompts, policy, cfg.seed + 1000003)
+    rewards = exact_match_rewards(prompts, trajectories)
+    batch = TrainingBatch(trajectories, rewards, compute_group_advantages(rewards, cfg.group_size), policy)
+    learner.update(batch)
+    result = learner.prepare_candidate(batch)
+    labels = [c["label"] for c in result.comparison["candidates"]]
+    assert any(lbl.endswith("_fc1") for lbl in labels)
+    assert any(lbl.endswith("_down") for lbl in labels)
+    assert all(c["kind"] != "all_layers" for c in result.comparison["candidates"])
+
+
+def test_singleton_ranking_demotes_bf16_phantom_spike_via_min_live_outlier(monkeypatch):
+    """Top-M singleton ranking uses min(outlier_bf16, outlier_live) while keeping clean BF16 factor fits."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1, 2], "smoothquant_layers": [0, 1, 2]},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="continuous",
+        max_singleton_layers=2,
+        include_all_fitted=False,
+        min_relative_improvement=0.01,
+    )
+    names = [down_proj_name(i) for i in (0, 1, 2)]
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+
+    # L2 has a massive BF16 phantom spike (2951x) with equal drift, while L0/L1 have real live outliers.
+    def fake_fit(*args, **kwargs):
+        factors = {
+            names[0]: torch.full((32,), 4.0),
+            names[1]: torch.full((32,), 4.0),
+            names[2]: torch.full((32,), 4.0),
+        }
+        ev = [
+            {"target": names[0], "status": "fitted", "outlier_score": 170.0, "action": "refresh"},
+            {"target": names[1], "status": "fitted", "outlier_score": 160.0, "action": "refresh"},
+            {"target": names[2], "status": "fitted", "outlier_score": 2951.0, "action": "refresh"},
+        ]
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit)
+    monkeypatch.setattr(
+        smoothquant_model,
+        "_live_outlier_scores",
+        lambda *_a, **_kw: {names[0]: 150.0, names[1]: 140.0, names[2]: 17.9},
+    )
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    labels = [c["label"] for c in result.comparison["candidates"]]
+    assert "only_L0" in labels and "only_L1" in labels
+    assert "only_L2" not in labels

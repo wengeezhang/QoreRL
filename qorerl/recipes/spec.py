@@ -9,7 +9,10 @@ BASELINES = {"bf16-baseline-v1", "fp32-test-v1"}
 MLP = "mlp-down-v1"
 HADAMARD = "hadamard-mlp-down-v1"
 SMOOTHQUANT = "smoothquant-mlp-down-v1"
-PRESETS = {MLP, HADAMARD, SMOOTHQUANT}
+FULL_MLP = "mlp-v1"
+FULL_HADAMARD = "hadamard-mlp-v1"
+FULL_SMOOTHQUANT = "smoothquant-mlp-v1"
+PRESETS = {MLP, HADAMARD, SMOOTHQUANT, FULL_MLP, FULL_HADAMARD, FULL_SMOOTHQUANT}
 FORMATS = {"mxfp8": "e4m3-e8m0-block32", "nvfp4": "e2m1-e4m3-block16"}
 MXFP8_MLP = f"mxfp8-{MLP}"
 MXFP8_HADAMARD = f"mxfp8-{HADAMARD}"
@@ -43,7 +46,17 @@ class RecipeSpec:
 
     @property
     def uses_smoothquant(self):
-        return self.name.endswith("-" + SMOOTHQUANT)
+        return self.name.endswith(("-" + SMOOTHQUANT, "-" + FULL_SMOOTHQUANT))
+
+    @property
+    def uses_full_mlp(self):
+        return self.name.endswith(("-" + FULL_MLP, "-" + FULL_HADAMARD, "-" + FULL_SMOOTHQUANT))
+
+    @property
+    def target_projections(self):
+        if not self.is_low_precision:
+            return ()
+        return ("gate_up_proj", "down_proj") if self.uses_full_mlp else ("down_proj",)
 
     @property
     def candidate_handler(self):
@@ -68,7 +81,9 @@ class RecipeSpec:
             # under the fixed low-precision scope. Legacy fixed recipes retain their identities.
             "schema": 2 if self.allow_layer_expansion or self.smoothquant_layers is not None else 1,
             "name": self.name,
-            "scope": "mlp.down_proj" if self.is_low_precision else "baseline",
+            "scope": (
+                "mlp" if self.uses_full_mlp else ("mlp.down_proj" if self.is_low_precision else "baseline")
+            ),
             "layers": list(self.layers) if self.layers is not None else None,
             "hadamard_block_size": self.hadamard_block_size,
             "seed": self.seed,
@@ -148,9 +163,9 @@ def resolve_recipe(name, options=None):
     if not isinstance(precision, str) or precision not in FORMATS:
         raise ValueError(f"Unsupported precision {precision!r}; choose from {sorted(FORMATS)}")
     allowed = {"layers", "precision"}
-    if preset == HADAMARD:
+    if preset in (HADAMARD, FULL_HADAMARD):
         allowed.update(("block_size", "seed"))
-    if preset == SMOOTHQUANT:
+    if preset in (SMOOTHQUANT, FULL_SMOOTHQUANT):
         allowed.update(("allow_layer_expansion", "smoothquant_layers"))
     if set(options) - allowed:
         raise ValueError(f"Unsupported options for {name}: {sorted(set(options) - allowed)}")
@@ -160,8 +175,9 @@ def resolve_recipe(name, options=None):
         raise ValueError("smoothquant_layers must be a subset of low-precision layers")
     if initial == layers:
         initial = None
-    block_size = options.get("block_size", 128) if preset == HADAMARD else None
-    if preset == HADAMARD and (
+    is_hadamard = preset in (HADAMARD, FULL_HADAMARD)
+    block_size = options.get("block_size", 128) if is_hadamard else None
+    if is_hadamard and (
         type(block_size) is not int or block_size < 2 or block_size & (block_size - 1)
     ):
         raise ValueError("Hadamard block_size must be a power of two >= 2")
