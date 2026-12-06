@@ -49,8 +49,37 @@ def _candidate_label(base, mode, configured_mode, *, alpha=None, multi_alpha=Fal
     return label
 
 
-def _select_singleton_targets(ordered, mode_factors, mode_ev, current_factors, max_singleton_layers):
-    """Cap single-layer evaluations to the highest (outlier * log2-drift) layers when configured."""
+def _live_outlier_scores(live_samples, config, *, fit_indices=None):
+    """Compute per-target channel peak-to-mean outlier scores on live recipe fit rows."""
+    scores = {}
+    if not live_samples:
+        return scores
+    for name, x in live_samples.items():
+        if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[1] == 0:
+            continue
+        rows = x[: config.max_rows].detach()
+        fit = rows[fit_indices] if fit_indices is not None else rows[: len(rows) // 2]
+        if not len(fit) or not torch.isfinite(fit).all().item():
+            continue
+        maxima = fit.abs().amax(0).double()
+        peak = maxima.max().item()
+        if peak > 0:
+            score = peak / maxima.mean().item()
+            if math.isfinite(score):
+                scores[name] = float(score)
+    return scores
+
+
+def _select_singleton_targets(
+    ordered,
+    mode_factors,
+    mode_ev,
+    current_factors,
+    max_singleton_layers,
+    *,
+    live_outliers=None,
+):
+    """Cap single-layer evaluations to the highest (min(bf16, live) outlier * log2-drift) layers."""
     if max_singleton_layers is None or len(ordered) <= max_singleton_layers:
         return list(ordered)
     ev_by_target = {row["target"]: row for row in mode_ev}
@@ -63,6 +92,10 @@ def _select_singleton_targets(ordered, mode_factors, mode_ev, current_factors, m
         drift = torch.log2(factor.double() / cur.double()).abs().max().item()
         outlier = ev_by_target.get(name, {}).get("outlier_score")
         outlier_val = float(outlier) if outlier is not None and math.isfinite(outlier) else 1.0
+        if live_outliers is not None and name in live_outliers:
+            live_val = live_outliers[name]
+            if math.isfinite(live_val):
+                outlier_val = min(outlier_val, float(live_val))
         scored.append((outlier_val * drift, _layer_index(name), name))
     scored.sort(key=lambda item: (-item[0], item[1]))
     chosen = {name for _, _, name in scored[:max_singleton_layers]}
@@ -541,18 +574,6 @@ def prepare_candidate(cfg, state, installation, replay):
                 if primary_evidence is None or (mode == modes[0] and alpha_val == config.alpha):
                     primary_evidence = ev
                 mode_fits[(mode, alpha_val)] = (fitted, ev)
-                ordered_names = sorted(fitted, key=_layer_index)
-                singletons = _select_singleton_targets(
-                    ordered_names, fitted, ev, state.smoothing_factors, config.max_singleton_layers
-                )
-                mode_singletons[(mode, alpha_val)] = singletons
-                for name in singletons:
-                    idx = _layer_index(name)
-                    if idx >= 0:
-                        needed_prefix_layers.add(idx)
-                min_all = _min_layer_index(ordered_names)
-                if min_all is not None:
-                    needed_prefix_layers.add(min_all)
             evidence = primary_evidence or []
         del samples
 
@@ -562,13 +583,86 @@ def prepare_candidate(cfg, state, installation, replay):
                 if idx >= 0:
                     needed_prefix_layers.add(idx)
 
-        live_samples, cur_select, current = _run_replay(
-            replay,
-            collect_inputs=config.compare_local,
-            need_select=use_select,
-            need_heldout=True,
-            record_prefix_layers=sorted(needed_prefix_layers),
+        need_live_rank = use_select and config.max_singleton_layers is not None
+        need_live_inputs = config.compare_local or need_live_rank
+        can_split_capture = (
+            need_live_rank
+            and hasattr(replay, "run_selective")
+            and getattr(replay, "sequences", None) == getattr(replay, "_initial_sequences", None)
         )
+        if can_split_capture:
+            # Capture live recipe fit activations first (zero extra forwards) so Top-M singleton
+            # ranking uses min(bf16_outlier, live_outlier) before recording exact prefix caches.
+            live_samples, _, _ = _run_replay(
+                replay,
+                collect_inputs=True,
+                need_select=False,
+                need_heldout=False,
+            )
+            live_outliers = _live_outlier_scores(live_samples, config, fit_indices=fit_idx)
+            for mode, alpha_val in fit_specs:
+                fitted, ev = mode_fits[(mode, alpha_val)]
+                ordered_names = sorted(fitted, key=_layer_index)
+                singletons = _select_singleton_targets(
+                    ordered_names,
+                    fitted,
+                    ev,
+                    state.smoothing_factors,
+                    config.max_singleton_layers,
+                    live_outliers=live_outliers,
+                )
+                mode_singletons[(mode, alpha_val)] = singletons
+                for name in singletons:
+                    idx = _layer_index(name)
+                    if idx >= 0:
+                        needed_prefix_layers.add(idx)
+                min_all = _min_layer_index(ordered_names)
+                if min_all is not None:
+                    needed_prefix_layers.add(min_all)
+            _, cur_select, current = _run_replay(
+                replay,
+                collect_inputs=False,
+                need_select=use_select,
+                need_heldout=True,
+                record_prefix_layers=sorted(needed_prefix_layers),
+            )
+        else:
+            if use_select and not need_live_rank:
+                for mode, alpha_val in fit_specs:
+                    fitted, ev = mode_fits[(mode, alpha_val)]
+                    ordered_names = sorted(fitted, key=_layer_index)
+                    mode_singletons[(mode, alpha_val)] = list(ordered_names)
+                    for name in ordered_names:
+                        idx = _layer_index(name)
+                        if idx >= 0:
+                            needed_prefix_layers.add(idx)
+            elif use_select:
+                for mode, alpha_val in fit_specs:
+                    fitted, _ = mode_fits[(mode, alpha_val)]
+                    for name in fitted:
+                        idx = _layer_index(name)
+                        if idx >= 0:
+                            needed_prefix_layers.add(idx)
+            live_samples, cur_select, current = _run_replay(
+                replay,
+                collect_inputs=need_live_inputs,
+                need_select=use_select,
+                need_heldout=True,
+                record_prefix_layers=sorted(needed_prefix_layers),
+            )
+            if need_live_rank:
+                live_outliers = _live_outlier_scores(live_samples, config, fit_indices=fit_idx)
+                for mode, alpha_val in fit_specs:
+                    fitted, ev = mode_fits[(mode, alpha_val)]
+                    ordered_names = sorted(fitted, key=_layer_index)
+                    mode_singletons[(mode, alpha_val)] = _select_singleton_targets(
+                        ordered_names,
+                        fitted,
+                        ev,
+                        state.smoothing_factors,
+                        config.max_singleton_layers,
+                        live_outliers=live_outliers,
+                    )
         current_relative_l2 = _logits_relative_l2(current, reference, reference_norm)
         current_kl = _logits_kl(current, reference)
         comparison["current_relative_l2"] = current_relative_l2

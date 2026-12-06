@@ -1084,3 +1084,53 @@ def test_full_mlp_recipe_supports_gate_up_and_down_proj_end_to_end():
     assert any(lbl.endswith("_fc1") for lbl in labels)
     assert any(lbl.endswith("_down") for lbl in labels)
     assert all(c["kind"] != "all_layers" for c in result.comparison["candidates"])
+
+
+def test_singleton_ranking_demotes_bf16_phantom_spike_via_min_live_outlier(monkeypatch):
+    """Top-M singleton ranking uses min(outlier_bf16, outlier_live) while keeping clean BF16 factor fits."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1, 2], "smoothquant_layers": [0, 1, 2]},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="continuous",
+        max_singleton_layers=2,
+        include_all_fitted=False,
+        min_relative_improvement=0.01,
+    )
+    names = [down_proj_name(i) for i in (0, 1, 2)]
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+
+    # L2 has a massive BF16 phantom spike (2951x) with equal drift, while L0/L1 have real live outliers.
+    def fake_fit(*args, **kwargs):
+        factors = {
+            names[0]: torch.full((32,), 4.0),
+            names[1]: torch.full((32,), 4.0),
+            names[2]: torch.full((32,), 4.0),
+        }
+        ev = [
+            {"target": names[0], "status": "fitted", "outlier_score": 170.0, "action": "refresh"},
+            {"target": names[1], "status": "fitted", "outlier_score": 160.0, "action": "refresh"},
+            {"target": names[2], "status": "fitted", "outlier_score": 2951.0, "action": "refresh"},
+        ]
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit)
+    monkeypatch.setattr(
+        smoothquant_model,
+        "_live_outlier_scores",
+        lambda *_a, **_kw: {names[0]: 150.0, names[1]: 140.0, names[2]: 17.9},
+    )
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    labels = [c["label"] for c in result.comparison["candidates"]]
+    assert "only_L0" in labels and "only_L1" in labels
+    assert "only_L2" not in labels
