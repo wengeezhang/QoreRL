@@ -313,8 +313,8 @@ def test_head_to_head_selective_and_local_shadow_report_validates_and_renders(tm
     assert window["comparison"]["local_shadow"]["status"] == "no_gain"
     html = _html(report, live=False)
     assert "Held-out full-model logits: local vs model candidates" in html
-    assert "Method &amp; candidate comparison on held-out model reference" in html
-    assert "Method / candidate (select rank)" in html
+    assert "Candidate comparison (select &amp; held-out splits)" in html
+    assert "Candidate (select rank)" in html
     assert "④ In selected candidate?" in html
     assert "Bundle gate outcome" in html
     assert "layers-window-badge" in html and "candidates-window-badge" in html
