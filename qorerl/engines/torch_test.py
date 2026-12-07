@@ -64,7 +64,8 @@ class TestProjection(nn.Module):
             x_down = (F.silu(gate.float()) * up.float()).to(torch.bfloat16) * self.gain
             return self._run_proj(self.down_proj, x_down, down_proj_name(index), installation)
         x = x.to(torch.bfloat16) * self.gain
-        return self._run_proj(self.down_proj, x, down_proj_name(index), installation)
+        down_name = index if isinstance(index, str) else down_proj_name(index)
+        return self._run_proj(self.down_proj, x, down_name, installation)
 
 
 class TestLM(nn.Module):

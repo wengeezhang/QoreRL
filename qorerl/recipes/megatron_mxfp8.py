@@ -68,12 +68,20 @@ def _validate_native_weight(weight):
 
 
 def install(model, recipe, num_layers):
-    from megatron.core.extensions.transformer_engine import (
-        TEColumnParallelLinear,
-        TELayerNormColumnParallelLinear,
-        TERowParallelLinear,
-    )
+    import sys
+
+    from megatron.core.extensions.transformer_engine import TERowParallelLinear
     from megatron.core.transformer.module import Float16Module
+
+    te_mod = sys.modules["megatron.core.extensions.transformer_engine"]
+    te_col_types = tuple(
+        cls
+        for cls in (
+            getattr(te_mod, "TELayerNormColumnParallelLinear", None),
+            getattr(te_mod, "TEColumnParallelLinear", None),
+        )
+        if cls is not None
+    )
 
     if not recipe.is_low_precision:
         raise ValueError("Expected a scoped low-precision recipe")
@@ -108,7 +116,7 @@ def install(model, recipe, num_layers):
         for projection in recipe.target_projections:
             if projection == "gate_up_proj":
                 module = mlp.linear_fc1
-                if not isinstance(module, (TELayerNormColumnParallelLinear, TEColumnParallelLinear)):
+                if not te_col_types or not isinstance(module, te_col_types):
                     raise ValueError(
                         "Full-MLP recipe requires MCore TEColumnParallelLinear or "
                         "TELayerNormColumnParallelLinear fc1"

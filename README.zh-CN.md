@@ -13,7 +13,7 @@ QoreRL 是一个以量化为核心的大模型强化学习框架，目前处于�
 
 首期聚焦可配置的精度 recipe、数值诊断和训练恢复。用户可以观测训练，在出现异常时保存可恢复的状态，根据证据选择如何调整，然后继续训练。根据训练反馈自动调整精度是长期研究目标。
 
-> **当前实现。** 基于 Ray 的同步 GRPO 支持在选定层执行低精度计算（默认 MXFP8，也可选 NVFP4）、固定 Hadamard 旋转和实验性的动态 SmoothQuant。用户可以先发现 outlier、直接校准已知层，或导入已有的平滑因子。训练可以携带观测证据暂停，等用户接受或拒绝具体变更后恢复。这些流程已通过本地测试。原生 GPU 执行、训练质量和成本仍待验证。
+> **当前实现。** 基于 Ray 的同步 GRPO 支持在 MLP 下投影（`*-mlp-down-v1`）或完整 MLP（`*-mlp-v1`：`gate_up_proj + down_proj`）上执行低精度计算（默认 `MXFP8`，支持原生 `NVFP4`）、固定 Hadamard 旋转和选择性 Policy-KL 动态 SmoothQuant（含固定输入集 KL 漂移探针、抗过拟合跨题组一致性过滤、`min(bf16, live)` 幽灵尖峰过滤、两阶段粗到细精搜与按需漂移触发）。支持人工暂停审核续训或自动审批发布。单卡 B200 单随机种子实测记录见下方；多种子与长思考链任务验收持续推进中。
 
 第一份 recipe 指南给出了可直接对照的 BF16、MXFP8、MXFP8 + Hadamard 三组配置，以及适用算子、已知开销和 GPU 验证步骤。这些实现目前处于实验阶段。[固定 Hadamard 使用指南](docs/recipes/mxfp8-hadamard.zh-CN.md)
 
@@ -24,7 +24,9 @@ Recipe Insights 逐层展示每种方案的开销和数值效果。启用探针�
 *此图使用合成数据演示界面；真实校准报告见下方链接。*
 
 **真实 GPU 记录：**
-- **最新阶段性成果（2026-12-04）：**[单卡 B200 `Qwen3-8B` 策略 KL 门控复测报告](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.zh-CN.md)（[最新 Policy-KL 选择性校准方案文档](docs/smoothquant-selective-calibration.zh-CN.md) · 免 GPU 直接打开的 [`04-selective-sq` KL 报告](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/report-selective-sq-kl.html)）将 `select` 排序与 `heldout` 门控统一升级为 `logits_metric="kl"` 并在单张 B200 上完成同机 60 批次复测（`seed=42`）：低 KL 窗口精确拦截 `2/4`（`+70.44%`、`+67.10%`），另外 `2/4` 窗口实现留出集策略 `KL` 大降 **`-32.37%`**（`only_L3:power_of_two`）与 **`-52.02%`**（5 层 `positive_subset:continuous`），而同期欧氏 `L2` 反而升高 `+3.74%` 与 `+31.78%`；同机 `Test-200` 贪婪得分 **`92.5%`（`185/200`，耗时 `47.6m`）** 对比 `direct_mxfp8` **`91.0%`（`182/200`，耗时 `45.5m`）**（单随机种子方向性结果，下一步验证 **`NVFP4`**）。
+- **最新阶段性成果（2026-12-05 v2 · 全 36 层完整 MLP `NVFP4`，`78.3%` Linear FLOPs）：**[单卡 B200 `Qwen3-8B` 全 36 层完整 MLP NVFP4 对照报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.zh-CN.md)（[English Report](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.md) · 免 GPU 直接打开的 [`03-nvfp4-selective-sq` 报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/report-nvfp4-selective-sq.html)）将原生 TE `2.18.0` `NVFP4` 扩容至全部 36 层 `gate_up_proj + down_proj`（72 目标，占 Transformer 线性 FLOPs **`78.3%`**，`seed=42`，60 步，`gpu_memory_utilization=0.13`），并叠加抗过拟合 Selective SmoothQuant（`max_rows=1024`、去除 `all_fitted`、跨题组一致性 `≥60%`）：扩容后均值 `|Δlog p|` 较 v1 放大 `3.4×–3.8×`（`0.0639 / 0.0704`）、Step 1 基线 KL 放大 `16×`（`0.0830`），`direct_nvfp4` 在 Step 20→40 停滞在 `72.5%`、终局 `86.0%`（`172/200`，后 20 步训练 Reward `74.4%`，Clip `1.123%`，耗时 `42.6m`）；`nvfp4_selective_sq` 在 Step 1 精准命中 `only_L2_down:power_of_two@a0.5`（留出 KL **`-62.7%`**），后续 5 窗零误放行，Step 40 冲至 **`87.0%`（`174/200`，`+14.5 pp`）**、终局 **`88.5%`（`177/200`，`+2.5 pp`）**（后 20 步训练 Reward **`85.3%`**、`+10.9 pp`，Clip 降至 `0.927%`，耗时 `56.4m`），固定输入集 KL 到 Step 47 / 59 仍较 `S=1` 保持 **`-26.7%` / `-22.5%`** 优势；同时抓出 `L16.down_proj` 在 BF16 下 `2951×` vs 真实 NVFP4 下 `17.9×` 的 SwiGLU“幽灵尖峰”，据此合入 `min(bf16, live)` 排序与 4 项校准提速改造（已过单测，下一步在长链数学任务上实测；单种子实验，Step 0 起点含 `+2.5 pp` 波动）。
+- **Scoped `NVFP4` 诊断实验（2026-12-05 v1 · 12 层 `down_proj`，`8.7%` Linear FLOPs）：**[单卡 B200 `Qwen3-8B` NVFP4 首版对照报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/README.zh-CN.md)（[English Report](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/README.md) · [`03-nvfp4-selective-sq` 报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/report-nvfp4-selective-sq.html)）实测 12 层 `down_proj` `NVFP4`（`direct_nvfp4` `92.0%` / `184/200`，`35.5m` vs `nvfp4_selective_sq` `89.0%` / `178/200`，`37.0m`，单种子）。64 行固定输入集 KL 探针准确定位出两大根因：12 层 `down_proj` 仅占 `8.7%` 线性 FLOPs（`91.3%` BF16 残差缓冲掩盖了 4-bit 压力），且 64-token `select` 切分导致无筛选 `all_fitted` 在 Step 41 劫持选拔（`select -85.3%` / `heldout +52.3%`），旧因子在固定输入集上退化至 `S=1` 的 `2.24×`——直接促成上述 v2 全面逆转。
+- **策略 KL 门控 `MXFP8` 复测（2026-12-04）：**[单卡 B200 `Qwen3-8B` 策略 KL 门控复测报告](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.zh-CN.md)（[最新 Policy-KL 选择性校准方案文档](docs/smoothquant-selective-calibration.zh-CN.md) · 免 GPU 直接打开的 [`04-selective-sq` KL 报告](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/report-selective-sq-kl.html)）将 `select` 排序与 `heldout` 门控统一升级为 `logits_metric="kl"` 并在单张 B200 上完成同机 60 批次复测（`seed=42`）：低 KL 窗口精确拦截 `2/4`（`+70.44%`、`+67.10%`），另外 `2/4` 窗口实现留出集策略 `KL` 大降 **`-32.37%`**（`only_L3:power_of_two`）与 **`-52.02%`**（5 层 `positive_subset:continuous`），而同期欧氏 `L2` 反而升高 `+3.74%` 与 `+31.78%`；同机 `Test-200` 贪婪得分 **`92.5%`（`185/200`，耗时 `47.6m`）** 对比 `direct_mxfp8` **`91.0%`（`182/200`，耗时 `45.5m`）**（单随机种子方向性结果）。
 - **前序四组 L2 门控对照（2026-12-03）：**[B200 原生四组对比：`Qwen3-8B` 真实 GSM8K 60 步训练与校准方案对照报告](docs/b200-qwen3-8b-4arms-report.zh-CN.md)（含免 GPU 直接打开的 [`04-selective-sq` 报告](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/report-selective-sq.html) 与 [`03-local-sq` 报告](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/report-local-sq.html)）在单张 B200 上完成 `bf16`（`183/200`）/ `direct_mxfp8`（`182/200`）/ `local_sq`（`180/200`）/ `selective_sq`（`181/200`）单种子 60 批次对照：选择性校准在 `Step 10` 单层 `only_L3:power_of_two` 实现 **`-16.71%`** 留出集整模型 logits L2 改善（单窗评估均耗 `6.19s`）并拦截后两轮未达留出门槛的候选；该单种子运行未观察到相对直接 MXFP8 的准确率提升，同时实测揭示了全词表 logits `Relative L2`（`-16.71%`）与策略分布 `KL`（`+95.2%`）的反向变动。
 - **机制验证里程碑（2026-12-02）：**[B200 原生验证：选择性整模型 SmoothQuant 校准与真 `local` 同台对照](docs/b200-selective-calibration-report.zh-CN.md)（含 [改版原理拆解](docs/smoothquant-selective-calibration.zh-CN.md)、[60+ 层超大模型四级加速架构](docs/large-model-calibration-scaling.zh-CN.md) 与免 GPU 直接打开的 [report.html](docs/experiments/2026-12-02-b200-selective-calibration/report.html)）在同等 B200 条件下修复单题采样偏置并引入选择性搜索后，分别实现 **`-4.96%`**（Step 5 双层 $2^k$ 子集）与 **`-12.94%`**（Step 9）留出集整模型 logits 误差改善，完整走通“审批 → 发布至 vLLM → 后续批次继续采样”闭环；跨引擎尾部 log-prob 诊断门槛仍待收敛。
 - **首轮对照基线（2026-11-29）：**[B200 上的首轮 SmoothQuant 校准](docs/experiments/2026-11-29-b200-calibration/README.zh-CN.md)记录了改版前固定全捆绑与前缀采样下三次候选均被拒绝的原始数据。
@@ -33,22 +35,23 @@ Recipe Insights 逐层展示每种方案的开销和数值效果。启用探针�
 
 ## Recipe 目录与路线图
 
-下表涵盖已实现、计划引入和研究中的量化方法、误差缓解技术和 RL 修正方法。状态描述的是 **QoreRL 的集成进度**。最近一次评估为 **2026-11-18**。
+下表涵盖已实现、计划引入和研究中的量化方法、误差缓解技术和 RL 修正方法。状态描述的是 **QoreRL 的集成进度**。最近一次评估为 **2026-12-07**。
 
 - **已实现，待 GPU 验证**。实现和本地测试已完成，仍需验证原生 GPU 执行、学习效果和性能。
-- **已通过 GPU 验证**。已在有记录的工作负载上验证原生执行和结果。目前尚无 recipe 达到此状态。
+- **已有单卡 B200 实测（单种子）**。已完成原生 B200 端到端执行与方向性对照归档；多种子与长链推理验收仍在进行。
+- **已通过 GPU 验证**。已在有记录的工作负载上完成多种子质量与成本验收。
 - **计划中**。已选定要实现的方法。
 - **研究中**。仍需评估是否值得集成。
 
-**当前重点**是在 GPU 上验证原生 recipe，对照同等条件下的基线，比较数值表现、奖励和总训练成本。
+**当前重点**是从轻载单种子 GSM8K 迈向更难、更长思考链的正式数学任务（如 `DAPO-Math-17k`），在统一基准上完成 `BF16`、`Direct NVFP4`、`NVFP4 Hadamard` 与提速版 `NVFP4 Selective SmoothQuant` 的端到端精度与速度闭环验证。
 
 | Recipe 或技术 | 状态 | 目标 | 适用范围与来源 |
 | --- | --- | --- | --- |
-| **BF16 对照** | 已实现，待 GPU 验证 | 为学习质量、数值表现和成本提供相同条件下的参照 | 单 rank、稠密 Qwen3、Megatron + vLLM。[配置与指南](docs/recipes/mxfp8-hadamard.zh-CN.md) |
-| **指定层使用 MXFP8 / NVFP4** | 已实现，待 GPU 验证 | 在训练与采样两端为选定的 MLP 下投影指定基础精度 | 默认 MXFP8。在兼容的环境中可通过 `recipe_options.precision` 选用 NVFP4，其余算子沿用 BF16。[MXFP8 指南](docs/recipes/mxfp8-hadamard.zh-CN.md) · [NVFP4 环境要求](docs/ray-grpo.zh-CN.md#原生-nvfp4-需要什么) |
-| **固定 Hadamard + MXFP8 / NVFP4** | 已实现，待 GPU 验证 | 用固定的随机分块旋转把激活离群值分散到多个通道，对权重施加配套变换 | 当前实现覆盖 MLP 下投影，QuaRot 原文还包含其他位置的变换。[使用指南](docs/recipes/mxfp8-hadamard.zh-CN.md) · [QuaRot](https://arxiv.org/abs/2404.00456) |
+| **BF16 对照** | 已有单卡 B200 实测（单种子） | 为学习质量、数值表现和成本提供相同条件下的参照 | 单 rank、稠密 Qwen3、Megatron + vLLM。[配置与指南](docs/recipes/mxfp8-hadamard.zh-CN.md) |
+| **指定层 / 全 MLP 使用 MXFP8 / NVFP4** | 已有单卡 B200 实测（单种子） | 在训练与采样两端为 MLP 下投影（`mlp-down-v1`）或全 36 层完整 MLP（`mlp-v1`：`gate_up_proj + down_proj`，`78.3%` 线性 FLOPs）指定基础精度 | 默认 MXFP8；可通过 `recipe_options.precision="nvfp4"` 选用原生 NVFP4。[全 36L NVFP4 报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.zh-CN.md) · [NVFP4 环境要求](docs/ray-grpo.zh-CN.md#原生-nvfp4-需要什么) |
+| **固定 Hadamard + MXFP8 / NVFP4** | 已实现，待 GPU 验证 | 用固定的随机分块旋转把激活离群值分散到多个通道，对权重施加配套变换 | 支持 MLP 下投影（`hadamard-mlp-down-v1`）与完整 MLP（`hadamard-mlp-v1`）。[使用指南](docs/recipes/mxfp8-hadamard.zh-CN.md) · [QuaRot](https://arxiv.org/abs/2404.00456) |
 | **可学习旋转与基于 Hadamard 的变换** | 计划中 | 通过学习选择更合适的旋转 | 标准 Hadamard 矩阵固定。[SpinQuant](https://arxiv.org/abs/2405.16406) 学习正交旋转，[HARP](https://arxiv.org/abs/2605.29843) 用 Hadamard 初始化结构化变换。两者从训练后量化迁移到 RL 都需要适配。 |
-| **动态 SmoothQuant** | 已实现，待 GPU 验证 | 在用户固定的低精度层范围内添加或刷新逐通道平滑因子，与该层当前方案配对比较 | 作用于选定的 MLP 下投影，支持周期校准、保存检查点后审核，以及导入外部平滑因子。[运行流程](docs/recipes/dynamic-smoothquant.zh-CN.md) · [SmoothQuant 原文](https://arxiv.org/abs/2211.10438) |
+| **动态 SmoothQuant（选择性 Policy-KL）** | 已有单卡 B200 实测（单种子） | 在低精度层范围内基于整模型 Policy-KL 门控、跨题组一致性过滤、`min(bf16, live)` 幽灵尖峰排重、两阶段精搜与按需漂移触发动态刷新平滑因子 | 支持 MLP 下投影（`smoothquant-mlp-down-v1`）与完整 MLP（`smoothquant-mlp-v1`）。[选择性校准设计](docs/smoothquant-selective-calibration.zh-CN.md) · [运行流程](docs/recipes/dynamic-smoothquant.zh-CN.md) · [SmoothQuant 原文](https://arxiv.org/abs/2211.10438) |
 | **Calibrated Clipping** | 计划中 | 校准 PPO 的裁剪边界，减少 FP8 概率比失真对有效更新的抑制 | 原文每 20 步对当前和旧策略各做一次 BF16 前向，结果用于校准裁剪边界。这两次前向不做梯度计算或参数更新。[威斯康星大学麦迪逊分校与字节 Seed 论文](https://arxiv.org/abs/2609.22870) |
 | **TRIAGE 训推偏差修正** | 研究中 | 结合优势值和训推 log-prob 差异为轨迹片段重新加权，限制可能放大偏差的更新 | 面向原生 NVFP4 W4A4 训练与采样，需保留行为策略的 log-prob 并接入 loss。修正后的真实梯度方向仍需检验。[TRIAGE](https://arxiv.org/abs/2610.07043) |
 | **FourSight 轨迹筛选** | 研究中 | 筛掉包含过多或连续出现低概率 token 的轨迹，概率由训练端评估 | FP4 RL 中的数据选择方法。需同时评估保留的数据量、采样成本及学习质量。[FourSight](https://arxiv.org/abs/2611.04887) |
@@ -144,7 +147,7 @@ QoreRL 希望让这些实验可复现、可控制，并逐步积累支持自动�
 
 ## 初始范围与路线图
 
-首个原生组合是 **Megatron Core / Transformer Engine + vLLM**，目标模型为单 rank 的稠密 Qwen3。原生默认 recipe 在选定的 MLP 下投影上直接使用 MXFP8。将 `recipe_id` 设为 `bf16-baseline-v1` 可运行 BF16 对照。要尝试实验性的 NVFP4，在 `mlp-down-v1`、`hadamard-mlp-down-v1` 或 `smoothquant-mlp-down-v1` 中将 `recipe_options.precision` 设为 `nvfp4`。MXFP8 已有 B200 原生执行记录，数值验收仍未完成；NVFP4 仍待原生 GPU 验证。原生 MoE、模型并行训练、**SGLang** 和更多模型属于后续工作。
+首个原生组合是 **Megatron Core / Transformer Engine + vLLM**，目标模型为单 rank 的稠密 Qwen3。原生默认 recipe 在选定的 MLP 下投影上直接使用 MXFP8；将 `recipe_id` 设为 `bf16-baseline-v1` 可运行 BF16 对照；将 `recipe_options.precision` 设为 `nvfp4` 可启用原生 NVFP4，支持局部下投影（`mlp-down-v1` / `hadamard-mlp-down-v1` / `smoothquant-mlp-down-v1`）与全 36 层完整 MLP（`mlp-v1` / `hadamard-mlp-v1` / `smoothquant-mlp-v1`，`78.3%` 线性 FLOPs）。MXFP8 与 NVFP4 均已有单卡 B200 `Qwen3-8B` GSM8K 单种子原生实测记录，下一步推进全 36L `Hadamard`、多种子与长链数学任务（`DAPO-Math-17k`）验证。原生 MoE、模型并行训练、**SGLang** 和更多模型属于后续工作。
 
 QoreRL 复用现有训练与推理基础设施，首期工程集中在精度配置、证据收集和跨引擎恢复，底层计算与分布式调度交给已有引擎。
 

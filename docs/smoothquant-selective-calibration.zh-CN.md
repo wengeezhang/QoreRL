@@ -2,7 +2,7 @@
 
 [English](smoothquant-selective-calibration.md) · **简体中文**
 
-编写日期：2026-12-02（2026-12-03 增补 8B 四组实验边界；2026-12-04 升级为 **Policy-KL 选拔与门控方案** 并增补同机复测与 `MXFP8` vs. `NVFP4` 设计演进）。本文梳理 QoreRL 动态 SmoothQuant 校准在 B200 原生实验暴露出的核心瓶颈、底层概念（`row` vs `sample`、`X_live` vs `X_bf16`、$2^k$ 无损尾数缩放），以及最新 `logits_metric="kl"` 选择性整模型方案的完整机制、代码映射与方法论边界。
+编写日期：2026-12-02（2026-12-03 增补 8B 四组实验边界；2026-12-04 升级为 **Policy-KL 选拔与门控方案**；2026-12-07 增补原生 B200 `NVFP4` v1/v2 全 36 层完整 MLP 实测、固定输入集 KL 探针、SwiGLU 幽灵尖峰 `min(bf16, live)` 排重与 4 项校准提速改造）。本文梳理 QoreRL 动态 SmoothQuant 校准在 B200 原生实验暴露出的核心瓶颈、底层概念（`row` vs `sample`、`X_live` vs `X_bf16`、$2^k$ 无损尾数缩放），以及最新 `logits_metric="kl"` 选择性整模型方案的完整机制、代码映射与方法论边界。
 
 ---
 
@@ -113,7 +113,15 @@ w_smooth = (w * S).to(torch.bfloat16)
 | `sampling_strategy` | **`"prefix"`** \| `"balanced"` | `"balanced"` 将 `max_rows` 预算按不同题目 `group_id` 水位均衡平分，且每题优先截取模型生成的 **response 区域**（保留完整题干前向以维持正确因果注意力，但仅将回答位置计入采样窗口），解决第 1 题题干独吞预算的问题。 |
 | `candidate_strategy` | **`"all"`** \| `"selective"` | `"selective"` 将数据按独立题组切成互不重叠的三段（`fit` 拟合集 / `select` 半决赛选拔集 / `heldout` 决赛验收集）；枚举各单层 `only_L*`、正向单层并集 `positive_subset` 与全层 `all_fitted`，**严格只在 `select` 上按 `logits_metric` 选出唯一冠军 `winner`，再送入锁定的 `heldout` 做一次性门控验收**，既救回单层有效候选，又杜绝在验收集上挑赢家。 |
 | `factor_mode` | **`"continuous"`** \| `"power_of_two"` \| `"both"` | 支持只用连续实数 `S`、只用无尾数舍入损耗的 $2^k$ `S`，或在 `"selective"` 下开启 `"both"` 让两类因子一并进入 `select` 池同场竞选。 |
-| `compare_local` | **`false`** \| `true` | **方案 B 影子对照（仅记录证据，不改变主训练决策）**：利用第 2 遍基线前向零额外整模型开销抓下的真实 `X_live`，运行原版 `local` 校准，并将 `local` 挑出的层组合放到同一个 `heldout` 整模型参考 `Z_bf16` 下测算真实得分，供 `inspect` 同屏对比。 |
+| `compare_local` | **`false`** \| `true` | **方案 B 影子对照（仅记录证据，不改变主训练决策）**：利用第 2 遍基线前向零额外整模型开销抓下的真实 `X_live`，运行原版 `local` 校准，并将 `local` 挑出的层组合放到同一个 `heldout` 整模型参考 `Z_bf16` 下测算真实得分。生产 B200 脚本默认关闭（`--compare-local` 按需开启）。 |
+| `alpha_candidates` | **`null`** \| `tuple[float, ...]` | 多 `alpha` 候选网格（如 `(0.25, 0.5)`），一并进入 `selective` 选拔池，让更温和的 4-bit 迁移指数与 `0.5` 同场竞争。 |
+| `first_refresh_optimizer_steps` | **`null`** \| `int ≥ 1` | 可选的早期首次校准触发步数（如第 `1` 次更新即触发首窗），之后再按 `refresh_every_optimizer_steps` 周期检查，第一时间捕获 Step 1 的 4-bit 瓶颈层。 |
+| `frozen_probe_max_rows` | **`0`** \| `int > 0` | 锁定一套跨全训练窗口不变的 `N` 行固定输入集探针（如 `64` 行），在不干预门控的前提下剥离“纯权重漂移（`S=1` KL）”与“平滑因子老化（`current` KL）”。 |
+| `include_all_fitted` | **`true`** \| `false` | 设为 `false` 时从 `select` 池移除无筛选全量捆绑的 `all_fitted` 候选，消除 NVFP4 v1 Step 41 中暴露的头号小样本过拟合源。 |
+| `min_select_group_improve_fraction` | **`0.0`** \| `float ∈ [0, 1]` | `select` 内部跨题组一致性过滤：要求胜出候选至少在该比例（如 `0.6`）的独立题组上同步改善，零额外前向拦截单题刷分候选。 |
+| `min_factor_log2_drift` | **`0.0`** \| `float ≥ 0` | 前置低变化剪枝：在 Top-M 排序前直接剔除 `max(\|log2(factor / current)\|)` 低于阈值（如 `0.25`，最大通道变动 `<19%`）的层；排序采用 `min(outlier_bf16, outlier_live) × log2-drift` 同步压掉 BF16 幽灵尖峰。 |
+| `two_stage_refine_top_layers` | **`null`** \| `int ≥ 1` | 两阶段粗到细精搜：第一阶段只用主规格（`power_of_two@alpha`）扫完 Top-M；第二阶段只对前 `K`（如 `2`）个胜出层展开其余 `factor_mode` / `alpha_candidates`，单层候选前向约砍掉 `3×`。 |
+| `drift_trigger_kl_ratio` / `drift_trigger_metric_ratio` | **`null`** \| `float ≥ 1.0` | 第 1 窗后的按需漂移触发器：在线零开销盯紧 `abs_log_ratio_mean` / `clip_fraction`（抬升 `≥ ratio` 如 `1.25` 强制刷新），否则先跑 `<1s` 的 64 行固定探针——若 `cur_kl < running_min_kl × ratio`（如 `1.15`）直接快跳整窗搜索。 |
 
 此外，当采用自动审批模式（`approval="auto"` 且 `save_learner_weights=false`，提交 `980edb8`）时，校准边界会跳过写入约 98 GB 的 `learner.pt` 审查权重（仅 `approval="manual"` 暂停续训时落盘），使 `Qwen3-8B` 60 步套件磁盘占用压至 `26 MB`、端到端耗时控制在 `Direct MXFP8` 的 `+2.1 分钟`（`+4.6%`）以内。
 
@@ -176,8 +184,8 @@ w_smooth = (w * S).to(torch.bfloat16)
 
 1. **顶部摘要卡**：同时展示 `heldout` 整模型 logits L2 变化与 **KL 变化**、`model_logits` 与 `local_shadow` 各自选中的层数及留出表现、`select` 胜出候选名称，以及按题切分的采样覆盖度（`prompt_groups`、各段 `prompt / response` 行数）。
 2. **左侧主对比柱状图**：在同一条 `heldout` 整模型参考基准虚线下，并排绘制 `Current`（灰）、`True local shadow`（琥珀色）、`★ Selected` 胜出模型候选（青色）与其余落选单层/全层候选（浅蓝灰）。
-3. **逐层三列统一对照表**：每一层同屏并列 `Action · BF16 outlier`、**`① True local error (X_live)`**、**`② Single-layer select logits`**、**`③ Single-layer held-out logits`** 与最终入选状态。
-4. **方法与候选计分板**：完整列出基线、真 `local` 影子提案及所有单层/组合候选在 `select` 与 `heldout` 上的 L2 和 KL 数值。
+3. **逐层离群值与单层 Logits 对照表（`Per-layer outliers & single-layer logits KL/L2 comparison`）**：显式区分投影名称（`L1 down` / `L1 fc1`），并列 `Action · BF16 outlier`、**`① Local layer error (X_live)`**、**`② Only-this-layer select KL/logits`**、**`③ Only-this-layer held-out KL/logits`** 与最终入选状态；存在 Top-M 剪枝层时默认仅展示实际参与评估的 Top-M 目标，并在表格上方提供 **`Show all N layers`** 一键展开/收起切换按钮。
+4. **候选方案横向对比表（`Candidate comparison (select & held-out splits)`）与跨段历史**：按 `Candidate (select rank)` 完整列出基线、可选 `local` 影子提案及所有单层/组合候选在 `select` 与 `heldout` 上的 L2/KL 得分，支持跨段点击回看。
 
 ### 4.3 本地 CPU 一键复现与查看命令
 
@@ -227,6 +235,9 @@ uv run qorerl inspect \
      - **低 KL 窗口精准拦截（Step 10、Step 40）**：`only_L34:continuous`（`heldout_kl +70.44%`）与 `only_L24:continuous`（`+67.10%`）均被门控拒之门外，消除了前一日 Step 10 误更新带来的早中期掉点（Step 20 `Test-200` 保持 `88.5%`，`177/200`）。
      - **中后期窗口斩获真实留出集 KL 大降（Step 21、Step 58）**：`only_L3:power_of_two` 将留出集 `KL` 压低 **`-32.37%`**（`0.001712 → 0.001158`），5 层 `positive_subset:continuous`（`[L3, L27, L30, L33, L34]`）将留出集 `KL` 压低 **`-52.02%`**（`0.001962 → 0.000941`）——**而这两次有效更新的欧氏 `heldout_l2` 反而升高了 `+3.74%` 和 `+31.78%`（旧版 L2 门控会将两者全部误杀）**。（注：跨窗口同时包含权重更新与当轮在线采样输入变化，未固定输入做纯权重漂移的单独因果拆解。）
      - **同机 `Test-200` 与耗时（单随机种子）**：同机 `direct_mxfp8` 在 4 个评测点复现了昨日得分（`46.0 → 88.5 → 92.0 → 91.0%`，`182/200`，耗时 `45.5m`），`KL` 门控 `selective_sq` 达 **`92.5%`（`185/200`）**，耗时 `47.6m`（仅 `+2.1m` 额外开销）。单随机种子 200 题上的 `185 vs. 182` 属于积极方向性证据而非跨种子统计证明；确定性结论是四窗口 `KL` 与 `L2` 的反向机制验证。
-5. **量化物理机制与下一阶段 `NVFP4`（`e2m1-e4m3-block16`）演进判断**：
-   - 在 `MXFP8`（`E4M3` + `block-32 E8M0`）下，块内非零动态跨度 `>256×`，离群通道仅影响同块 32 个邻居（`0.26%`），因此 `Direct MXFP8` 本身已接近 `BF16` 平台（`91.0%` vs. `91.5%`），`KL` 选择性校准主要作为低开销的在线漂移保险丝。
-   - 进入 **`NVFP4`**（`E2M1` + `block-16 E4M3` + 全局 `FP32`）后，非负码字骤缩至 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`（块内非零动态跨度仅 **`12×`**，低于块峰值 `1/24` 即直接归零）。面对 `Qwen3-8B` 实测 `38×～152×` 的通道尖峰，未校准 `NVFP4` 从 Step 0 起就会把同微块邻居压成 `0`，而盲目全层 SmoothQuant 又容易撑爆 4-bit 权重微块——因此**选择性子集 + 整网 `KL` 门控**（后续可按需补充更温和的 `alpha` 候选）将在 `NVFP4` RL 训练中成为直接决定收敛稳定性的核心武器。
+5. **原生 B200 `NVFP4`（`e2m1-e4m3-block16`）v1 → v2 实测演进、SwiGLU 幽灵尖峰与校准提速改造**：
+   - **量化物理差异**：在 `MXFP8`（`E4M3` + `block-32 E8M0`）下，块内非零动态跨度 `>256×`，`Direct MXFP8` 本身已接近 `BF16`（`91.0%` vs `91.5%`）。进入 **`NVFP4`**（`E2M1` + `block-16 E4M3` + 全局 `FP32`）后，非负码字骤缩至 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`（块内非零动态跨度仅 **`12×`**，低于块峰值 `1/24` 即直接归零）。
+   - **NVFP4 v1 诊断实验（[2026-12-05 v1 报告](experiments/2026-12-05-b200-qwen3-8b-nvfp4/README.zh-CN.md)，12 层 `down_proj` = `8.7%` 线性 FLOPs）**：`direct_nvfp4` 取得 `92.0%`（`184/200`，`35.5m`），`nvfp4_selective_sq` 为 `89.0%`（`178/200`，`37.0m`，单种子）。64 行固定输入集 KL 探针（`digest d3ea736bd9df5023`）定位出两大根因：① 12 层 `down_proj` 仅占 `8.7%` 线性 FLOPs，剩余 `91.3%` 纯 BF16 残差缓冲掩盖了 4-bit 误差；② 64-token 小 `select` 集让无筛选 12 层 `all_fitted` 在 Step 41 抢走第 1 名（`select -85.3%`、`heldout +52.3%`、`L2 +195%`），同时旧因子在固定输入集上退化至 `S=1` 的 `2.24×`。
+   - **NVFP4 v2 全 36 层完整 MLP 逆转（[2026-12-05 v2 报告](experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.zh-CN.md)、[离线 report.html](experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/report-nvfp4-selective-sq.html)，72 目标 = `78.3%` 线性 FLOPs）**：将 NVFP4 扩容至全部 36 层 `gate_up_proj + down_proj` 后，均值 `|Δlog p|` 较 v1 放大 `3.4×–3.8×`（`0.0639 / 0.0704`）、Step 1 基线 KL 放大 `16×`（`0.0830`），`direct_nvfp4` 在 Step 20→40 停滞在 `72.5%`、终局回落至 `86.0%`（`172/200`，后 20 步训练 Reward `74.4%`，Clip `1.123%`）；开启 `max_rows=1024`、`include_all_fitted=False` 与 `min_select_group_improve_fraction=0.6` 后，Step 1 精准命中 `only_L2_down:power_of_two@a0.5`（留出 KL **`-62.7%`**），后续 5 窗被跨题组一致性与留出门控零误放行拦截，`nvfp4_selective_sq` 在 Step 40 冲至 **`87.0%`（`+14.5 pp`）**、终局 **`88.5%`（`177/200`，`+2.5 pp`）**（后 20 步训练 Reward **`85.3%`**、`+10.9 pp`，Clip 降至 `0.927%`），且固定输入集 KL 到 Step 47 / 59 仍比 `S=1` 低 **`-26.7%` / `-22.5%`**（单种子方向性结果，Step 0 起点含 `+2.5 pp` 采样波动）。
+   - **SwiGLU 幽灵尖峰（`L16.down_proj`）与 `min(bf16, live)` 排重**：在完全相同的 512 行 `fit` 样本上，`L16.down_proj` 在 `full_model_bf16` 中飙到 `2,951×`（Step 1）和 `2,098×`（Step 10），但在真实 `NVFP4` 前向中全程仅 **`11–19×`**（上游 4-bit 量化打散了脆弱的 SwiGLU 共振，Step 20 后连 BF16 权重里也消失了）；强行平滑 `L16` 反而使 Step 10 KL 恶化 `+6%–+33%`，而 Policy-KL 门控绕开它选中了真实高离群层 `L2.down_proj`（BF16 `174×` / live `150×`）。现已合入“保留干净 BF16 激活拟合 `s` + Top-M 排序改用 `min(outlier_bf16, outlier_live) × log2-drift`”的无耦合方案。
+   - **4 项校准提速改造（已过单测，下一步在长链数学任务上实测 GPU 耗时）**：针对 72 目标 × 36 候选单窗 `110.0s`（`+32%` 总耗时）瓶颈，已在 [compare_8b_nvfp4.py](../scripts/b200/compare_8b_nvfp4.py) 中默认接入 `min_factor_log2_drift=0.25` + `Top-5`、`two_stage_refine_top_layers=2`（单层前向 `32 → 11`）、双哨兵按需漂移触发（`drift_trigger_kl_ratio=1.15` / `drift_trigger_metric_ratio=1.25`）以及生产默认 `compare_local=False`。下一轮正式 GPU 验证将从短链 GSM8K 迈向更难、更长 CoT 的数学任务（如 `DAPO-Math-17k`），同台比较 `BF16`、`Direct NVFP4`、`NVFP4 Hadamard` 与提速版 `NVFP4 Selective SmoothQuant`。
