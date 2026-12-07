@@ -1134,3 +1134,240 @@ def test_singleton_ranking_demotes_bf16_phantom_spike_via_min_live_outlier(monke
     labels = [c["label"] for c in result.comparison["candidates"]]
     assert "only_L0" in labels and "only_L1" in labels
     assert "only_L2" not in labels
+
+
+def test_min_factor_log2_drift_prunes_tiny_changes_and_short_circuits_empty(monkeypatch):
+    """min_factor_log2_drift drops layers with tiny scale change and returns clean no_gain if all pruned."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1, 2], "smoothquant_layers": [0, 1, 2]},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="continuous",
+        include_all_fitted=False,
+        min_factor_log2_drift=0.5,
+        min_relative_improvement=0.01,
+    )
+    names = [down_proj_name(i) for i in (0, 1, 2)]
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+
+    # Only L2 has log2-drift >= 0.5 (2.0 -> 1.0); L0 (1.1) and L1 (1.2) must be pruned.
+    def fake_fit_one(*args, **kwargs):
+        factors = {
+            names[0]: torch.full((32,), 1.1),
+            names[1]: torch.full((32,), 1.2),
+            names[2]: torch.full((32,), 2.0),
+        }
+        ev = [
+            {"target": n, "status": "fitted", "outlier_score": 50.0, "action": "refresh"}
+            for n in names
+        ]
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit_one)
+    res1 = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    assert [c["label"] for c in res1.comparison["candidates"]] == ["only_L2"]
+
+    # When ALL layers are below min_factor_log2_drift, return clean no_gain (not invalid_candidate).
+    def fake_fit_tiny(*args, **kwargs):
+        factors = {n: torch.full((32,), 1.05) for n in names}
+        ev = [
+            {"target": n, "status": "fitted", "outlier_score": 50.0, "action": "refresh"}
+            for n in names
+        ]
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit_tiny)
+    res2 = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    assert res2.candidate is None
+    assert res2.comparison["status"] == "no_gain"
+    assert res2.comparison["reason"] == "all_candidates_below_min_factor_drift"
+
+
+def test_two_stage_refine_top_layers_cuts_secondary_spec_evaluations(monkeypatch):
+    """Two-stage search sweeps all Top-M on primary power_of_two@alpha, then refines only Top-K layers."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1, 2], "smoothquant_layers": [0, 1, 2]},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="both",
+        alpha=0.5,
+        alpha_candidates=(0.25, 0.5),
+        max_singleton_layers=3,
+        two_stage_refine_top_layers=1,
+        include_all_fitted=False,
+        min_relative_improvement=0.01,
+    )
+    names = [down_proj_name(i) for i in (0, 1, 2)]
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+
+    def fake_fit(*args, power_of_two=False, alpha=None, **kwargs):
+        scale = 4.0 if power_of_two else 3.5
+        if alpha == 0.25:
+            scale -= 0.5
+        factors = {n: torch.full((32,), scale) for n in names}
+        ev = [
+            {"target": n, "status": "fitted", "outlier_score": 40.0, "action": "refresh"}
+            for n in names
+        ]
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit)
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    singles = [c for c in result.comparison["candidates"] if c["kind"] == "single_layer"]
+    # Primary spec power_of_two@0.5 sweeps all 3 singletons; 3 secondary specs refine 1 each (6 vs 12).
+    primary_singles = [c for c in singles if c["factor_mode"] == "power_of_two" and c["alpha"] == 0.5]
+    secondary_singles = [c for c in singles if not (c["factor_mode"] == "power_of_two" and c["alpha"] == 0.5)]
+    assert len(primary_singles) == 3
+    assert len(secondary_singles) == 3
+    winner_target = min(primary_singles, key=lambda c: c["select_kl"])["targets"][0]
+    assert all(c["targets"] == [winner_target] for c in secondary_singles)
+
+
+def test_drift_trigger_kl_ratio_fast_skips_calm_windows_and_fires_on_spike(monkeypatch, tmp_path):
+    """drift_trigger_kl_ratio runs Window 1, skips calm Window 2 (<1s), and triggers on Window 3 KL spike."""
+    from types import SimpleNamespace
+
+    from qorerl.engines.calibration_replay import build_frozen_probe_plan
+    from qorerl.observability.viewer import load_report
+    from qorerl.recipes import smoothquant_model
+
+    cfg, learner, _ = setup(
+        recipe_options={"layers": [0, 1], "smoothquant_layers": [0, 1]},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="continuous",
+        include_all_fitted=False,
+        frozen_probe_max_rows=8,
+        drift_trigger_kl_ratio=1.2,
+        min_relative_improvement=0.01,
+    )
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    probe_plan = build_frozen_probe_plan(trajectories, 8, strategy="balanced")
+    replay = CalibrationReplay(learner, trajectories, 16, frozen_probe=probe_plan)
+
+    # Window 1: no last_kl yet -> runs full calibration and seeds last_kl.
+    current_probe = {"kl": 0.10}
+
+    def fake_frozen_probe(state, r, selected_factors=None):
+        kl = current_probe["kl"]
+        cand_kl = kl * 0.75 if selected_factors is not None else None
+        return {
+            "rows": 8,
+            "sequences": 2,
+            "digest": probe_plan["digest"],
+            "status": "evaluated",
+            "uncalibrated_relative_l2": 0.2,
+            "uncalibrated_kl": kl,
+            "current_relative_l2": 0.2,
+            "current_kl": kl,
+            "candidate_relative_l2": 0.18 if cand_kl is not None else None,
+            "candidate_kl": cand_kl,
+            "kl_relative_improvement": 0.25 if cand_kl is not None else None,
+        }
+
+    replay_calls = {"count": 0}
+    real_run_replay = smoothquant_model._run_replay
+
+    def counting_run_replay(*args, **kwargs):
+        replay_calls["count"] += 1
+        return real_run_replay(*args, **kwargs)
+
+    monkeypatch.setattr(smoothquant_model, "_evaluate_frozen_probe", fake_frozen_probe)
+    monkeypatch.setattr(smoothquant_model, "_run_replay", counting_run_replay)
+
+    # Window 1: full run
+    res1 = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    assert res1.comparison["reason"] != "drift_below_trigger_threshold"
+    expected_w1_kl = 0.075 if res1.candidate is not None else 0.10
+    assert probe_plan["last_kl"] == pytest.approx(expected_w1_kl)
+    calls_after_w1 = replay_calls["count"]
+    assert calls_after_w1 > 0
+    probe_plan["last_kl"] = 0.10  # normalize baseline before testing W2 calm skip (0.08 < 0.12)
+
+    # Window 2: KL dropped 0.10 -> 0.08 -> fast-skipped with ZERO full replay calls!
+    current_probe["kl"] = 0.08
+    res2 = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    assert res2.candidate is None
+    assert res2.comparison["status"] == "no_gain"
+    assert res2.comparison["reason"] == "drift_below_trigger_threshold"
+    assert replay_calls["count"] == calls_after_w1
+    assert probe_plan["last_kl"] == 0.08  # updated downward to running minimum
+
+    # Verify the fast-skipped event validates cleanly with 0 warnings in viewer.load_report
+    run_dir = tmp_path / "drift_skip_run"
+    run_dir.mkdir()
+    import json
+    (run_dir / "calibration.jsonl").write_text(
+        json.dumps(
+            {
+                "event": "evaluated",
+                "evaluation_id": "eval_skip_1",
+                "step": 10,
+                "policy": {"weight_version": 10, "recipe_id": learner.recipe_state.spec.identity},
+                "optimizer_steps": 10,
+                "evaluation_seconds": 0.4,
+                "evidence": res2.evidence,
+                "comparison": res2.comparison,
+            }
+        )
+        + "\n"
+    )
+    report = load_report(run_dir)
+    assert not report["warnings"], f"Unexpected viewer warnings: {report['warnings']}"
+
+    # Window 3: KL spiked 0.08 -> 0.12 (+50% >= +20%) -> fires full calibration again!
+    current_probe["kl"] = 0.12
+    res3 = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    assert res3.comparison["reason"] != "drift_below_trigger_threshold"
+    assert replay_calls["count"] > calls_after_w1
+    expected_w3_kl = 0.09 if res3.candidate is not None else 0.12
+    assert probe_plan["last_kl"] == pytest.approx(expected_w3_kl)
+
+    # Validation checks for invalid drift / two-stage config fields
+    with pytest.raises(ValueError, match="min_factor_log2_drift"):
+        CalibrationConfig(evaluation_scope="local", min_factor_log2_drift=0.25)
+    with pytest.raises(ValueError, match="two_stage_refine_top_layers"):
+        CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="all",
+            two_stage_refine_top_layers=2,
+        )
+    with pytest.raises(ValueError, match="drift_trigger_kl_ratio"):
+        CalibrationConfig(
+            evaluation_scope="model_logits",
+            frozen_probe_max_rows=0,
+            drift_trigger_kl_ratio=1.15,
+        )
+    with pytest.raises(ValueError, match="drift_trigger_metric_ratio"):
+        CalibrationConfig(drift_trigger_metric_ratio=0.9)

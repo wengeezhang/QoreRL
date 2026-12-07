@@ -173,7 +173,19 @@ def prepare(args):
                 "alpha_candidates": alpha_candidates,
                 "include_all_fitted": args.allow_all_fitted,
                 "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
-                "compare_local": True,
+                "min_factor_log2_drift": args.min_factor_log2_drift,
+                "two_stage_refine_top_layers": (
+                    args.two_stage_refine_top_layers if args.two_stage_refine_top_layers > 0 else None
+                ),
+                "drift_trigger_kl_ratio": (
+                    args.drift_trigger_kl_ratio
+                    if args.drift_trigger_kl_ratio > 0 and args.frozen_probe_rows > 0
+                    else None
+                ),
+                "drift_trigger_metric_ratio": (
+                    args.drift_trigger_metric_ratio if args.drift_trigger_metric_ratio > 0 else None
+                ),
+                "compare_local": args.compare_local,
                 "max_singleton_layers": args.max_singleton_layers,
                 "evaluate_all_heldout": False,
                 "cache_prefix_activations": True,
@@ -204,6 +216,19 @@ def prepare(args):
             "alpha_candidates": alpha_candidates,
             "include_all_fitted": args.allow_all_fitted,
             "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
+            "min_factor_log2_drift": args.min_factor_log2_drift,
+            "two_stage_refine_top_layers": (
+                args.two_stage_refine_top_layers if args.two_stage_refine_top_layers > 0 else None
+            ),
+            "drift_trigger_kl_ratio": (
+                args.drift_trigger_kl_ratio
+                if args.drift_trigger_kl_ratio > 0 and args.frozen_probe_rows > 0
+                else None
+            ),
+            "drift_trigger_metric_ratio": (
+                args.drift_trigger_metric_ratio if args.drift_trigger_metric_ratio > 0 else None
+            ),
+            "compare_local": args.compare_local,
             "first_calibration_step": args.first_calibration_step or None,
             "frozen_probe_rows": args.frozen_probe_rows,
             "steps": args.steps,
@@ -537,10 +562,15 @@ def main():
     prep.add_argument("--alpha-candidates", default="0.25,0.5")
     prep.add_argument("--allow-all-fitted", action="store_true")
     prep.add_argument("--min-select-group-improve-fraction", type=float, default=0.6)
+    prep.add_argument("--min-factor-log2-drift", type=float, default=0.25)
+    prep.add_argument("--two-stage-refine-top-layers", type=int, default=2)
+    prep.add_argument("--drift-trigger-kl-ratio", type=float, default=1.15)
+    prep.add_argument("--drift-trigger-metric-ratio", type=float, default=1.25)
+    prep.add_argument("--compare-local", action="store_true")
     prep.add_argument("--frozen-probe-rows", type=int, default=64)
     prep.add_argument("--hadamard-block-size", type=int, default=128)
     prep.add_argument("--max-rows", type=int, default=1024)
-    prep.add_argument("--max-singleton-layers", type=int, default=8)
+    prep.add_argument("--max-singleton-layers", type=int, default=5)
 
     run = sub.add_parser("run")
     run.add_argument("--suite", required=True)

@@ -300,11 +300,11 @@ def prepare_candidate(cfg, state, installation, samples):
     return artifact, evidence
 
 
-def prepare_model_candidate(cfg, state, installation, replay):
+def prepare_model_candidate(cfg, state, installation, replay, *, force_refresh=False):
     """Fit from the canonical model and qualify the complete combination by logits."""
     from qorerl.recipes.smoothquant_model import prepare_candidate
 
-    return prepare_candidate(cfg, state, installation, replay)
+    return prepare_candidate(cfg, state, installation, replay, force_refresh=force_refresh)
 
 
 def apply_candidate(cfg, state, artifact, *, initial=False):

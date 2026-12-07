@@ -78,9 +78,11 @@ def _select_singleton_targets(
     max_singleton_layers,
     *,
     live_outliers=None,
+    min_factor_log2_drift=0.0,
 ):
-    """Cap single-layer evaluations to the highest (min(bf16, live) outlier * log2-drift) layers."""
-    if max_singleton_layers is None or len(ordered) <= max_singleton_layers:
+    """Prune low-drift layers and cap singletons to highest (min(bf16, live) outlier * log2-drift)."""
+    min_drift = float(min_factor_log2_drift or 0.0)
+    if max_singleton_layers is None and min_drift <= 0.0:
         return list(ordered)
     ev_by_target = {row["target"]: row for row in mode_ev}
     scored = []
@@ -90,6 +92,8 @@ def _select_singleton_targets(
         if cur is None:
             cur = torch.ones_like(factor)
         drift = torch.log2(factor.double() / cur.double()).abs().max().item()
+        if min_drift > 0.0 and drift < min_drift:
+            continue
         outlier = ev_by_target.get(name, {}).get("outlier_score")
         outlier_val = float(outlier) if outlier is not None and math.isfinite(outlier) else 1.0
         if live_outliers is not None and name in live_outliers:
@@ -98,8 +102,23 @@ def _select_singleton_targets(
                 outlier_val = min(outlier_val, float(live_val))
         scored.append((outlier_val * drift, _layer_index(name), name))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    chosen = {name for _, _, name in scored[:max_singleton_layers]}
+    if max_singleton_layers is not None:
+        scored = scored[:max_singleton_layers]
+    chosen = {name for _, _, name in scored}
     return [name for name in ordered if name in chosen]
+
+
+def _update_frozen_probe_baseline(replay, frozen_result, *, accepted=False):
+    """Persist the latest post-window frozen-probe KL on the replay probe plan for drift triggering."""
+    plan = getattr(replay, "frozen_probe", None)
+    if not isinstance(plan, dict) or not isinstance(frozen_result, dict):
+        return
+    if accepted and frozen_result.get("candidate_kl") is not None:
+        val = frozen_result["candidate_kl"]
+    else:
+        val = frozen_result.get("current_kl")
+    if isinstance(val, (int, float)) and math.isfinite(val) and val > 0:
+        plan["last_kl"] = float(val)
 
 
 def _fit_joint_factors(
@@ -281,6 +300,10 @@ def _evaluate_local_shadow(
         frozen_probe_max_rows=0,
         include_all_fitted=True,
         min_select_group_improve_fraction=0.0,
+        min_factor_log2_drift=0.0,
+        two_stage_refine_top_layers=None,
+        drift_trigger_kl_ratio=None,
+        drift_trigger_metric_ratio=None,
         max_singleton_layers=None,
         evaluate_all_heldout=False,
         max_logits_relative_l2=None,
@@ -445,7 +468,7 @@ def _evaluate_frozen_probe(state, replay, selected_factors=None):
 
 
 @torch.no_grad()
-def prepare_candidate(cfg, state, installation, replay):
+def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
     config = cfg.calibration
     use_select = config.candidate_strategy == "selective"
     use_kl = config.logits_metric == "kl"
@@ -482,6 +505,12 @@ def prepare_candidate(cfg, state, installation, replay):
         comparison["include_all_fitted"] = False
     if config.min_select_group_improve_fraction > 0:
         comparison["min_select_group_improve_fraction"] = float(config.min_select_group_improve_fraction)
+    if config.min_factor_log2_drift > 0:
+        comparison["min_factor_log2_drift"] = float(config.min_factor_log2_drift)
+    if config.two_stage_refine_top_layers is not None:
+        comparison["two_stage_refine_top_layers"] = config.two_stage_refine_top_layers
+    if config.drift_trigger_kl_ratio is not None:
+        comparison["drift_trigger_kl_ratio"] = float(config.drift_trigger_kl_ratio)
     if use_select:
         comparison.update(
             select_rows=select_rows,
@@ -501,6 +530,31 @@ def prepare_candidate(cfg, state, installation, replay):
     ):
         comparison["reason"] = "need_fitting_rows_heldout_rows_and_targets"
         return CandidatePreparation(None, [], comparison)
+
+    precomputed_frozen_probe = None
+    if (
+        config.drift_trigger_kl_ratio is not None
+        and not force_refresh
+        and isinstance(getattr(replay, "frozen_probe", None), dict)
+    ):
+        last_kl = replay.frozen_probe.get("last_kl")
+        if isinstance(last_kl, (int, float)) and math.isfinite(last_kl) and last_kl > 0:
+            probe = _evaluate_frozen_probe(state, replay)
+            if probe is not None:
+                precomputed_frozen_probe = probe
+                cur_probe_kl = probe.get("current_kl")
+                if (
+                    isinstance(cur_probe_kl, (int, float))
+                    and math.isfinite(cur_probe_kl)
+                    and cur_probe_kl < last_kl * config.drift_trigger_kl_ratio
+                ):
+                    replay.frozen_probe["last_kl"] = min(float(last_kl), float(cur_probe_kl))
+                    comparison.update(
+                        status="no_gain",
+                        reason="drift_below_trigger_threshold",
+                        frozen_probe=probe,
+                    )
+                    return CandidatePreparation(None, [], comparison)
 
     try:
         # All low-precision projections are bypassed, including those outside the
@@ -583,7 +637,9 @@ def prepare_candidate(cfg, state, installation, replay):
                 if idx >= 0:
                     needed_prefix_layers.add(idx)
 
-        need_live_rank = use_select and config.max_singleton_layers is not None
+        need_live_rank = use_select and (
+            config.max_singleton_layers is not None or config.min_factor_log2_drift > 0
+        )
         need_live_inputs = config.compare_local or need_live_rank
         can_split_capture = (
             need_live_rank
@@ -610,15 +666,17 @@ def prepare_candidate(cfg, state, installation, replay):
                     state.smoothing_factors,
                     config.max_singleton_layers,
                     live_outliers=live_outliers,
+                    min_factor_log2_drift=config.min_factor_log2_drift,
                 )
                 mode_singletons[(mode, alpha_val)] = singletons
                 for name in singletons:
                     idx = _layer_index(name)
                     if idx >= 0:
                         needed_prefix_layers.add(idx)
-                min_all = _min_layer_index(ordered_names)
-                if min_all is not None:
-                    needed_prefix_layers.add(min_all)
+                if config.include_all_fitted:
+                    min_all = _min_layer_index(ordered_names)
+                    if min_all is not None:
+                        needed_prefix_layers.add(min_all)
             _, cur_select, current = _run_replay(
                 replay,
                 collect_inputs=False,
@@ -662,6 +720,7 @@ def prepare_candidate(cfg, state, installation, replay):
                         state.smoothing_factors,
                         config.max_singleton_layers,
                         live_outliers=live_outliers,
+                        min_factor_log2_drift=config.min_factor_log2_drift,
                     )
         current_relative_l2 = _logits_relative_l2(current, reference, reference_norm)
         current_kl = _logits_kl(current, reference)
@@ -789,11 +848,16 @@ def prepare_candidate(cfg, state, installation, replay):
                             else comparison["reason"]
                         ),
                     )
-            frozen_result = _evaluate_frozen_probe(
-                state, replay, selected_factors=factors if accepted else None
+            frozen_result = (
+                precomputed_frozen_probe
+                if (precomputed_frozen_probe is not None and not accepted)
+                else _evaluate_frozen_probe(
+                    state, replay, selected_factors=factors if accepted else None
+                )
             )
             if frozen_result is not None:
                 comparison["frozen_probe"] = frozen_result
+                _update_frozen_probe_baseline(replay, frozen_result, accepted=accepted)
             artifact = (
                 make_smoothing_artifact(
                     factors,
@@ -818,9 +882,10 @@ def prepare_candidate(cfg, state, installation, replay):
             for row in evidence:
                 if row["status"] == "fitted":
                     row.update(status="model_rejected", reason=comparison["reason"])
-            frozen_result = _evaluate_frozen_probe(state, replay)
+            frozen_result = precomputed_frozen_probe or _evaluate_frozen_probe(state, replay)
             if frozen_result is not None:
                 comparison["frozen_probe"] = frozen_result
+                _update_frozen_probe_baseline(replay, frozen_result, accepted=False)
             return CandidatePreparation(None, evidence, comparison)
 
         evaluated_by_digest = {}
@@ -891,13 +956,40 @@ def prepare_candidate(cfg, state, installation, replay):
             return record
 
         uses_full_mlp = bool(getattr(state.spec, "uses_full_mlp", False))
-        for mode, alpha_val in fit_specs:
+        select_key = "select_kl" if use_kl else "select_relative_l2"
+        select_baseline = current_select_kl if use_kl else current_select_l2
+        two_stage = config.two_stage_refine_top_layers is not None and len(fit_specs) > 1
+        if two_stage:
+            primary_mode = "power_of_two" if "power_of_two" in modes else modes[0]
+            primary_alpha = config.alpha if config.alpha in alphas else alphas[0]
+            primary_spec = (primary_mode, primary_alpha)
+            ordered_specs = [primary_spec] + [spec for spec in fit_specs if spec != primary_spec]
+        else:
+            primary_spec = None
+            ordered_specs = list(fit_specs)
+
+        refine_targets = None
+        for mode, alpha_val in ordered_specs:
             mode_factors, mode_ev = mode_fits[(mode, alpha_val)]
             if any(r["status"] == "invalid_candidate" for r in mode_ev) or not mode_factors:
                 continue
             ordered = sorted(mode_factors, key=lambda n: (_layer_index(n), n))
-            singleton_targets = mode_singletons[(mode, alpha_val)]
+            if two_stage and (mode, alpha_val) != primary_spec:
+                if refine_targets:
+                    allowed = set(mode_singletons[(mode, alpha_val)])
+                    singleton_targets = [
+                        name
+                        for name in refine_targets
+                        if name in mode_factors and (not allowed or name in allowed)
+                    ]
+                else:
+                    singleton_targets = mode_singletons[(mode, alpha_val)][
+                        : config.two_stage_refine_top_layers
+                    ]
+            else:
+                singleton_targets = mode_singletons[(mode, alpha_val)]
             improving = []
+            stage1_scored = []
             for name in singleton_targets:
                 rec = _score_candidate(
                     _candidate_label(
@@ -912,12 +1004,15 @@ def prepare_candidate(cfg, state, installation, replay):
                     alpha_val,
                     {name: mode_factors[name]},
                 )
-                if rec["status"] == "evaluated" and (
-                    rec["select_kl"] < current_select_kl
-                    if use_kl
-                    else rec["select_relative_l2"] < current_select_l2
-                ):
-                    improving.append(name)
+                if rec["status"] == "evaluated":
+                    stage1_scored.append((rec[select_key], _layer_index(name), name))
+                    if rec[select_key] < select_baseline:
+                        improving.append(name)
+            if two_stage and (mode, alpha_val) == primary_spec and stage1_scored:
+                stage1_scored.sort(key=lambda item: (item[0], item[1]))
+                refine_targets = [
+                    name for _, _, name in stage1_scored[: config.two_stage_refine_top_layers]
+                ]
             if 2 <= len(improving) < len(ordered) or (
                 not config.include_all_fitted and len(improving) >= 2
             ):
@@ -950,6 +1045,21 @@ def prepare_candidate(cfg, state, installation, replay):
                 )
 
         comparison["candidates"] = candidate_records
+        if not candidate_records:
+            comparison.update(
+                status="no_gain",
+                reason="all_candidates_below_min_factor_drift",
+                targets=[],
+            )
+            for row in evidence:
+                if row["status"] == "fitted":
+                    row.update(status="model_rejected", reason=comparison["reason"])
+            frozen_result = precomputed_frozen_probe or _evaluate_frozen_probe(state, replay)
+            if frozen_result is not None:
+                comparison["frozen_probe"] = frozen_result
+                _update_frozen_probe_baseline(replay, frozen_result, accepted=False)
+            return CandidatePreparation(None, evidence, comparison)
+
         valid_records = [r for r in candidate_records if r["status"] == "evaluated"]
         if not valid_records:
             comparison.update(status="invalid_candidate", reason="Nonfinite full-model logits")
@@ -959,8 +1069,6 @@ def prepare_candidate(cfg, state, installation, replay):
             return CandidatePreparation(None, evidence, comparison)
 
         # Strict selection rule: rank exclusively on the configured select-split metric, never on held-out.
-        select_key = "select_kl" if use_kl else "select_relative_l2"
-        select_baseline = current_select_kl if use_kl else current_select_l2
         min_grp_frac = float(config.min_select_group_improve_fraction)
         if min_grp_frac > 0 and current_select_group_scores:
             consistent_records = [
@@ -1095,11 +1203,16 @@ def prepare_candidate(cfg, state, installation, replay):
             elif not accepted and row["status"] == "fitted":
                 row.update(status="model_rejected", reason=comparison["reason"])
 
-        frozen_result = _evaluate_frozen_probe(
-            state, replay, selected_factors=selected_factors if accepted else None
+        frozen_result = (
+            precomputed_frozen_probe
+            if (precomputed_frozen_probe is not None and not accepted)
+            else _evaluate_frozen_probe(
+                state, replay, selected_factors=selected_factors if accepted else None
+            )
         )
         if frozen_result is not None:
             comparison["frozen_probe"] = frozen_result
+            _update_frozen_probe_baseline(replay, frozen_result, accepted=accepted)
 
         artifact = (
             make_smoothing_artifact(

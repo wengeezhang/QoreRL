@@ -48,6 +48,10 @@ class CalibrationConfig:
     frozen_probe_max_rows: int = 0
     include_all_fitted: bool = True
     min_select_group_improve_fraction: float = 0.0
+    min_factor_log2_drift: float = 0.0
+    two_stage_refine_top_layers: int | None = None
+    drift_trigger_kl_ratio: float | None = None
+    drift_trigger_metric_ratio: float | None = None
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -78,6 +82,28 @@ class CalibrationConfig:
             type(self.max_singleton_layers) is not int or self.max_singleton_layers < 1
         ):
             raise ValueError("max_singleton_layers must be a positive integer or None")
+        if (
+            type(self.min_factor_log2_drift) not in (int, float)
+            or not math.isfinite(self.min_factor_log2_drift)
+            or self.min_factor_log2_drift < 0
+        ):
+            raise ValueError("min_factor_log2_drift must be a finite nonnegative number")
+        if self.two_stage_refine_top_layers is not None and (
+            type(self.two_stage_refine_top_layers) is not int or self.two_stage_refine_top_layers < 1
+        ):
+            raise ValueError("two_stage_refine_top_layers must be a positive integer or None")
+        if self.drift_trigger_kl_ratio is not None and (
+            type(self.drift_trigger_kl_ratio) not in (int, float)
+            or not math.isfinite(self.drift_trigger_kl_ratio)
+            or self.drift_trigger_kl_ratio < 1.0
+        ):
+            raise ValueError("drift_trigger_kl_ratio must be a finite number >= 1.0 or None")
+        if self.drift_trigger_metric_ratio is not None and (
+            type(self.drift_trigger_metric_ratio) not in (int, float)
+            or not math.isfinite(self.drift_trigger_metric_ratio)
+            or self.drift_trigger_metric_ratio < 1.0
+        ):
+            raise ValueError("drift_trigger_metric_ratio must be a finite number >= 1.0 or None")
         if type(self.frozen_probe_max_rows) is not int or self.frozen_probe_max_rows < 0:
             raise ValueError("frozen_probe_max_rows must be a nonnegative integer")
         if self.alpha_candidates is not None:
@@ -119,6 +145,14 @@ class CalibrationConfig:
                 raise ValueError(
                     "min_select_group_improve_fraction requires selective model_logits evaluation"
                 )
+            if self.min_factor_log2_drift > 0:
+                raise ValueError("min_factor_log2_drift requires selective model_logits evaluation")
+            if self.two_stage_refine_top_layers is not None:
+                raise ValueError("two_stage_refine_top_layers requires selective model_logits evaluation")
+            if self.drift_trigger_kl_ratio is not None:
+                raise ValueError("drift_trigger_kl_ratio requires model_logits evaluation")
+        if self.drift_trigger_kl_ratio is not None and self.frozen_probe_max_rows == 0:
+            raise ValueError("drift_trigger_kl_ratio requires frozen_probe_max_rows > 0")
         if self.factor_mode == "both" and self.candidate_strategy != "selective":
             raise ValueError("factor_mode='both' requires selective candidate_strategy")
         if self.alpha_candidates is not None and self.candidate_strategy != "selective":
@@ -127,6 +161,10 @@ class CalibrationConfig:
             raise ValueError("include_all_fitted=False requires selective candidate_strategy")
         if self.min_select_group_improve_fraction > 0 and self.candidate_strategy != "selective":
             raise ValueError("min_select_group_improve_fraction requires selective candidate_strategy")
+        if self.min_factor_log2_drift > 0 and self.candidate_strategy != "selective":
+            raise ValueError("min_factor_log2_drift requires selective candidate_strategy")
+        if self.two_stage_refine_top_layers is not None and self.candidate_strategy != "selective":
+            raise ValueError("two_stage_refine_top_layers requires selective candidate_strategy")
         if self.max_singleton_layers is not None and self.candidate_strategy != "selective":
             raise ValueError("max_singleton_layers requires selective candidate_strategy")
         if self.evaluate_all_heldout and self.candidate_strategy != "selective":
