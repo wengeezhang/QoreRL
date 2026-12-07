@@ -19,9 +19,9 @@ QoreRL 是一个以量化为核心的大模型强化学习框架，目前处于�
 
 Recipe Insights 逐层展示每种方案的开销和数值效果。启用探针后，它使用训练端同一组输入和权重比较 BF16、MXFP8、MXFP8 + Hadamard。用户可以在本地实时看结果，检查具体层，并导出报告或图表。[使用方法和测量范围](docs/recipe-insights.zh-CN.md)
 
-<img src="docs/assets/recipe-insights-demo.png" alt="Recipe Insights 界面预览，使用合成数据展示逐层算子耗时、输出误差、观测覆盖范围和样本来源。" width="1440">
+<img src="docs/assets/calibration-evidence-b200-nvfp4.png" alt="单卡 B200 Qwen3-8B 全 36 层完整 MLP NVFP4 真实校准证据报告（Step 1）：only_L2_down:power_of_two@a0.5 将留出集整模型策略 KL 降低 -62.7%，包含离群值图与带 Show all 开关的逐层 Top-8 对照表。" width="1440">
 
-*此图使用合成数据演示界面；真实校准报告见下方链接。*
+*单卡 B200 真实校准报告截图（`Qwen3-8B` 全 36 层完整 MLP `NVFP4`，Step 1：`only_L2_down:power_of_two@a0.5`，留出集策略 KL `-62.7%`）——点击打开免 GPU 可交互的 [离线 HTML 报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/report-nvfp4-selective-sq.html)。*
 
 **真实 GPU 记录：**
 - **最新阶段性成果（2026-12-05 v2 · 全 36 层完整 MLP `NVFP4`，`78.3%` Linear FLOPs）：**[单卡 B200 `Qwen3-8B` 全 36 层完整 MLP NVFP4 对照报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.zh-CN.md)（[English Report](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.md) · 免 GPU 直接打开的 [`03-nvfp4-selective-sq` 报告](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/report-nvfp4-selective-sq.html)）将原生 TE `2.18.0` `NVFP4` 扩容至全部 36 层 `gate_up_proj + down_proj`（72 目标，占 Transformer 线性 FLOPs **`78.3%`**，`seed=42`，60 步，`gpu_memory_utilization=0.13`），并叠加抗过拟合 Selective SmoothQuant（`max_rows=1024`、去除 `all_fitted`、跨题组一致性 `≥60%`）：扩容后均值 `|Δlog p|` 较 v1 放大 `3.4×–3.8×`（`0.0639 / 0.0704`）、Step 1 基线 KL 放大 `16×`（`0.0830`），`direct_nvfp4` 在 Step 20→40 停滞在 `72.5%`、终局 `86.0%`（`172/200`，后 20 步训练 Reward `74.4%`，Clip `1.123%`，耗时 `42.6m`）；`nvfp4_selective_sq` 在 Step 1 精准命中 `only_L2_down:power_of_two@a0.5`（留出 KL **`-62.7%`**），后续 5 窗零误放行，Step 40 冲至 **`87.0%`（`174/200`，`+14.5 pp`）**、终局 **`88.5%`（`177/200`，`+2.5 pp`）**（后 20 步训练 Reward **`85.3%`**、`+10.9 pp`，Clip 降至 `0.927%`，耗时 `56.4m`），固定输入集 KL 到 Step 47 / 59 仍较 `S=1` 保持 **`-26.7%` / `-22.5%`** 优势；同时抓出 `L16.down_proj` 在 BF16 下 `2951×` vs 真实 NVFP4 下 `17.9×` 的 SwiGLU“幽灵尖峰”，据此合入 `min(bf16, live)` 排序与 4 项校准提速改造（已过单测，下一步在长链数学任务上实测；单种子实验，Step 0 起点含 `+2.5 pp` 波动）。
