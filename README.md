@@ -6,127 +6,118 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/qorerl-overview-dark.svg">
-  <img src="docs/assets/qorerl-overview-light.svg" alt="QoreRL: composable low-precision RL recipes, white-box calibration evidence, and online Policy-KL drift guarding." width="1440">
+  <img src="docs/assets/qorerl-overview-light.svg" alt="QoreRL project vision: turn quantization and error-mitigation research into tested, composable recipes; observe, pause, adjust, and resume training; explore automatic precision adaptation as a long-term goal." width="1440">
 </picture>
 
-**QoreRL** (`v0.1.0`) is a quantization-native reinforcement learning and white-box calibration framework built on **Megatron-Core / Transformer Engine 2.18 + vLLM + Ray**.
+QoreRL is a quantization-native reinforcement learning framework being built to make low-precision methods easier to reproduce, compare, and use in practical RL training.
 
-Most post-training teams start RL (GRPO / PPO) from `BF16` or post-SFT `BF16` checkpoints without 4-bit QAT pretraining. Dropping directly into native Blackwell **`NVFP4`** (`e2m1-e4m3-block16`, `12×` per-block non-zero span) hits an immediate **Step 0 → Step 1 cold-start quantization cliff**. QoreRL resolves this without manual offline PTQ scripts:
+It organizes low-precision RL around three pillars: **tested, composable precision recipes** (`MXFP8`, `NVFP4`, rotations, scaling, and mismatch corrections), **numerical diagnostics with guided checkpoint recovery** (observe a run, preserve recoverable state when alerts trigger, review measured evidence, and adjust the recipe before resuming), and **long-term research toward automatic precision adaptation**.
 
-- **Zero-Prep Online Step-1 Auto-Calibration**: Calibrates directly on Step 1 on-policy rollout trajectories using **full-model Policy-KL**, dual-manifold `min(bf16, live)` phantom-spike filtering, per-group consistency checks, and locked held-out gating — hot-syncing Megatron and vLLM in memory.
-- **Sparse Zero-Operator-Tax Execution**: Pinpoints the `1 / 72` true bottleneck projection (e.g., `L2.mlp.down_proj`) instead of blindly transforming every layer, leaving **`71 / 72` projections as 100% unmodified native `NVFP4` GEMMs**.
-- **`<2s` Silent Drift Sentinel & White-Box Receipts**: Guards the remainder of training via zero-cost online `|Δlog p|` / `clip_fraction` sentinels and a 64-row Frozen-Input KL probe (`~1.9s` fast-skip when calm; auto-wakes only on real drift), while exporting standalone interactive HTML calibration reports (`qorerl inspect` / `qorerl report`).
+> **Current implementation (`v0.1.0`).** Synchronous GRPO on Ray (**Megatron-Core / Transformer Engine 2.18 + vLLM**) supports scoped low-precision execution (`MXFP8` by default, native `NVFP4` selectable) on either MLP down projections (`*-mlp-down-v1`) or full Transformer MLPs (`*-mlp-v1`: `gate_up_proj + down_proj`, `78.3%` linear FLOPs), fixed block Hadamard rotations, and selective Policy-KL dynamic SmoothQuant (with Frozen-Input drift probing, anti-overfitting group consistency, `min(bf16, live)` phantom-spike filtering, two-stage refinement, and `<2s` drift-triggered refresh). Users can pause with measured evidence and resume after review, or run auto-approved calibration. Single-seed native B200 evidence is archived below; multi-seed, long-CoT, and additional RL-mismatch recipes remain ongoing.
 
----
+The [first recipe guide](docs/recipes/mxfp8-hadamard.md) includes matched BF16 / MXFP8 / MXFP8 + Hadamard configurations, execution scope, known costs, and the GPU validation procedure.
 
-## Native B200 Benchmark: Full-36L MLP `NVFP4` (`78.3%` Linear FLOPs)
+Recipe Insights makes each recipe's costs and numerical effects visible, layer by layer. Opt-in probes compare BF16, MXFP8, and MXFP8 + Hadamard on the same sampled learner inputs and weights, and Calibration Evidence audits every SmoothQuant proposal on held-out and frozen token splits. View the accumulating evidence locally (`qorerl inspect`) or export a standalone HTML report (`qorerl report`). [Usage and measurement scope](docs/recipe-insights.md).
 
-Matched 60-step GSM8K GRPO runs on **`Qwen/Qwen3-8B`** (`seed=42`, `8 prompts × 4 rollouts`, greedy `Test-200` evaluation every 20 steps) with native TE `2.18.0` `NVFP4` enabled across **all 36 full MLP blocks** (`gate_up_proj + down_proj` = **72 linear targets**, `78.3%` of Transformer linear FLOPs). Full details: [**2026-12-07 v3 Route B Study**](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/README.md) ([简体中文](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/README.zh-CN.md) · [Interactive HTML Report](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/report-nvfp4-selective-sq.html)).
+<img src="docs/assets/calibration-evidence-b200-nvfp4.png" alt="Real native B200 Calibration Evidence report from the Qwen3-8B full-36L MLP NVFP4 run (Step 1): -62.7% held-out full-model policy KL reduction from only_L2_down:power_of_two@a0.5, outlier chart, and per-layer Top-8 breakdown with Show All toggle." width="1440">
 
-| Recipe Arm (72 `NVFP4` Targets) | `Test-200` (`Step 0 → 20 → 40 → 60`) | `Test-200` Final | Train Reward (`First 20 → Last 20`) | Mean `\|Δlog p\|` | Mean Clip % | Calib Applied / Windows (Time) | Same-Pod Wall Time |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `Direct NVFP4` (`mlp-v1`, [v2 baseline](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.md)) | `65.0% → 72.5% → 72.5% → 86.0%` | `86.0%` (172/200) | `67.0% → 74.4%` | `0.06386` | `1.123%` | `0 / 0` | — *(Host A: `42.6m`)* |
-| `Full-36L Fixed Hadamard` (`hadamard-mlp-v1`, `block-128`) | `63.0% → 73.0% → 82.5% → 86.5%` | `86.5%` (173/200) | `73.0% → 83.1%` | `0.08499` | `1.464%` | `0 / 0` | `91.4m` *(Host B)* |
-| **`Fast Selective SmoothQuant (v3)`** (`smoothquant-mlp-v1`) | **`64.0% → 78.0% → 87.5% → 89.5%`** | **`89.5%` (179/200)** | **`68.4% → 86.7%`** | **`0.06447`** | **`0.987%`** | **`3 / 6` (`1.9s` calm · `3.3m` total)** | **`70.9m`** *(Host B, `-22.4%`)* |
+*Measured native B200 calibration evidence (`Qwen3-8B` full-36L MLP `NVFP4`, Step 1: `only_L2_down:power_of_two@a0.5`, `-62.7%` held-out policy KL) — open the interactive [standalone HTML report](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/report-nvfp4-selective-sq.html).*
 
-### Key Measured Takeaways
-
-1. **Sparse `1/72` calibration outperforms `72/72` Fixed Hadamard on both accuracy and train–rollout consistency**: Rotating all 72 projections (`block_size=128`) broke `Direct NVFP4`'s 40-step `72.5%` plateau (`82.5%` at Step 40), but mixing energy across 128 channels on the **71 already-healthy layers** prior to `NVFP4` **16-channel (`block-16`)** quantization raised small-channel quantization noise and pushed train–rollout `|Δlog p|` up **`+31.8%`** (`0.08499` vs. `0.06447`) and PPO clipping up **`+48.3%`** (`1.464%` vs. `0.987%`). Leaving healthy layers untouched yields a cleaner 4-bit numerical manifold (`89.5%` vs. `86.5%`).
-2. **Silent `~1.9s` sentinel + real-drift auto-wakeup (`-70%` total calibration time)**: Two-stage coarse-to-fine search (`12–14` candidates vs. `36` in v2) reproduced the exact Step 1 winner `only_L2_down:power_of_two@a0.5` (`-62.7%` held-out KL), fast-skipped 3 calm mid-run windows in **`1.92s` mean (`57×` faster than v2's `110.0s`)**, and automatically woke on a `+46.4%` Frozen-Input KL bounce at Step 47 to discover `only_L35_down:continuous@a0.5` (`-7.0%` on the independent Step-1 frozen probe).
-3. **Defeating BF16 "Phantom Spikes"**: `L16.mlp.down_proj` exhibits a `2,951×` SwiGLU activation spike in clean BF16 but only `17.9×` in live 72-layer `NVFP4`; smoothing it actively worsens full-model Policy-KL (`+6%` to `+33%`). QoreRL's `min(outlier_bf16, outlier_live)` ranking filters phantom layers with zero extra forward passes.
-
-> *Scope note: Single-seed (`seed=42`) directional comparisons (`63.0%–67.5%` Step 0 variance). Wall-time comparison (`70.9m` vs. `91.4m`, `1.88×` faster rollout) is measured back-to-back on the same physical B200 (`Host B`); `hadamard-mlp-v1` currently uses eager PyTorch FP32 butterfly ops — a fused CUDA Hadamard kernel would narrow per-layer rotation latency, while the structural `72/72` permanent transform tax vs. `71/72` native `NVFP4` GEMMs remains.*
-
-<img src="docs/assets/calibration-evidence-b200-nvfp4.png" alt="Measured native B200 Calibration Evidence report from Qwen3-8B full-36L MLP NVFP4: -62.7% held-out full-model Policy-KL reduction from only_L2_down:power_of_two@a0.5." width="1440">
-
-*Measured B200 Calibration Evidence UI (`Qwen3-8B` full-36L MLP `NVFP4`, Step 1: `-62.7%` held-out Policy-KL) — open the offline [interactive HTML report](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/report-nvfp4-selective-sq.html).*
+**Measured GPU evidence:**
+- **Latest milestone (2026-12-07 v3 — Full-36L MLP `NVFP4` Fixed Hadamard vs. Fast Drift-Triggered Selective SmoothQuant):** [Native B200 `Qwen3-8B` Route B Study](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/README.md) ([简体中文报告](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/README.zh-CN.md) · [`03-nvfp4-selective-sq` report.html](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/report-nvfp4-selective-sq.html)) compares full-36L `Fixed Hadamard` (`hadamard-mlp-v1`, 72 targets, `block_size=128`) head-to-head against fast drift-triggered `Selective SmoothQuant` (`smoothquant-mlp-v1`) back-to-back on the same physical B200 (`seed=42`, 60 GSM8K steps, `78.3%` linear FLOPs in native `NVFP4`, alongside the matched [v2 `Direct NVFP4` baseline](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.md) at `86.0%` / `172/200`, `72.5%` at Step 40):
+  - **Accuracy & train–rollout mismatch**: `nvfp4_hadamard` broke `direct_nvfp4`'s mid-training plateau (`82.5%` at Step 40, `86.5%` / `173/200` final, `83.1%` last-20 reward), but rotating all 72 projections across 128 channels prior to `NVFP4` `block-16` quantization raised mean `|Δlog p|` to `0.08499` (`+31.8%` higher) and `clip_fraction` to `1.464%`. Leaving 71 healthy projections untouched, `nvfp4_selective_sq` reached **`89.5%` (`179/200`)** (`87.5%` at Step 40; `86.7%` last-20 reward) with lower `|Δlog p|` (**`0.06447`**) and clipping (**`0.987%`**).
+  - **Fast calibration & `<2s` drift sentinel**: Two-stage coarse-to-fine search (`12–14` candidates vs. `36` in v2) + `min(bf16, live)` phantom-spike filtering cut total 6-window calibration time by **`70%`** (`660s → 199s`), fast-skipped 3 calm mid-run windows in **`1.92s` mean (`57×` faster)**, and auto-woke on a `+46.4%` Frozen-Input KL bounce at Step 47 to apply `only_L35_down:continuous@a0.5` (`-7.0%` on the independent Step-1 frozen probe). Same-pod wall time was **`70.9m` vs. `91.4m`** for `nvfp4_hadamard` (1-seed directional evidence; `hadamard-mlp-v1` uses PyTorch FP32 butterfly ops).
+  - **Practical positioning of this first calibrated recipe**: Rather than periodic blind refitting, selective Policy-KL SmoothQuant serves `BF16` / post-SFT checkpoints entering `NVFP4` RL without offline PTQ (resolving the Step-1 cold-start cliff while keeping `71/72` layers as zero-overhead native `NVFP4` GEMMs, and double-serving as a white-box offline calibration framework).
 
 <details>
 <summary><b>Earlier B200 experiment archive (2026-11-29 → 2026-12-05: NVFP4 v1/v2, MXFP8 Policy-KL vs. L2, Selective vs. Local)</b></summary>
 
-- **2026-12-05 (`NVFP4` v2 — Full-36L MLP exhaustive calibration):** [Report](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.md) · [简体中文](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.zh-CN.md) · [HTML](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/report-nvfp4-selective-sq.html) — First full-36L MLP (`78.3%` FLOPs) reversal over `Direct NVFP4` (`88.5%` vs. `86.0%`, `+14.5 pp` at Step 40), exposing the `L16` `2,951×` BF16 phantom spike and motivating v3's fast drift-triggered calibration.
-- **2026-12-05 (`NVFP4` v1 — Scoped 12L `down_proj` diagnostic):** [Report](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/README.md) · [简体中文](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/README.zh-CN.md) · [HTML](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/report-nvfp4-selective-sq.html) — Frozen-Input KL probe isolated why `8.7%` FLOPs (`91.3%` BF16 buffer) + 64-token `select` splits allowed `all_fitted` overfitting (`select -85.3%` / `heldout +52.3%`).
-- **2026-12-04 (`MXFP8` Policy-KL Gate re-test):** [Report](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.md) · [简体中文](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.zh-CN.md) · [HTML](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/report-selective-sq-kl.html) — Switching from Euclidean logits L2 to `logits_metric="kl"` cut held-out policy KL by `-32.4%` and `-52.0%` (`92.5%` vs. `91.0%` `direct_mxfp8`).
-- **2026-12-03 (`MXFP8` 4-arm L2-gate benchmark):** [Report](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/README.md) · [简体中文深度报告](docs/b200-qwen3-8b-4arms-report.zh-CN.md) · [HTML](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/report-selective-sq.html) — Discovered opposite movement between vocabulary logits Relative L2 (`-16.7%`) and softmax Policy-KL (`+95.2%`).
-- **2026-12-02 & 2026-11-29 (Initial `Qwen3-1.7B` selective vs. local & pre-fix baseline):** [2026-12-02 Report](docs/experiments/2026-12-02-b200-selective-calibration/README.md) · [2026-11-29 Baseline](docs/experiments/2026-11-29-b200-calibration/README.md) · [Experiment Lessons](docs/experiment-lessons.md).
+- **Full-36L MLP `NVFP4` reversal (2026-12-05 v2 — 72 targets, 78.3% linear FLOPs):** [Report](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.md) ([简体中文](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/README.zh-CN.md) · [HTML](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4-fullmlp/report-nvfp4-selective-sq.html)) — Expanding `NVFP4` to all 36 MLPs stalled `direct_nvfp4` at `72.5%` through Step 40 (`86.0%` final); anti-overfitting `nvfp4_selective_sq` caught `only_L2_down:power_of_two@a0.5` (`-62.7%` held-out KL), reached `88.5%` (`177/200`), and exposed the `2,951×` BF16 vs. `17.9×` live-NVFP4 SwiGLU phantom spike in `L16.down_proj`.
+- **Scoped `NVFP4` diagnostic study (2026-12-05 v1 — 12L `down_proj`, 8.7% linear FLOPs):** [Report](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/README.md) ([简体中文](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/README.zh-CN.md) · [HTML](docs/experiments/2026-12-05-b200-qwen3-8b-nvfp4/report-nvfp4-selective-sq.html)) — Frozen-Input KL probe isolated why `8.7%` FLOPs (`91.3%` BF16 residual buffer) + 64-token `select` splits allowed unscreened `all_fitted` to hijack Step 41 (`-85.3%` select / `+52.3%` held-out).
+- **Policy-KL gate `MXFP8` re-test (2026-12-04):** [Report](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.md) ([简体中文](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/README.zh-CN.md) · [HTML](docs/experiments/2026-12-04-b200-qwen3-8b-kl-gate/report-selective-sq-kl.html)) — Switching `select` and `heldout` gating to `logits_metric="kl"` reduced held-out policy KL by `-32.37%` and `-52.02%` (`92.5%` vs. `91.0%` `direct_mxfp8`).
+- **4-arm L2-gate `MXFP8` study (2026-12-03):** [Report](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/README.md) ([简体中文完整报告](docs/b200-qwen3-8b-4arms-report.zh-CN.md) · [HTML](docs/experiments/2026-12-03-b200-qwen3-8b-4arms/report-selective-sq.html)) — Compared `bf16` (`183/200`), `direct_mxfp8` (`182/200`), `local_sq` (`180/200`), and `selective_sq` (`181/200`), revealing opposite movement between vocabulary logits L2 (`-16.71%`) and policy KL (`+95.2%`).
+- **Mechanism validation & baseline (2026-12-02 & 2026-11-29):** [2026-12-02 `Qwen3-1.7B` Selective vs. Local](docs/experiments/2026-12-02-b200-selective-calibration/README.md) · [2026-11-29 Pre-fix Baseline](docs/experiments/2026-11-29-b200-calibration/README.md) · [What the experiments taught QoreRL](docs/experiment-lessons.md).
 
 </details>
 
----
+## Recipe catalog and roadmap
 
-## Quickstart & CLI Workflow
+This catalog tracks quantization methods, error-mitigation techniques, and RL corrections available or planned for QoreRL recipes, along with research candidates. Status refers to **QoreRL integration**, not the maturity of the original paper. Last reviewed: **2026-12-08**.
 
-```bash
-# Local environment & CPU test suite (Python 3.12+)
-uv sync
-uv run pytest -q
+- **Code ready · GPU unvalidated:** implementation and local tests are complete; native GPU execution, learning quality, and performance have not been validated.
+- **Native B200 evidence (1-seed):** native execution and directional comparisons are archived on 1× B200; multi-seed and long-CoT acceptance remain open.
+- **GPU validated:** native execution and multi-seed quality/cost results have been verified for a documented workload.
+- **Planned:** selected for implementation, but not available yet.
+- **Research:** a candidate to evaluate before committing to an implementation.
 
-# Preview the interactive viewer locally with synthetic demo data
-uv run qorerl demo-report --out /tmp/qorerl-demo
-uv run qorerl inspect --run /tmp/qorerl-demo --port 8765
-```
+**Current focus.** Move from single-seed GSM8K studies to multi-seed, longer-CoT math workloads (e.g. `DAPO-Math-17k`), implement mismatch-aware RL corrections (`Calibrated Clipping` / `TRIAGE`) for residual 4-bit train–rollout `|Δlog p|`, and expose standalone offline calibration with static weight folding.
 
-On a Blackwell GPU environment ([B200 setup & pinned lockfiles](docs/b200-experiments.md)):
-
-```bash
-# 1. Verify native Megatron / TE 2.18 and vLLM GPU kernels before training
-qorerl gpu-preflight --config config.json --role all --out preflight/
-
-# 2. Run synchronous GRPO with online Policy-KL auto-calibration & drift sentinel
-qorerl train --config config.json --out runs/qwen3-8b-nvfp4
-
-# (Optional manual-approval mode: inspect candidate.json, then resume)
-qorerl train --config config.json --out runs/qwen3-8b-nvfp4-resumed \
-  --resume runs/qwen3-8b-nvfp4/checkpoints/step-1 --accept-candidate <CANDIDATE_ID>
-
-# 3. Serve live Recipe / Calibration Insights or export a standalone HTML receipt
-qorerl inspect --run runs/qwen3-8b-nvfp4 --view calibration --port 8765
-qorerl report  --run runs/qwen3-8b-nvfp4 --view calibration --out calibration-report.html
-```
-
----
-
-## Supported Recipes & Roadmap
-
-Status reflects **QoreRL integration and native GPU evidence** (last reviewed: **2026-12-08**).
-
-| Recipe / Capability | Preset / ID | Status | Summary & Documentation |
+| Recipe / technique | Status | What it is intended to improve | Scope and source |
 | --- | --- | --- | --- |
-| **BF16 Reference** | `bf16-baseline-v1` | Native B200 evidence (1-seed) | Matched canonical BF16 Megatron + vLLM control. [Guide](docs/recipes/mxfp8-hadamard.md) |
-| **Direct MXFP8 / NVFP4** | `mlp-down-v1` · `mlp-v1` | Native B200 evidence (1-seed) | Scoped `down_proj` or full-36L MLP (`gate_up_proj + down_proj`, `78.3%` FLOPs); set `precision: "nvfp4"` for native FP4. [NVFP4 requirements](docs/ray-grpo.md#native-nvfp4-requirements) |
-| **Fixed Block Hadamard** | `hadamard-mlp-down-v1` · `hadamard-mlp-v1` | Native B200 evidence (1-seed) | Deterministic signed block Walsh-Hadamard rotation (`block_size=128`) across learner and rollout. [Guide](docs/recipes/mxfp8-hadamard.md) |
-| **Selective Policy-KL SmoothQuant + Drift Sentinel** | `smoothquant-mlp-down-v1` · `smoothquant-mlp-v1` | **Recommended (`BF16 → NVFP4`)** · Native B200 (1-seed) | Online Step-1 cold-start smoothing, `min(bf16, live)` phantom filter, two-stage search, and `<2s` frozen-probe drift sentinel. [Design](docs/smoothquant-selective-calibration.md) · [Workflow](docs/recipes/dynamic-smoothquant.md) |
-| **Standalone Offline PTQ & Weight Folding (`qorerl calibrate`)** | Planned (`v0.2`) | Planned | Fold sparse Policy-KL scales directly into `RMSNorm` / `up_proj` weights to export zero-overhead standard HuggingFace checkpoints + HTML audit receipts for `vLLM / SGLang / TRT-LLM`. |
-| **Mismatch-Aware RL & Dynamic Mixed-Precision Fallback** | Planned (`v0.2`) | Planned | Tame residual 4-bit train–rollout `\|Δlog p\|` (`~0.064`) via [Calibrated Clipping](https://arxiv.org/abs/2609.22870) / [TRIAGE](https://arxiv.org/abs/2610.07043) and selective single-layer `MXFP8 / BF16` fallback; validate multi-seed long-CoT math (`DAPO-Math-17k`). |
+| **BF16 reference** | Native B200 evidence (1-seed) | Provide a matched reference for learning quality, numerical behavior, and cost. | Single-rank dense Qwen3, Megatron + vLLM. [Configurations and guide](docs/recipes/mxfp8-hadamard.md). |
+| **Scoped / Full-MLP MXFP8 & NVFP4** | Native B200 evidence (1-seed) | Configure the base format for MLP down projections (`mlp-down-v1`) or all full MLPs (`mlp-v1`: `gate_up_proj + down_proj`, 78.3% linear FLOPs) in both training and rollout. | MXFP8 is the default; select NVFP4 with `recipe_options.precision="nvfp4"`. [Full-36L NVFP4 v3 study](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/README.md) · [NVFP4 requirements](docs/ray-grpo.md#native-nvfp4-requirements). |
+| **Fixed Hadamard + MXFP8 / NVFP4** | Native B200 evidence (1-seed) | Spread activation outliers across channels using a fixed randomized block rotation and a matching weight transform. | Supports MLP down projections (`hadamard-mlp-down-v1`) and full MLPs (`hadamard-mlp-v1`). [Full-36L NVFP4 comparison](docs/experiments/2026-12-07-b200-qwen3-8b-nvfp4-routeb/README.md) · [Guide](docs/recipes/mxfp8-hadamard.md) · [QuaRot](https://arxiv.org/abs/2404.00456). |
+| **Dynamic SmoothQuant (Selective Policy-KL)** | Native B200 evidence (1-seed) | Resolve `BF16 → NVFP4 / MXFP8` cold-start outlier cliffs on Step 1 and guard long RL runs via `<2s` drift-triggered Policy-KL calibration while leaving non-bottleneck layers untouched (also usable for white-box offline PTQ). | Scoped MLP down projections (`smoothquant-mlp-down-v1`) and full MLPs (`smoothquant-mlp-v1`). [Selective calibration design](docs/smoothquant-selective-calibration.md) · [Run the workflow](docs/recipes/dynamic-smoothquant.md) · [Original SmoothQuant](https://arxiv.org/abs/2211.10438). |
+| **Learnable rotations / Hadamard-based transforms** | Planned | Optimize the rotation rather than relying on one fixed transform. | [SpinQuant](https://arxiv.org/abs/2405.16406) learns orthogonal rotations; [HARP](https://arxiv.org/abs/2605.29843) uses structured, Hadamard-initialized transforms. Both need adaptation from post-training quantization to RL. |
+| **Calibrated Clipping** | Planned | Adjust PPO clipping bounds so low-precision ratio distortion does not excessively suppress useful updates. | [UW–Madison / ByteDance Seed](https://arxiv.org/abs/2609.22870): periodic BF16 forward-only shadow passes for current and old policies to calibrate clipping bounds. |
+| **TRIAGE: mismatch-aware RL correction** | Research | Reweight trajectory segments using advantage and train–rollout log-probability gaps, with bounded correction for mismatch-amplifying updates. | [TRIAGE](https://arxiv.org/abs/2610.07043) targets native NVFP4 W4A4 learners and samplers. Directly relevant to the residual `~0.064` `\|Δlog p\|` observed in 72-target NVFP4 runs. |
 
 <details>
-<summary><b>Extended research catalog (15 literature candidates tracked for future evaluation)</b></summary>
+<summary><b>Extended research catalog (13 additional literature candidates under evaluation)</b></summary>
 
-| Technique | Category | Intended Benefit & Primary Reference |
-| --- | --- | --- |
-| **Learnable rotations (`SpinQuant` / `HARP`)** | Transform | Optimize orthogonal or Hadamard-initialized rotations beyond fixed RHT ([SpinQuant](https://arxiv.org/abs/2405.16406), [HARP](https://arxiv.org/abs/2605.29843)). |
-| **TRIAGE** | RL Mismatch | Advantage- and `\|Δlog p\|`-aware segment reweighting for native W4A4 RL ([TRIAGE](https://arxiv.org/abs/2610.07043)). |
-| **FourSight (Trajectory Filtering)** | RL Data | Drop trajectories with excessive low-probability learner tokens in FP4 RL ([FourSight](https://arxiv.org/abs/2611.04887)). |
-| **FourSight (Sparse BF16 Compensation)** | Kernel | Preserve high-variance channels via SpliceGEMM sparse BF16 branch ([FourSight](https://arxiv.org/abs/2611.04887)). |
-| **QUADS** | MoE Alignment | W4A16 fake-quant learner + W4A4 FP4-residual rollout for MoE RL ([QUADS](https://arxiv.org/abs/2607.15810)). |
-| **Quaff** | Dynamic Scaling | Momentum-tracked scaling for stable outlier channel indices ([Quaff](https://arxiv.org/abs/2505.14742)). |
-| **Smooth-SwiGLU** | Architecture | Paired SwiGLU channel rescaling prior to `down_proj` ([FP8 Trillion-Token LLMs](https://arxiv.org/abs/2409.12517)). |
-| **Attention Output Gating** | Architecture | Learned head gates that suppress extreme residual/attention sinks ([Quantizable Transformers](https://arxiv.org/abs/2306.12929), [Gated Attention](https://arxiv.org/abs/2505.06708)). |
-| **Clipped Softmax** | Attention | Allow exact-zero attention probabilities for no-op heads ([Quantizable Transformers](https://arxiv.org/abs/2306.12929)). |
-| **PreAffine / GatedNorm** | Normalization | Explicit rescaling to decouple representation modulation from residual sinks ([Attention & Residual Sinks](https://arxiv.org/abs/2601.22966)). |
-| **HALO** | Fprop + Bprop | Broader forward/backward Hadamard placement for low-precision fine-tuning ([HALO](https://arxiv.org/abs/2501.02625)). |
-| **Four Over Six** | NVFP4 Quantizer | Adaptive per-block scaling toward FP4 max `4` vs. `6` ([Four Over Six](https://arxiv.org/abs/2512.02010)). |
-| **Quartet II / MS-EDEN** | NVFP4 Gradients | Unbiased microscaling gradient quantization on Blackwell ([Quartet II](https://proceedings.mlr.press/v306/panferov26a.html), [NVFP4 Recipes](https://arxiv.org/abs/2610.24343)). |
-| **Learnable NVFP4 Block Scales** | QAT / QAD | Jointly optimize per-block weight scales ([NVIDIA ModelOpt](https://nvidia.github.io/Model-Optimizer/announcements/20260916-scale-learning.html)). |
-| **COAT** | Memory | Quantize optimizer states and saved activations alongside low-precision GEMMs ([COAT](https://arxiv.org/abs/2410.19313)). |
+| Recipe / technique | Status | What it is intended to improve | Scope and source |
+| --- | --- | --- | --- |
+| **FourSight: trajectory filtering** | Research | Filter trajectories with too many or consecutive tokens assigned very low probability by the learner. | Data-selection component of [FourSight](https://arxiv.org/abs/2611.04887), studied in FP4 RL. |
+| **FourSight: sparse BF16 compensation** | Research | Preserve high-variance activation channels through a sparse BF16 contribution while keeping bulk computation in NVFP4. | Numerical component of [FourSight](https://arxiv.org/abs/2611.04887) using SpliceGEMM; requires kernel integration. |
+| **QUADS: dual-side error alignment** | Research | Combine weight-only fake quantization in the learner with residual activation compensation in rollout. | [QUADS](https://arxiv.org/abs/2607.15810) studies NVFP4 MoE RL (W4A16 learner vs. W4A4 rollout with FP4 residual). |
+| **Quaff: adaptive outlier-channel scaling** | Research | Track changing outlier magnitudes while exploiting relatively stable outlier channel locations. | [Quaff](https://arxiv.org/abs/2505.14742) momentum-based scaling in quantized PEFT; full-parameter RL needs evaluation. |
+| **Smooth-SwiGLU** | Research | Rescale SwiGLU computations with compensation to reduce outlier amplification before `down_proj`. | [Scaling FP8 training to trillion-token LLMs](https://arxiv.org/abs/2409.12517). |
+| **Attention output gating** | Research | Let an attention head suppress its update directly, reducing pressure to create extreme activations or sinks. | [Quantizable Transformers](https://arxiv.org/abs/2306.12929) · [Gated Attention](https://arxiv.org/abs/2505.06708). |
+| **Clipped softmax** | Research | Allow attention probabilities to reach zero and support no-op heads. | [Quantizable Transformers](https://arxiv.org/abs/2306.12929); changes attention semantics and kernel requirements. |
+| **Sink-aware normalization: PreAffine / GatedNorm** | Research | Provide explicit rescaling mechanisms instead of relying on residual outliers to modulate normalized representations. | [A Unified View of Attention and Residual Sinks](https://arxiv.org/abs/2601.22966). |
+| **HALO: forward and backward rotations** | Research | Reduce outlier-related quantization error in both forward and backward matrix multiplications. | [HALO](https://arxiv.org/abs/2501.02625); broader transform placement than MLP-only recipes. |
+| **Four Over Six: adaptive NVFP4 block scaling** | Research | Select per-block scaling toward FP4 values 4 or 6 to reduce quantization error near a block's maximum. | [Four Over Six](https://arxiv.org/abs/2512.02010); requires consistent rules across learner, export, and rollout. |
+| **Quartet II / MS-EDEN** | Research | Improve NVFP4 gradient estimation with an unbiased microscaling quantization routine. | [Quartet II](https://proceedings.mlr.press/v306/panferov26a.html) · [NVFP4 recipe comparison](https://arxiv.org/abs/2610.24343). |
+| **Learnable NVFP4 block scales** | Research | Learn weight quantization scales, either alone or jointly with weights, rather than fixing them after calibration. | [NVIDIA Model Optimizer scale learning](https://nvidia.github.io/Model-Optimizer/announcements/20260916-scale-learning.html). |
+| **COAT: optimizer and activation compression** | Research | Reduce training memory by quantizing optimizer states and saved activations, beyond low-precision GEMMs alone. | [COAT](https://arxiv.org/abs/2410.19313). |
 
 </details>
 
----
+Methods that alter the forward policy must be supported consistently by training, export, and rollout; backward-only methods remain learner-specific. Recipe Insights is shared measurement tooling across recipes rather than another quantization recipe, and each implemented recipe gains measured quality/cost comparisons and a documented compatibility scope before being recommended.
 
-## Documentation & Development
+## What QoreRL is building
 
-- **Core Guides**: [Policy-KL Selective Calibration Design](docs/smoothquant-selective-calibration.md) · [Dynamic SmoothQuant Workflow](docs/recipes/dynamic-smoothquant.md) · [Fixed Hadamard Guide](docs/recipes/mxfp8-hadamard.md) · [Recipe Insights](docs/recipe-insights.md)
-- **GPU & Architecture**: [B200 Experiment Runbook](docs/b200-experiments.md) · [Ray GRPO & Native NVFP4 Developer Guide](docs/ray-grpo.md) · [Experiment Lessons](docs/experiment-lessons.md) · [Design Principles](design.md)
-- **Validation**: Run `uv run ruff check qorerl tests` and `uv run pytest -q` before submitting changes. Core docs provide paired English and Simplified Chinese (`*.zh-CN.md`) editions.
-- **Feedback & Proposals**: Discussions and experiment proposals are welcome via [GitHub Issues](https://github.com/wengeezhang/QoreRL/issues).
+### 1. Reproducible methods and configurable recipes
+
+Implement selected methods from existing and emerging research, reproduce their behavior, and expose them as individual options or tested combinations. A **precision recipe** specifies which computations use which numerical methods, together with any transformations and execution requirements (scope across Fprop/Dgrad/Wgrad/rollout, measured native-kernel evidence, hardware/engine compatibility, and quality/memory/wall-time tradeoffs). Unsupported combinations fail configuration validation rather than silently falling back.
+
+### 2. Numerical diagnostics and guided recovery
+
+Help users understand what happened, preserve useful training progress, and try supported adjustments without rebuilding their experiment by hand. Reports separate **measured symptoms**, **possible causes**, and **candidate actions**, while preserving clean **recovery checkpoints** (model, optimizer, scheduler, RNG/data, and active recipe transform state) separately from anomaly **incident artifacts**. Forward-policy recipe changes validate compatibility and coordinate learner and rollout state before resuming.
+
+### 3. Continuous research toward automatic adaptation
+
+Progress from **human-selected adjustments**, to **controlled candidate comparisons and recommendations**, and toward **automatic actions within explicitly validated conditions and budgets** — preserving triggering evidence, configuration changes, and measured outcomes at every step. No intervention is assumed harmless before measurement.
+
+<details>
+<summary><b>Using the calibration workflow & evaluation principles</b></summary>
+
+### Using the calibration workflow
+
+Choose the low-precision target scope (`*-mlp-down-v1` with `recipe_options.layers` or `*-mlp-v1` across all 36 full MLPs). During calibration windows, the learner evaluates active vs. candidate transforms on held-out activation rows. In manual mode (`approval: "manual"`), training saves the proposal with a recovery checkpoint and exits; resume with `--accept-candidate <ID>` to synchronize across learner and rollout workers, or `--reject-candidate <ID>` to continue unchanged. Automatic mode (`approval: "auto"`) uses the exact same evidence, gating, checkpoint, and publication path. See the [Dynamic SmoothQuant workflow guide](docs/recipes/dynamic-smoothquant.md).
+
+### Evaluation principles
+
+- **Measure more than tensor error**: include operator outputs, gradient behavior, train–rollout `|Δlog p|`, and end-to-end RL learning quality.
+- **Separate evidence from hypotheses**: smaller outliers or lower Euclidean logits L2 do not automatically imply lower softmax Policy-KL or better RL reward.
+- **Use real execution paths & count the full cost**: measure native kernels (`MXFP8` / `NVFP4`), observation, candidate evaluation, transform overhead, weight refit/sync, memory, and total wall-clock time.
+- **Keep a baseline and a fallback**: selection and acceptance splits remain strictly separated, and recovery itself is tested.
+
+</details>
+
+## Development
+
+- **Quick validation**: `uv sync`, `uv run ruff check qorerl tests`, and `uv run pytest -q`.
+- **Guides & design**: [B200 experiment runbook](docs/b200-experiments.md) · [Developer guide](docs/ray-grpo.md) · [Design principles](design.md) · [Implementation TODOs](todo.md).
+- **Bilingual docs**: Project overview, design, and core guides provide paired English and Simplified Chinese editions linked at the top of each page.
+- **Community**: Design discussions and experiment proposals are welcome through [GitHub Issues](https://github.com/wengeezhang/QoreRL/issues).
