@@ -31,6 +31,8 @@ class CalibrationConfig:
     alpha: float = 0.5
     alpha_candidates: tuple[float, ...] | None = None
     max_rows: int = 128
+    max_rows_per_group: int | None = None
+    max_seq_len: int | None = None
     min_relative_improvement: float = 0.0
     initial_artifact: str | None = None
     max_activation_relative_l2: float | None = None
@@ -82,6 +84,12 @@ class CalibrationConfig:
             type(self.max_singleton_layers) is not int or self.max_singleton_layers < 1
         ):
             raise ValueError("max_singleton_layers must be a positive integer or None")
+        if self.max_rows_per_group is not None and (
+            type(self.max_rows_per_group) is not int or self.max_rows_per_group < 1
+        ):
+            raise ValueError("max_rows_per_group must be a positive integer or None")
+        if self.max_seq_len is not None and (type(self.max_seq_len) is not int or self.max_seq_len < 2):
+            raise ValueError("max_seq_len must be an integer >= 2 or None")
         if (
             type(self.min_factor_log2_drift) not in (int, float)
             or not math.isfinite(self.min_factor_log2_drift)

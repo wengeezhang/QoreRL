@@ -16,9 +16,24 @@ from qorerl.engines.single_rank_learner import _CalibrationInputs, calibration_s
 from qorerl.recipes.calibration import NonfiniteLogits
 
 
-def build_frozen_probe_plan(trajectories, max_rows, *, strategy="balanced"):
+def build_frozen_probe_plan(
+    trajectories,
+    max_rows,
+    *,
+    strategy="balanced",
+    max_rows_per_group=None,
+    max_seq_len=None,
+):
     """Freeze a bounded, deterministic (tokens, positions) evaluation plan for cross-window drift tracking."""
-    entries = list(calibration_sequences(trajectories, max_rows, strategy=strategy))
+    entries = list(
+        calibration_sequences(
+            trajectories,
+            max_rows,
+            strategy=strategy,
+            max_rows_per_group=max_rows_per_group,
+            max_seq_len=max_seq_len,
+        )
+    )
     plan = []
     total_rows = 0
     for seq_idx, (tokens, shared, _, _) in enumerate(entries):
@@ -108,7 +123,17 @@ class CalibrationReplay:
         self.sampling_strategy = sampling_strategy
         self.use_select = bool(use_select)
         self.cache_prefix_activations = bool(getattr(cal_cfg, "cache_prefix_activations", True))
-        entries = list(calibration_sequences(trajectories, max_rows, strategy=sampling_strategy))
+        max_rows_per_group = getattr(cal_cfg, "max_rows_per_group", None)
+        max_seq_len = getattr(cal_cfg, "max_seq_len", None)
+        entries = list(
+            calibration_sequences(
+                trajectories,
+                max_rows,
+                strategy=sampling_strategy,
+                max_rows_per_group=max_rows_per_group,
+                max_seq_len=max_seq_len,
+            )
+        )
         self.sequences = [(tokens, shared) for tokens, shared, _, _ in entries]
         self._initial_sequences = list(self.sequences)
         row_meta = [

@@ -57,6 +57,15 @@ class MegatronLearner(SingleRankGRPOLearner):
             timeout=timedelta(seconds=cfg.rpc_timeout),
         )
         self.bridge = _load_bridge_from_snapshot(cfg.model, cfg.model_revision)
+        recompute_overrides = {}
+        if cfg.recompute_granularity == "full":
+            recompute_overrides = {
+                "recompute_granularity": "full",
+                "recompute_method": "uniform",
+                "recompute_num_layers": 1,
+            }
+        elif cfg.recompute_granularity == "selective":
+            recompute_overrides = {"recompute_granularity": "selective"}
         provider = self.bridge.to_megatron_provider(load_weights=False)
         provider.apply_overrides_and_finalize(
             dtype=torch.bfloat16,
@@ -71,6 +80,7 @@ class MegatronLearner(SingleRankGRPOLearner):
                 "attention_dropout": 0.0,
                 "hidden_dropout": 0.0,
                 "perform_initialization": True,
+                **recompute_overrides,
             },
         )
         self.modules = provider.provide_distributed_model(wrap_with_ddp=False)
@@ -161,6 +171,8 @@ class MegatronLearner(SingleRankGRPOLearner):
                 }
         else:
             report = {"identity": self.cfg.policy_recipe_id, "precision": "bf16", "validation": "pending"}
+        report["recompute_granularity"] = self.cfg.recompute_granularity
+        report["loss_chunk_tokens"] = self.cfg.loss_chunk_tokens
         report["environment"] = environment_report()
         return report
 

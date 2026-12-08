@@ -97,6 +97,8 @@ def resume_metadata(path, cfg):
         "recipe_observation",  # Diagnostics neither change the recipe nor its learned state.
         "worker_placement",  # Deployment layout does not change the saved training state.
         "gpu_memory_utilization",  # vLLM budget; all models are loaded again on resume.
+        "recompute_granularity",  # Activation memory budget; forward/backward math is unchanged.
+        "loss_chunk_tokens",  # Vocab cross-entropy chunk budget; forward/backward math is unchanged.
     }
     previous_config = previous.to_dict()
     changed = [

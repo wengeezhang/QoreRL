@@ -58,33 +58,58 @@ def _group_response_branches(items):
     return ordered[0], branches
 
 
-def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
+def calibration_sequences(
+    trajectories,
+    max_rows,
+    *,
+    strategy="prefix",
+    max_rows_per_group=None,
+    max_seq_len=None,
+):
     """Yield (tokens, shared, group_id, prompt_len) under the configured sampling policy."""
     if strategy not in ("prefix", "balanced"):
         raise ValueError(f"Unsupported calibration sampling strategy: {strategy!r}")
+    if max_rows_per_group is not None and (type(max_rows_per_group) is not int or max_rows_per_group < 1):
+        raise ValueError("max_rows_per_group must be a positive integer or None")
+    if max_seq_len is not None and (type(max_seq_len) is not int or max_seq_len < 2):
+        raise ValueError("max_seq_len must be an integer >= 2 or None")
     if max_rows <= 0:
         return
     if strategy == "prefix":
         trie = {}
+        group_used = {}
         remaining = max_rows
         for index, trajectory in enumerate(trajectories):
             tokens = tuple(trajectory.prompt_ids) + tuple(trajectory.response_ids[:-1])
-            prompt_len = len(trajectory.prompt_ids)
+            if max_seq_len is not None:
+                tokens = tokens[:max_seq_len]
+            if not tokens:
+                continue
+            prompt_len = min(len(trajectory.prompt_ids), len(tokens))
             group_id = getattr(trajectory, "group_id", index)
+            room = (
+                remaining
+                if max_rows_per_group is None
+                else min(remaining, max_rows_per_group - group_used.get(group_id, 0))
+            )
+            if room <= 0:
+                continue
             node, shared = trie, 0
             for token in tokens:
                 if token not in node:
                     break
                 node = node[token]
                 shared += 1
-            stop = min(len(tokens), shared + remaining)
+            stop = min(len(tokens), shared + room)
             if stop == shared:
                 continue
             for token in tokens[shared:stop]:
                 node[token] = {}
                 node = node[token]
+            taken = stop - shared
+            group_used[group_id] = group_used.get(group_id, 0) + taken
             yield tokens[:stop], shared, group_id, prompt_len
-            remaining -= stop - shared
+            remaining -= taken
             if remaining == 0:
                 break
         return
@@ -92,10 +117,13 @@ def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
     groups = {}
     for index, trajectory in enumerate(trajectories):
         full = tuple(trajectory.prompt_ids) + tuple(trajectory.response_ids[:-1])
+        if max_seq_len is not None:
+            full = full[:max_seq_len]
         if not full:
             continue
+        prompt_len = min(len(trajectory.prompt_ids), len(full))
         group_id = getattr(trajectory, "group_id", index)
-        groups.setdefault(group_id, []).append((full, len(trajectory.prompt_ids)))
+        groups.setdefault(group_id, []).append((full, prompt_len))
     if not groups:
         return
 
@@ -104,7 +132,10 @@ def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
         first, branches = _group_response_branches(items)
         total_resp = sum(item[3] for item in branches)
         prepared[group_id] = (first, branches, total_resp)
-        capacities[group_id] = first[1] + total_resp
+        cap = first[1] + total_resp
+        if max_rows_per_group is not None:
+            cap = min(cap, max_rows_per_group)
+        capacities[group_id] = cap
 
     quotas = {group_id: 0 for group_id in groups}
     remaining = max_rows
@@ -198,8 +229,11 @@ class SingleRankGRPOLearner:
         raise ValueError("This learner has no scoped projections for outlier discovery")
 
     def _sample_calibration_inputs(self, trajectories, max_rows, *, strategy=None):
+        cal_cfg = getattr(self.cfg, "calibration", None)
         if strategy is None:
-            strategy = getattr(getattr(self.cfg, "calibration", None), "sampling_strategy", "prefix")
+            strategy = getattr(cal_cfg, "sampling_strategy", "prefix")
+        max_rows_per_group = getattr(cal_cfg, "max_rows_per_group", None)
+        max_seq_len = getattr(cal_cfg, "max_seq_len", None)
         installation = self.recipe_installation
         with ExitStack() as cleanup:
             if installation is None:
@@ -218,7 +252,13 @@ class SingleRankGRPOLearner:
                 capture = _CalibrationInputs(observed)
                 cleanup.callback(setattr, installation, "calibrator", installation.calibrator)
                 installation.calibrator = capture
-            for tokens, shared, _, _ in calibration_sequences(trajectories, max_rows, strategy=strategy):
+            for tokens, shared, _, _ in calibration_sequences(
+                trajectories,
+                max_rows,
+                strategy=strategy,
+                max_rows_per_group=max_rows_per_group,
+                max_seq_len=max_seq_len,
+            ):
                 capture.begin_sequence(len(tokens), shared)
                 self.logits(torch.tensor([tokens], device=self.device))
                 if capture.seen != capture.rows.keys():
@@ -253,6 +293,8 @@ class SingleRankGRPOLearner:
                         batch.trajectories,
                         config.frozen_probe_max_rows,
                         strategy=config.sampling_strategy,
+                        max_rows_per_group=config.max_rows_per_group,
+                        max_seq_len=config.max_seq_len,
                     )
                     self._frozen_probe_plan = frozen_probe
             replay = CalibrationReplay(
@@ -330,7 +372,10 @@ class SingleRankGRPOLearner:
                     microbatch = collate_microbatch(batch, indices, self.pad_id, self.device)
                     self.model.zero_grad(set_to_none=True)
                     loss, stats = grpo_loss(
-                        self.logits(microbatch.input_ids), microbatch, self.cfg.clip_epsilon
+                        self.logits(microbatch.input_ids),
+                        microbatch,
+                        self.cfg.clip_epsilon,
+                        chunk_tokens=getattr(self.cfg, "loss_chunk_tokens", 512),
                     )
                     if epoch == 0:
                         # No optimizer step has happened yet. Same snapshot and

@@ -32,6 +32,8 @@ class TrainConfig:
     rollout_workers: int = 1
     worker_placement: str = "separate"
     gpu_memory_utilization: float | None = None
+    recompute_granularity: str | None = None
+    loss_chunk_tokens: int = 512
     checkpoint_every: int = 5
     keep_checkpoints: int | None = None
     save_learner_weights: bool = True
@@ -72,26 +74,40 @@ class TrainConfig:
         return None
 
     def __post_init__(self):
-        if self.task_id not in ("arithmetic", "gsm8k"):
-            raise ValueError("task_id must be arithmetic or gsm8k")
+        if self.task_id not in ("arithmetic", "gsm8k", "math"):
+            raise ValueError("task_id must be arithmetic, gsm8k, or math")
         if not isinstance(self.task_options, dict):
             raise ValueError("task_options must be an object")
         if self.task_id == "arithmetic" and self.task_options:
             raise ValueError("arithmetic does not accept task_options")
-        if self.task_id == "gsm8k":
+        if self.task_id in ("gsm8k", "math"):
             if self.is_cpu_test:
-                raise ValueError("gsm8k requires native model/tokenizer engines")
-            if set(self.task_options) != {"data_path", "sha256"}:
-                raise ValueError("gsm8k requires data_path and sha256 in task_options")
+                raise ValueError(f"{self.task_id} requires native model/tokenizer engines")
+            allowed_task_keys = (
+                {"data_path", "sha256"}
+                if self.task_id == "gsm8k"
+                else {"data_path", "sha256", "enable_thinking"}
+            )
+            if not {"data_path", "sha256"} <= set(self.task_options) <= allowed_task_keys:
+                raise ValueError(f"{self.task_id} requires data_path and sha256 in task_options")
+            if (
+                "enable_thinking" in self.task_options
+                and type(self.task_options["enable_thinking"]) is not bool
+            ):
+                raise ValueError("math task_options.enable_thinking must be a bool")
             path, digest = self.task_options["data_path"], self.task_options["sha256"]
             if not isinstance(path, str) or not path.strip():
-                raise ValueError("gsm8k data_path must be a nonempty path")
+                raise ValueError(f"{self.task_id} data_path must be a nonempty path")
             if (
                 not isinstance(digest, str)
                 or len(digest) != 64
                 or any(c not in "0123456789abcdef" for c in digest)
             ):
-                raise ValueError("gsm8k sha256 must be a lowercase SHA256 digest")
+                raise ValueError(f"{self.task_id} sha256 must be a lowercase SHA256 digest")
+        if self.recompute_granularity not in (None, "selective", "full"):
+            raise ValueError("recompute_granularity must be None, 'selective', or 'full'")
+        if type(self.loss_chunk_tokens) is not int or self.loss_chunk_tokens < 0:
+            raise ValueError("loss_chunk_tokens must be a nonnegative integer")
         if self.worker_placement not in ("separate", "collocate"):
             raise ValueError("worker_placement must be separate or collocate")
         if self.worker_placement == "collocate" and self.rollout_workers != 1:
@@ -181,24 +197,34 @@ class TrainConfig:
             eval_limit = self.eval_options.get("max_new_tokens", self.max_new_tokens)
             if type(eval_limit) is not int or eval_limit <= 0 or eval_limit >= self.max_model_len:
                 raise ValueError("eval max_new_tokens must be a positive integer below max_model_len")
-            if self.task_id == "gsm8k":
-                keys = set(self.eval_options) - {"max_new_tokens"}
+            if self.task_id in ("gsm8k", "math"):
+                allowed_eval_extra = (
+                    {"max_new_tokens"} if self.task_id == "gsm8k" else {"max_new_tokens", "enable_thinking"}
+                )
+                keys = set(self.eval_options) - allowed_eval_extra
                 if keys != {"data_path", "sha256"}:
-                    raise ValueError("gsm8k eval_options requires data_path and sha256")
+                    raise ValueError(f"{self.task_id} eval_options requires data_path and sha256")
+                if (
+                    "enable_thinking" in self.eval_options
+                    and type(self.eval_options["enable_thinking"]) is not bool
+                ):
+                    raise ValueError("math eval_options.enable_thinking must be a bool")
                 epath, edigest = self.eval_options["data_path"], self.eval_options["sha256"]
                 if not isinstance(epath, str) or not epath.strip():
-                    raise ValueError("gsm8k eval data_path must be a nonempty path")
+                    raise ValueError(f"{self.task_id} eval data_path must be a nonempty path")
                 if (
                     not isinstance(edigest, str)
                     or len(edigest) != 64
                     or any(c not in "0123456789abcdef" for c in edigest)
                 ):
-                    raise ValueError("gsm8k eval sha256 must be a lowercase SHA256 digest")
+                    raise ValueError(f"{self.task_id} eval sha256 must be a lowercase SHA256 digest")
                 if (
                     edigest == self.task_options["sha256"]
                     or Path(epath).resolve() == Path(self.task_options["data_path"]).resolve()
                 ):
-                    raise ValueError("gsm8k eval dataset must be disjoint from training task_options")
+                    raise ValueError(
+                        f"{self.task_id} eval dataset must be disjoint from training task_options"
+                    )
             else:
                 extra = set(self.eval_options) - {"count", "seed", "max_new_tokens"}
                 if extra:

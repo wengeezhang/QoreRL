@@ -1,0 +1,516 @@
+"""Unit tests for Long-CoT memory guards, chunked loss, recompute, MathTask, and 2x B200 runner."""
+
+import argparse
+import hashlib
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from qorerl.engines.calibration_replay import CalibrationReplay, build_frozen_probe_plan
+from qorerl.engines.single_rank_learner import SingleRankGRPOLearner, calibration_sequences
+from qorerl.recipes.calibration import CalibrationConfig
+from qorerl.runtime.checkpoint import resume_metadata
+from qorerl.training.config import TrainConfig
+from qorerl.training.contracts import Prompt
+from qorerl.training.math_task import (
+    MathTask,
+    extract_boxed_answer,
+    extract_math_answer,
+    load_math_rows,
+    math_answers_equal,
+)
+from qorerl.training.objective import grpo_loss, token_log_probs
+from qorerl.training.tasks import make_eval_suite, make_task
+from scripts.b200 import compare_8b_longcot_nvfp4 as longcot_runner
+from scripts.b200.prepare_math import clean_dapo_question, deduplicate_rows, extract_dapo_row, subset_jsonl
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("chunk_tokens", [7, 16, 512])
+def test_chunked_grpo_loss_matches_unchunked_value_and_gradients(dtype, chunk_tokens):
+    torch.manual_seed(123)
+    batch_size, seq_len, vocab_size = 2, 43, 97
+    base_logits = torch.randn(batch_size, seq_len, vocab_size, dtype=dtype)
+    labels = torch.randint(0, vocab_size, (batch_size, seq_len))
+    mask = torch.zeros(batch_size, seq_len, dtype=torch.bool)
+    mask[:, 5:] = True
+    with torch.no_grad():
+        behav_lp = token_log_probs(base_logits, labels, chunk_tokens=0) + 0.02 * torch.randn(
+            batch_size, seq_len
+        )
+    advantages = torch.tensor([[0.75], [-0.75]], dtype=torch.float32)
+    batch = SimpleNamespace(
+        labels=labels,
+        response_mask=mask,
+        behavior_log_probs=behav_lp,
+        advantages=advantages,
+    )
+
+    logits_ref = base_logits.clone().detach().requires_grad_(True)
+    loss_ref, metrics_ref = grpo_loss(logits_ref, batch, clip_epsilon=0.2, chunk_tokens=0)
+    loss_ref.backward()
+
+    logits_chunk = base_logits.clone().detach().requires_grad_(True)
+    loss_chunk, metrics_chunk = grpo_loss(
+        logits_chunk, batch, clip_epsilon=0.2, chunk_tokens=chunk_tokens
+    )
+    loss_chunk.backward()
+
+    torch.testing.assert_close(loss_chunk, loss_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(logits_chunk.grad, logits_ref.grad, rtol=1e-5, atol=1e-5)
+    for key in metrics_ref:
+        assert metrics_chunk[key] == pytest.approx(metrics_ref[key], rel=1e-5, abs=1e-5)
+
+    with torch.no_grad():
+        lp_no_grad = token_log_probs(base_logits, labels, chunk_tokens=chunk_tokens)
+        lp_ref = token_log_probs(base_logits, labels, chunk_tokens=0)
+        torch.testing.assert_close(lp_no_grad, lp_ref, rtol=1e-6, atol=1e-6)
+
+
+def test_token_log_probs_rejects_invalid_chunk_tokens():
+    logits = torch.randn(1, 4, 8)
+    labels = torch.zeros(1, 4, dtype=torch.long)
+    with pytest.raises(ValueError, match="chunk_tokens"):
+        token_log_probs(logits, labels, chunk_tokens=-1)
+    with pytest.raises(ValueError, match="chunk_tokens"):
+        token_log_probs(logits, labels, chunk_tokens=True)
+
+
+def test_recompute_granularity_and_loss_chunk_config_and_resume(tmp_path):
+    cfg = TrainConfig(recompute_granularity="full", loss_chunk_tokens=256)
+    assert cfg.recompute_granularity == "full"
+    assert cfg.loss_chunk_tokens == 256
+
+    for bad in ("partial", "auto", 1, True):
+        with pytest.raises(ValueError, match="recompute_granularity"):
+            TrainConfig(recompute_granularity=bad)
+    for bad_chunk in (-1, True, "512"):
+        with pytest.raises(ValueError, match="loss_chunk_tokens"):
+            TrainConfig(loss_chunk_tokens=bad_chunk)
+
+    ckpt = tmp_path / "step-000001"
+    ckpt.mkdir()
+    saved_cfg = TrainConfig(steps=5, recompute_granularity=None, loss_chunk_tokens=0)
+    (ckpt / "metadata.json").write_text(
+        json.dumps(
+            {
+                "schema": 2,
+                "step": 1,
+                "policy_version": {"weight_version": 1, "recipe_id": saved_cfg.policy_recipe_id},
+                "config": saved_cfg.to_dict(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    resumed_cfg = replace(saved_cfg, recompute_granularity="full", loss_chunk_tokens=512)
+    meta = resume_metadata(ckpt, resumed_cfg)
+    assert meta["step"] == 1
+
+
+@pytest.mark.parametrize(
+    "granularity,expected_overrides",
+    [
+        (None, {}),
+        ("selective", {"recompute_granularity": "selective"}),
+        (
+            "full",
+            {
+                "recompute_granularity": "full",
+                "recompute_method": "uniform",
+                "recompute_num_layers": 1,
+            },
+        ),
+    ],
+)
+def test_megatron_learner_wires_recompute_overrides(monkeypatch, granularity, expected_overrides):
+    import transformers
+
+    import qorerl.engines.megatron as meg_mod
+
+    recorded = {}
+
+    class DummyProvider:
+        def apply_overrides_and_finalize(self, **kwargs):
+            recorded["finalize_kwargs"] = kwargs
+
+        def provide_distributed_model(self, wrap_with_ddp=False):
+            model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
+            model.config = SimpleNamespace(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+                context_parallel_size=1,
+                sequence_parallel=False,
+                num_moe_experts=None,
+            )
+            return [model]
+
+    class DummyBridge:
+        def to_megatron_provider(self, load_weights=False):
+            return DummyProvider()
+
+        def load_hf_weights(self, modules):
+            recorded["loaded_weights"] = True
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda idx: None)
+    monkeypatch.setattr(torch.distributed, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(meg_mod, "_load_bridge_from_snapshot", lambda model, rev: DummyBridge())
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda model, revision=None: SimpleNamespace(
+            model_type="qwen3",
+            quantization_config=None,
+            vocab_size=32,
+            num_hidden_layers=2,
+        ),
+    )
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda model, revision=None: SimpleNamespace(pad_token_id=0, eos_token_id=1),
+    )
+    monkeypatch.setattr(
+        meg_mod.MegatronLearner,
+        "setup_optimizer",
+        lambda self, cfg, model, pad_id, device: SingleRankGRPOLearner.setup_optimizer(
+            self, cfg, model, pad_id, "cpu"
+        ),
+    )
+
+    cfg = TrainConfig(
+        learner_backend="megatron",
+        rollout_backend="vllm",
+        recipe_id="bf16-baseline-v1",
+        recompute_granularity=granularity,
+        loss_chunk_tokens=384,
+    )
+    learner = meg_mod.MegatronLearner(cfg)
+    tf_overrides = recorded["finalize_kwargs"]["overrides"]
+    for key in ("recompute_granularity", "recompute_method", "recompute_num_layers"):
+        assert tf_overrides.get(key) == expected_overrides.get(key)
+    report = learner.execution_report()
+    assert report["recompute_granularity"] == granularity
+    assert report["loss_chunk_tokens"] == 384
+    learner.rendezvous.cleanup()
+
+
+def test_long_cot_calibration_guards_cap_seq_len_and_diversify_groups():
+    cal_cfg = CalibrationConfig(max_rows=256, max_rows_per_group=64, max_seq_len=512)
+    assert cal_cfg.max_rows_per_group == 64
+    assert cal_cfg.max_seq_len == 512
+    with pytest.raises(ValueError, match="max_rows_per_group"):
+        CalibrationConfig(max_rows_per_group=0)
+    with pytest.raises(ValueError, match="max_seq_len"):
+        CalibrationConfig(max_seq_len=1)
+
+    trajectories = []
+    for gid in range(4):
+        prompt = tuple(range(1000 + gid * 100, 1000 + gid * 100 + 80))
+        for branch in range(2):
+            resp = tuple(
+                range(10_000 + gid * 1000 + branch * 400, 10_000 + gid * 1000 + branch * 400 + 2900)
+            )
+            trajectories.append(SimpleNamespace(group_id=gid, prompt_ids=prompt, response_ids=resp))
+
+    for strategy in ("balanced", "prefix"):
+        entries = list(
+            calibration_sequences(
+                trajectories,
+                256,
+                strategy=strategy,
+                max_rows_per_group=64,
+                max_seq_len=512,
+            )
+        )
+        per_group = {}
+        total = 0
+        for tokens, shared, gid, _ in entries:
+            assert len(tokens) <= 512
+            taken = len(tokens) - shared
+            per_group[gid] = per_group.get(gid, 0) + taken
+            total += taken
+        assert total == 256
+        assert set(per_group) == {0, 1, 2, 3}
+        assert all(count == 64 for count in per_group.values())
+
+    frozen = build_frozen_probe_plan(
+        trajectories,
+        64,
+        strategy="balanced",
+        max_rows_per_group=16,
+        max_seq_len=300,
+    )
+    assert frozen is not None
+    assert frozen["rows"] == 64
+    assert sum(len(positions) for _, _, positions in frozen["plan"]) == 64
+    assert all(len(tokens) <= 300 for _, tokens, _ in frozen["plan"])
+
+    learner = SimpleNamespace(
+        cfg=SimpleNamespace(is_cpu_test=True, calibration=cal_cfg),
+        model=torch.nn.Linear(4, 4),
+        device="cpu",
+        recipe_installation=None,
+        recipe_state=SimpleNamespace(targets={}),
+        logits=lambda ids: torch.zeros(ids.shape[0], ids.shape[1], 16),
+    )
+    replay = CalibrationReplay(
+        learner,
+        trajectories,
+        256,
+        sampling_strategy="balanced",
+        use_select=True,
+    )
+    assert replay.total_rows == 256
+    assert replay.coverage["prompt_groups"] == 4
+    assert all(len(tokens) <= 512 for tokens, _ in replay.sequences)
+
+
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        ("Step 1. \\boxed{\\frac{1 + \\sqrt{5}}{2}}", "\\frac{1 + \\sqrt{5}}{2}"),
+        ("Sub-result \\boxed{12}, final answer \\boxed{42}.", "42"),
+        ("<think>\nMaybe \\boxed{99}? Wait, 6*7=42.\n</think>\n\nTherefore \\boxed{42}.", "42"),
+        ("<think>\nScratch \\boxed{42} still thinking without closing tag...", None),
+        ("Truncated \\boxed{\\frac{1}{2", None),
+        ("</think>\nFinal Answer: -3/4.", "-3/4"),
+        ("Work...\n#### 204", "204"),
+    ],
+)
+def test_extract_math_answer_handles_thinking_and_nested_boxed(response, expected):
+    assert extract_math_answer(response) == expected
+
+
+def test_extract_boxed_answer_handles_escaped_braces():
+    assert extract_boxed_answer(r"Set is \boxed{\{1, 2, 3\}}.") == r"\{1, 2, 3\}"
+
+
+@pytest.mark.parametrize(
+    "pred,gold,equal",
+    [
+        ("33", "033", True),
+        ("0.75", r"\frac{3}{4}", True),
+        ("3/4", r"\dfrac{6}{8}", True),
+        (r"-2\frac{3}{4}", "-2.75", True),
+        (r"-2\frac{3}{4}", "-11/4", True),
+        ("11111111100", r"11,\! 111,\! 111,\! 100", True),
+        ("1234", "1, 234", False),
+        (r"(3, \frac{\pi}{2})", r"\left( 3, \frac{\pi}{2} \right)", True),
+        (r"2\sqrt3", r"2\sqrt{3}", True),
+        ("x = 5", "5", True),
+        ("Evelyn", r"\text{Evelyn}", True),
+        ("45", r"45^\circ", True),
+        ("42", "43", False),
+    ],
+)
+def test_math_answers_equal_rational_and_latex_equivalence(pred, gold, equal):
+    assert math_answers_equal(pred, gold) is equal
+
+
+def test_math_task_batch_eval_metrics_and_factory(tmp_path, monkeypatch):
+    train_rows = [
+        {"question": f"Compute 6 * {i}", "answer": str(6 * i)} for i in range(1, 9)
+    ]
+    eval_rows = [
+        {"problem": r"Find \frac{6}{8}", "answer": r"\frac{3}{4}"},
+        {"problem": "AIME sample", "answer": "033"},
+    ]
+    train_bytes = "".join(json.dumps(r) + "\n" for r in train_rows).encode("utf-8")
+    eval_bytes = "".join(json.dumps(r) + "\n" for r in eval_rows).encode("utf-8")
+    train_path = tmp_path / "train.jsonl"
+    eval_path = tmp_path / "eval.jsonl"
+    train_path.write_bytes(train_bytes)
+    eval_path.write_bytes(eval_bytes)
+    train_sha = hashlib.sha256(train_bytes).hexdigest()
+    eval_sha = hashlib.sha256(eval_bytes).hexdigest()
+
+    recorded_thinking = []
+
+    def fake_from_pretrained(model, revision=None):
+        def apply_chat_template(messages, **kwargs):
+            recorded_thinking.append(kwargs["enable_thinking"])
+            assert "\\boxed{}" in messages[0]["content"]
+            return [10, 11, 12]
+
+        return SimpleNamespace(apply_chat_template=apply_chat_template)
+
+    import transformers
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", fake_from_pretrained)
+
+    cfg = TrainConfig(
+        learner_backend="megatron",
+        rollout_backend="vllm",
+        task_id="math",
+        task_options={"data_path": str(train_path), "sha256": train_sha, "enable_thinking": True},
+        max_new_tokens=3072,
+        max_model_len=4096,
+        eval_every=10,
+        eval_options={
+            "data_path": str(eval_path),
+            "sha256": eval_sha,
+            "max_new_tokens": 3072,
+            "enable_thinking": False,
+        },
+    )
+    task = make_task(cfg)
+    assert isinstance(task, MathTask)
+    batch = task.batch(1, 4, 42)
+    assert len(batch) == 4
+    assert recorded_thinking == [True, True, True, True]
+
+    recorded_thinking.clear()
+    eval_prompts, limit = make_eval_suite(cfg, task)
+    assert limit == 3072
+    assert len(eval_prompts) == 2
+    assert recorded_thinking == [False, False]
+
+    prompts = [Prompt(0, (1,), r"\frac{3}{4}"), Prompt(1, (2,), "033")]
+    trajs = [
+        SimpleNamespace(group_id=0, text="<think>\n6/8 = 0.75\n</think>\n\\boxed{0.75}"),
+        SimpleNamespace(group_id=1, text="<think>\n33 without closing think tag \\boxed{33}"),
+    ]
+    assert MathTask.rewards(prompts, trajs).tolist() == [1.0, 0.0]
+    metrics = MathTask.metrics(trajs)
+    assert metrics["thinking_closed_fraction"] == pytest.approx(0.5)
+    assert metrics["final_answer_valid_fraction"] == pytest.approx(0.5)
+
+    with pytest.raises(ValueError, match="SHA256"):
+        load_math_rows(train_path, "0" * 64)
+
+
+def test_prepare_math_dapo_cleaning_and_deduplication():
+    wrapped = [
+        {
+            "role": "user",
+            "content": (
+                "Solve the following math problem step by step. The last line of your response "
+                "should be of the form Answer: $Answer (without quotes) where $Answer is the "
+                "answer to the problem.\n\n"
+                "Find the number of positive divisors of $360$.\n\n"
+                'Remember to put your answer on its own line after "Answer:".'
+            ),
+        }
+    ]
+    assert clean_dapo_question(wrapped) == "Find the number of positive divisors of $360$."
+
+    raw_rows = [
+        {"prompt": wrapped, "reward_model": {"ground_truth": "24"}},
+        {"prompt": wrapped, "reward_model": {"ground_truth": "24"}},
+        {"prompt": [{"role": "user", "content": "What is 7 + 8?"}], "reward_model": {"ground_truth": "15"}},
+    ]
+    parsed = [extract_dapo_row(r) for r in raw_rows]
+    unique = deduplicate_rows([r for r in parsed if r is not None])
+    assert len(unique) == 2
+    assert unique[0]["question"] == "Find the number of positive divisors of $360$."
+    assert unique[0]["answer"] == "24"
+    payload, indices = subset_jsonl(unique, 2, seed=42)
+    assert indices == [0, 1]
+    assert len(payload.splitlines()) == 2
+
+
+def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
+    data_dir = tmp_path / "math_data"
+    data_dir.mkdir()
+    train_bytes = b'{"question": "1+1", "answer": "2"}\n'
+    eval_bytes = b'{"question": "2+2", "answer": "4"}\n'
+    (data_dir / "train.jsonl").write_bytes(train_bytes)
+    (data_dir / "eval.jsonl").write_bytes(eval_bytes)
+    manifest = {
+        "schema": 1,
+        "splits": {
+            "train": {
+                "data_path": "train.jsonl",
+                "sha256": hashlib.sha256(train_bytes).hexdigest(),
+                "count": 1,
+            },
+            "math500": {
+                "data_path": "eval.jsonl",
+                "sha256": hashlib.sha256(eval_bytes).hexdigest(),
+                "count": 1,
+            },
+            "test": {
+                "data_path": "eval.jsonl",
+                "sha256": hashlib.sha256(eval_bytes).hexdigest(),
+                "count": 1,
+            },
+        },
+    }
+    (data_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    suite_dir = tmp_path / "suite"
+    args = argparse.Namespace(
+        suite=str(suite_dir),
+        env_root="/opt/qorerl/envs",
+        hf_home="/workspace/hf_cache",
+        data_dir=str(data_dir),
+        task_id="math",
+        eval_split="math500",
+        enable_thinking=True,
+        worker_placement="separate",
+        rollout_workers=1,
+        gpu_memory_utilization=0.80,
+        recompute_granularity="full",
+        loss_chunk_tokens=512,
+        seed=42,
+        steps=60,
+        prompts_per_step=16,
+        group_size=8,
+        max_new_tokens=3072,
+        max_model_len=4096,
+        learning_rate=1e-6,
+        rpc_timeout=3600.0,
+        keep_pt_blobs=False,
+        eval_every=20,
+        calibration_every=10,
+        first_calibration_step=1,
+        scope="mlp_full_36",
+        alpha_candidates="0.25,0.5",
+        allow_all_fitted=False,
+        min_select_group_improve_fraction=0.6,
+        min_factor_log2_drift=0.25,
+        two_stage_refine_top_layers=2,
+        drift_trigger_kl_ratio=1.15,
+        drift_trigger_metric_ratio=1.25,
+        compare_local=False,
+        frozen_probe_rows=64,
+        hadamard_block_size=128,
+        max_rows=1024,
+        max_rows_per_group=128,
+        max_seq_len=1024,
+        max_singleton_layers=5,
+    )
+    longcot_runner.prepare(args)
+
+    suite_manifest = json.loads((suite_dir / "suite_manifest.json").read_text(encoding="utf-8"))
+    assert suite_manifest["arms"] == ["bf16", "direct_nvfp4", "nvfp4_hadamard", "nvfp4_selective_sq"]
+    assert suite_manifest["worker_placement"] == "separate"
+    assert suite_manifest["rollout_workers"] == 1
+
+    sq_cfg = TrainConfig.load(suite_dir / "nvfp4_selective_sq.json")
+    assert sq_cfg.worker_placement == "separate"
+    assert sq_cfg.rollout_workers == 1
+    assert sq_cfg.recompute_granularity == "full"
+    assert sq_cfg.loss_chunk_tokens == 512
+    assert sq_cfg.max_new_tokens == 3072
+    assert sq_cfg.max_model_len == 4096
+    assert sq_cfg.task_options["enable_thinking"] is True
+    assert sq_cfg.active_calibration.max_rows_per_group == 128
+    assert sq_cfg.active_calibration.max_seq_len == 1024
+    assert (
+        sq_cfg.rollout_runtime_env["env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    )
+    assert (
+        sq_cfg.learner_runtime_env["env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    )
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert longcot_runner._resolve_visible_devices(suite_manifest) == ["0", "1"]
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    with pytest.raises(RuntimeError, match="requires 2 visible GPUs"):
+        longcot_runner._resolve_visible_devices(suite_manifest)
