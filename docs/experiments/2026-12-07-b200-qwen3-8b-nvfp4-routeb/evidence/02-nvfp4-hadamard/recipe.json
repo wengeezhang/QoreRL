@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "name": "nvfp4-hadamard-mlp-v1",
+  "scope": "mlp",
+  "layers": null,
+  "hadamard_block_size": 128,
+  "seed": 42,
+  "transform": "block-rht-dh-v1",
+  "quantization": "e2m1-e4m3-block16",
+  "identity": "nvfp4-hadamard-mlp-v1:09e88d142d973fc7"
+}
