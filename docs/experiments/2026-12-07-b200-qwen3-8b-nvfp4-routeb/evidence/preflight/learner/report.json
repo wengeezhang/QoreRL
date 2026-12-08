@@ -1,0 +1,76 @@
+{
+  "schema": 1,
+  "scope": "environment_preflight",
+  "result": "passed",
+  "model": "Qwen/Qwen3-8B",
+  "model_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "precision": "nvfp4",
+  "placement": "collocate",
+  "role": "learner",
+  "environment": {
+    "pid": 592,
+    "python": "3.12.13",
+    "platform": "Linux-6.8.0-147-generic-x86_64-with-glibc2.39",
+    "packages": {
+      "torch": "2.13.0",
+      "ray": "2.49.2",
+      "transformers": "5.12.1",
+      "transformer_engine": "2.18.0",
+      "megatron-core": "0.19.2",
+      "megatron-bridge": "0.6.2",
+      "vllm": null
+    },
+    "cuda_build": "13.0",
+    "cuda_available": true,
+    "numerical_environment": {
+      "VLLM_BATCH_INVARIANT": null,
+      "NVTE_FLASH_ATTN": null,
+      "NVTE_FUSED_ATTN": null,
+      "NVTE_UNFUSED_ATTN": null
+    },
+    "devices": [
+      {
+        "index": 0,
+        "name": "NVIDIA B200",
+        "capability": [
+          10,
+          0
+        ],
+        "total_bytes": 191495471104,
+        "allocated_bytes": 0,
+        "reserved_bytes": 0,
+        "peak_allocated_bytes": 0,
+        "peak_reserved_bytes": 0
+      }
+    ],
+    "memory_scope": "Per-process PyTorch allocator; excludes non-PyTorch and simultaneous device peaks"
+  },
+  "checks": [
+    {
+      "name": "native_backend",
+      "status": "pass",
+      "detail": "Expected Megatron + vLLM, not CPU simulation."
+    },
+    {
+      "name": "visible_gpus",
+      "status": "pass",
+      "detail": "Visible 1; required 1 for role=learner."
+    },
+    {
+      "name": "packages",
+      "status": "pass",
+      "detail": "Versions recorded; presence is not ABI compatibility."
+    },
+    {
+      "name": "native_format",
+      "status": "pass",
+      "detail": "nvfp4 hardware and TE API checks passed."
+    }
+  ],
+  "not_assessed": [
+    "Model loading and engine ABI compatibility",
+    "Memory coexistence under load",
+    "Native forward/backward execution",
+    "Numerical correctness and learning quality"
+  ]
+}

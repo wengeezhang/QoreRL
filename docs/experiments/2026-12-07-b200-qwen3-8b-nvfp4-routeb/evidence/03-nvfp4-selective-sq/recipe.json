@@ -1,0 +1,12 @@
+{
+  "schema": 2,
+  "name": "nvfp4-smoothquant-mlp-v1",
+  "scope": "mlp",
+  "layers": null,
+  "hadamard_block_size": null,
+  "seed": 0,
+  "transform": "smoothquant-input-channel-v1",
+  "quantization": "e2m1-e4m3-block16",
+  "allow_layer_expansion": true,
+  "identity": "nvfp4-smoothquant-mlp-v1:cbcef5ec989b8729"
+}
