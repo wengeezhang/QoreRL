@@ -11,7 +11,39 @@
 
 QoreRL is a quantization-native reinforcement learning framework being built to make low-precision methods easier to reproduce, compare, and use in practical RL training.
 
-It organizes low-precision RL around three pillars: **tested, composable precision recipes** (`MXFP8`, `NVFP4`, rotations, scaling, and mismatch corrections), **numerical diagnostics with guided checkpoint recovery** (observe a run, preserve recoverable state when alerts trigger, review measured evidence, and adjust the recipe before resuming), and **long-term research toward automatic precision adaptation**.
+It bridges quantization research and real-world post-training — reducing RL compute cost while preserving learning quality, numerical stability, and recoverable state across training and rollout engines.
+
+## What QoreRL is building
+
+### 1. Reproducible methods and configurable recipes
+
+Implement selected methods from existing and emerging research, reproduce their behavior, and expose them as individual options or tested combinations. A **precision recipe** specifies which computations use which numerical methods, together with any transformations and execution requirements (scope across Fprop/Dgrad/Wgrad/rollout, measured native-kernel evidence, hardware/engine compatibility, and quality/memory/wall-time tradeoffs). Unsupported combinations fail configuration validation rather than silently falling back.
+
+### 2. Numerical diagnostics and guided recovery
+
+Help users understand what happened, preserve useful training progress, and try supported adjustments without rebuilding their experiment by hand. Reports separate **measured symptoms**, **possible causes**, and **candidate actions**, while preserving clean **recovery checkpoints** (model, optimizer, scheduler, RNG/data, and active recipe transform state) separately from anomaly **incident artifacts**. Forward-policy recipe changes validate compatibility and coordinate learner and rollout state before resuming.
+
+### 3. Continuous research toward automatic adaptation
+
+Progress from **human-selected adjustments**, to **controlled candidate comparisons and recommendations**, and toward **automatic actions within explicitly validated conditions and budgets** — preserving triggering evidence, configuration changes, and measured outcomes at every step. No intervention is assumed harmless before measurement.
+
+<details>
+<summary><b>Using the calibration workflow & evaluation principles</b></summary>
+
+#### Using the calibration workflow
+
+Choose the low-precision target scope (`*-mlp-down-v1` with `recipe_options.layers` or `*-mlp-v1` across all 36 full MLPs). During calibration windows, the learner evaluates active vs. candidate transforms on held-out activation rows. In manual mode (`approval: "manual"`), training saves the proposal with a recovery checkpoint and exits; resume with `--accept-candidate <ID>` to synchronize across learner and rollout workers, or `--reject-candidate <ID>` to continue unchanged. Automatic mode (`approval: "auto"`) uses the exact same evidence, gating, checkpoint, and publication path. See the [Dynamic SmoothQuant workflow guide](docs/recipes/dynamic-smoothquant.md).
+
+#### Evaluation principles
+
+- **Measure more than tensor error**: include operator outputs, gradient behavior, train–rollout `|Δlog p|`, and end-to-end RL learning quality.
+- **Separate evidence from hypotheses**: smaller outliers or lower Euclidean logits L2 do not automatically imply lower softmax Policy-KL or better RL reward.
+- **Use real execution paths & count the full cost**: measure native kernels (`MXFP8` / `NVFP4`), observation, candidate evaluation, transform overhead, weight refit/sync, memory, and total wall-clock time.
+- **Keep a baseline and a fallback**: selection and acceptance splits remain strictly separated, and recovery itself is tested.
+
+</details>
+
+## Current progress
 
 > **Current implementation (`v0.1.0`).** Synchronous GRPO on Ray (**Megatron-Core / Transformer Engine 2.18 + vLLM**) supports scoped low-precision execution (`MXFP8` by default, native `NVFP4` selectable) on either MLP down projections (`*-mlp-down-v1`) or full Transformer MLPs (`*-mlp-v1`: `gate_up_proj + down_proj`, `78.3%` linear FLOPs), fixed block Hadamard rotations, and selective Policy-KL dynamic SmoothQuant (with Frozen-Input drift probing, anti-overfitting group consistency, `min(bf16, live)` phantom-spike filtering, two-stage refinement, and `<2s` drift-triggered refresh). Users can pause with measured evidence and resume after review, or run auto-approved calibration. Single-seed native B200 evidence is archived below; multi-seed, long-CoT, and additional RL-mismatch recipes remain ongoing.
 
@@ -84,36 +116,6 @@ This catalog tracks quantization methods, error-mitigation techniques, and RL co
 </details>
 
 Methods that alter the forward policy must be supported consistently by training, export, and rollout; backward-only methods remain learner-specific. Recipe Insights is shared measurement tooling across recipes rather than another quantization recipe, and each implemented recipe gains measured quality/cost comparisons and a documented compatibility scope before being recommended.
-
-## What QoreRL is building
-
-### 1. Reproducible methods and configurable recipes
-
-Implement selected methods from existing and emerging research, reproduce their behavior, and expose them as individual options or tested combinations. A **precision recipe** specifies which computations use which numerical methods, together with any transformations and execution requirements (scope across Fprop/Dgrad/Wgrad/rollout, measured native-kernel evidence, hardware/engine compatibility, and quality/memory/wall-time tradeoffs). Unsupported combinations fail configuration validation rather than silently falling back.
-
-### 2. Numerical diagnostics and guided recovery
-
-Help users understand what happened, preserve useful training progress, and try supported adjustments without rebuilding their experiment by hand. Reports separate **measured symptoms**, **possible causes**, and **candidate actions**, while preserving clean **recovery checkpoints** (model, optimizer, scheduler, RNG/data, and active recipe transform state) separately from anomaly **incident artifacts**. Forward-policy recipe changes validate compatibility and coordinate learner and rollout state before resuming.
-
-### 3. Continuous research toward automatic adaptation
-
-Progress from **human-selected adjustments**, to **controlled candidate comparisons and recommendations**, and toward **automatic actions within explicitly validated conditions and budgets** — preserving triggering evidence, configuration changes, and measured outcomes at every step. No intervention is assumed harmless before measurement.
-
-<details>
-<summary><b>Using the calibration workflow & evaluation principles</b></summary>
-
-### Using the calibration workflow
-
-Choose the low-precision target scope (`*-mlp-down-v1` with `recipe_options.layers` or `*-mlp-v1` across all 36 full MLPs). During calibration windows, the learner evaluates active vs. candidate transforms on held-out activation rows. In manual mode (`approval: "manual"`), training saves the proposal with a recovery checkpoint and exits; resume with `--accept-candidate <ID>` to synchronize across learner and rollout workers, or `--reject-candidate <ID>` to continue unchanged. Automatic mode (`approval: "auto"`) uses the exact same evidence, gating, checkpoint, and publication path. See the [Dynamic SmoothQuant workflow guide](docs/recipes/dynamic-smoothquant.md).
-
-### Evaluation principles
-
-- **Measure more than tensor error**: include operator outputs, gradient behavior, train–rollout `|Δlog p|`, and end-to-end RL learning quality.
-- **Separate evidence from hypotheses**: smaller outliers or lower Euclidean logits L2 do not automatically imply lower softmax Policy-KL or better RL reward.
-- **Use real execution paths & count the full cost**: measure native kernels (`MXFP8` / `NVFP4`), observation, candidate evaluation, transform overhead, weight refit/sync, memory, and total wall-clock time.
-- **Keep a baseline and a fallback**: selection and acceptance splits remain strictly separated, and recovery itself is tested.
-
-</details>
 
 ## Development
 
