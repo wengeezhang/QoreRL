@@ -86,6 +86,25 @@ class MegatronLearner(SingleRankGRPOLearner):
         self.modules = provider.provide_distributed_model(wrap_with_ddp=False)
         if len(self.modules) != 1:
             raise ValueError("This adapter implements one Megatron rank, not pipeline parallel training")
+        raw_model = self.modules[0].module if hasattr(self.modules[0], "module") else self.modules[0]
+        if cfg.recompute_granularity is not None:
+            actual_recompute = getattr(raw_model.config, "recompute_granularity", None)
+            if actual_recompute != cfg.recompute_granularity:
+                raise RuntimeError(
+                    f"Megatron provider did not apply recompute_granularity={cfg.recompute_granularity!r} "
+                    f"(got {actual_recompute!r})"
+                )
+            try:
+                from megatron.core.tensor_parallel.random import (
+                    get_cuda_rng_tracker,
+                    model_parallel_cuda_manual_seed,
+                )
+
+                tracker = get_cuda_rng_tracker()
+                if hasattr(tracker, "is_initialized") and not tracker.is_initialized():
+                    model_parallel_cuda_manual_seed(cfg.seed)
+            except ImportError:
+                pass
         self.bridge.load_hf_weights(self.modules)
         self._conversion_tasks = (
             self.bridge.get_conversion_tasks(self.modules)

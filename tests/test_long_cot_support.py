@@ -38,7 +38,14 @@ from qorerl.training.objective import (
 from qorerl.training.tasks import make_eval_suite, make_task
 from qorerl.validation import validate_run
 from scripts.b200 import compare_8b_longcot_nvfp4 as longcot_runner
-from scripts.b200.prepare_math import clean_dapo_question, deduplicate_rows, extract_dapo_row, subset_jsonl
+from scripts.b200.prepare_math import (
+    clean_dapo_question,
+    deduplicate_rows,
+    extract_dapo_row,
+    filter_overlong_prompts,
+    max_prompt_token_length,
+    subset_jsonl,
+)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -151,12 +158,16 @@ def test_megatron_learner_wires_recompute_overrides(monkeypatch, granularity, ex
 
         def provide_distributed_model(self, wrap_with_ddp=False):
             model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
+            applied = recorded.get("finalize_kwargs", {}).get("overrides", {})
             model.config = SimpleNamespace(
                 tensor_model_parallel_size=1,
                 pipeline_model_parallel_size=1,
                 context_parallel_size=1,
                 sequence_parallel=False,
                 num_moe_experts=None,
+                recompute_granularity= (
+                    None if recorded.get("drop_recompute") else applied.get("recompute_granularity")
+                ),
             )
             return [model]
 
@@ -209,6 +220,11 @@ def test_megatron_learner_wires_recompute_overrides(monkeypatch, granularity, ex
     assert report["recompute_granularity"] == granularity
     assert report["loss_chunk_tokens"] == 384
     learner.rendezvous.cleanup()
+
+    if granularity is not None:
+        recorded["drop_recompute"] = True
+        with pytest.raises(RuntimeError, match="did not apply recompute_granularity"):
+            meg_mod.MegatronLearner(cfg)
 
 
 def test_long_cot_calibration_guards_cap_seq_len_and_diversify_groups():
@@ -857,3 +873,146 @@ def test_validate_run_streams_large_trajectories_beyond_16_mib(tmp_path):
     assert (tmp_path / "trajectories.jsonl").stat().st_size > 16 * 1024 * 1024
     result = validate_run(tmp_path, max_logprob_gap=0.01, check_checkpoints=True)
     assert result["result"] == "passed", result
+
+
+def test_update_enables_model_train_mode_for_recompute_and_restores_eval():
+    cfg_recomp = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        recipe_id="fp32-test-v1",
+        model="cpu-copy",
+        group_size=2,
+        prompts_per_step=2,
+        micro_batch_size=1,
+        max_new_tokens=8,
+        max_model_len=16,
+        recompute_granularity="full",
+    )
+    learner = _CPULearner(cfg_recomp)
+    assert learner.model.training is False
+
+    pv = learner.policy_version
+    trajs = [
+        Trajectory(
+            group_id=idx // 2,
+            sample_id=idx % 2,
+            prompt_ids=(1, 2),
+            response_ids=(4, 5, 6),
+            behavior_log_probs=(-2.0, -2.0, -2.0),
+            text="x",
+            finish_reason="stop",
+            policy_version=pv,
+        )
+        for idx in range(4)
+    ]
+    # Group 0 active (+1, -1); Group 1 zero-advantage (0, 0)
+    rewards = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    advantages = compute_group_advantages(rewards, group_size=2)
+    batch = TrainingBatch(trajs, rewards, advantages, pv)
+
+    seen_training_modes = []
+    orig_logits = learner.logits
+
+    def spy_logits(input_ids):
+        seen_training_modes.append((learner.model.training, torch.is_grad_enabled()))
+        return orig_logits(input_ids)
+
+    learner.logits = spy_logits
+    learner.update(batch)
+    # Active micro-batches run in train() mode with grad; zero-adv micro-batches stay in eval() + no_grad
+    assert seen_training_modes == [(True, True), (True, True), (False, False), (False, False)]
+    assert learner.model.training is False
+
+    # Even if forward raises, model.eval() is restored via finally
+    def boom_logits(_input_ids):
+        assert learner.model.training is True
+        raise RuntimeError("synthetic forward failure")
+
+    learner.logits = boom_logits
+    batch2 = TrainingBatch(
+        [replace(t, policy_version=learner.policy_version) for t in trajs],
+        rewards,
+        advantages,
+        learner.policy_version,
+    )
+    with pytest.raises(RuntimeError, match="synthetic forward failure"):
+        learner.update(batch2)
+    assert learner.model.training is False
+
+
+def test_prepare_math_overlong_prompt_filter_and_calibration_coverage_loader(tmp_path):
+    from qorerl.observability.calibration import load_calibration
+
+    class FakeTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return list(range(len(messages[0]["content"].split())))
+
+    tok = FakeTokenizer()
+    rows = [
+        {"question": "short problem", "answer": "1"},
+        {"question": " ".join(["very"] * 40), "answer": "2"},
+        {"question": "medium one here", "answer": "3"},
+    ]
+    kept, dropped, max_kept = filter_overlong_prompts(rows, tok, max_prompt_tokens=25)
+    assert len(kept) == 2
+    assert dropped == 1
+    assert max_kept <= 25
+    assert max_prompt_token_length(rows, tok) > 40
+
+    run_dir = tmp_path / "cal_run"
+    run_dir.mkdir()
+    (run_dir / "config.json").write_text(
+        json.dumps(
+            TrainConfig(
+                learner_backend="megatron",
+                rollout_backend="vllm",
+                recipe_id="smoothquant-mlp-v1",
+            ).to_dict()
+        ),
+        encoding="utf-8",
+    )
+    event = {
+        "event": "evaluated",
+        "evaluation_id": "ev1",
+        "step": 1,
+        "optimizer_steps": 1,
+        "policy": {"weight_version": 1, "recipe_id": "smoothquant-mlp-v1"},
+        "sample_policy": {"weight_version": 0, "recipe_id": "smoothquant-mlp-v1"},
+        "evaluation_seconds": 1.2,
+        "evidence": [],
+        "comparison": {
+            "scope": "model_logits",
+            "reference": "full_model_bf16",
+            "activation_source": "full_model_bf16",
+            "status": "no_gain",
+            "reason": "no_changed_factors",
+            "targets": [],
+            "fit_rows": 512,
+            "heldout_rows": 256,
+            "reference_execution": "bf16",
+            "current_relative_l2": 0.05,
+            "candidate_relative_l2": None,
+            "relative_improvement": None,
+            "coverage": {
+                "sampling_strategy": "balanced",
+                "position_sampling": "strided",
+                "position_span_max": 5840,
+                "split_granularity": "prompt_group",
+                "prompt_groups": 8,
+                "fit_prompt_rows": 4,
+                "fit_response_rows": 508,
+                "select_prompt_rows": 2,
+                "select_response_rows": 254,
+                "select_rows": 256,
+                "heldout_prompt_rows": 2,
+                "heldout_response_rows": 254,
+            },
+        },
+    }
+    (run_dir / "calibration.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+    warnings = []
+    loaded = load_calibration([run_dir], warnings, tail=False)
+    assert not warnings
+    cov = loaded["evaluations"][0]["comparison"]["coverage"]
+    assert cov["position_sampling"] == "strided"
+    assert cov["position_span_max"] == 5840
