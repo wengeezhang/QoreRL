@@ -4,6 +4,7 @@ Native distributed learners should implement LearnerEngine using their backend's
 optimizer and schedules, rather than inherit this single-rank implementation.
 """
 
+import gc
 import io
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
@@ -285,9 +286,74 @@ class SingleRankGRPOLearner:
             self.master_parameters, lr=cfg.learning_rate, weight_decay=0.0, fused=use_fused
         )
         self.optimizer_steps = 0
+        self._sleeping = False
+        self._offload_records = None
         # These adapters disable dropout; eval() retains autograd and removes an
         # avoidable difference between tokenwise generation and teacher forcing.
         self.model.eval()
+
+    def _require_awake(self):
+        if getattr(self, "_sleeping", False):
+            raise RuntimeError("Learner is sleeping on CPU; call wake_up() before GPU execution")
+
+    def sleep(self):
+        """Offload model weights, FP32 masters, AdamW states, and recipe caches to CPU RAM."""
+        if getattr(self, "_sleeping", False):
+            return
+        self.model.eval()
+        self.model.zero_grad(set_to_none=True)
+        self.optimizer.zero_grad(set_to_none=True)
+        if str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.device)
+            with torch.no_grad():
+                offloaded_params = []
+                for param in self.model.parameters():
+                    if param.device.type == "cuda":
+                        offloaded_params.append((param, param.device))
+                        param.data = param.data.detach().to("cpu")
+                    param.grad = None
+                offloaded_masters = []
+                for master in self.master_parameters:
+                    if master.device.type == "cuda":
+                        offloaded_masters.append((master, master.device))
+                        master.data = master.data.detach().to("cpu")
+                    master.grad = None
+                offloaded_opt_states = []
+                for state in self.optimizer.state.values():
+                    if not isinstance(state, dict):
+                        continue
+                    for key, val in state.items():
+                        if isinstance(val, torch.Tensor) and val.device.type == "cuda":
+                            offloaded_opt_states.append((state, key, val.device))
+                            state[key] = val.detach().to("cpu")
+                self._offload_records = (offloaded_params, offloaded_masters, offloaded_opt_states)
+            installation = getattr(self, "recipe_installation", None)
+            if installation is not None and hasattr(installation, "state"):
+                installation.state.clear_device_caches()
+            elif hasattr(self, "recipe_state"):
+                self.recipe_state.clear_device_caches()
+            gc.collect()
+            torch.cuda.empty_cache()
+        self._sleeping = True
+
+    def wake_up(self):
+        """Restore offloaded model weights, FP32 masters, and AdamW states back to GPU."""
+        if not getattr(self, "_sleeping", False):
+            return
+        records = getattr(self, "_offload_records", None)
+        if records is not None:
+            offloaded_params, offloaded_masters, offloaded_opt_states = records
+            with torch.no_grad():
+                for param, dev in offloaded_params:
+                    param.data = param.data.to(dev)
+                for master, dev in offloaded_masters:
+                    master.data = master.data.to(dev)
+                for state, key, dev in offloaded_opt_states:
+                    state[key] = state[key].to(dev)
+            self._offload_records = None
+            if str(self.device).startswith("cuda"):
+                torch.cuda.synchronize(self.device)
+        self._sleeping = False
 
     def logits(self, input_ids):
         raise NotImplementedError
@@ -337,6 +403,7 @@ class SingleRankGRPOLearner:
     @torch.no_grad()
     def prepare_candidate(self, batch, *, force_refresh=False):
         """Replay a bounded activation window and let the recipe evaluate a possible update."""
+        self._require_awake()
         from qorerl.recipes.calibration import outlier_report
 
         config = self.cfg.calibration
@@ -389,6 +456,7 @@ class SingleRankGRPOLearner:
 
     def apply_candidate(self, artifact, *, initial=False):
         """Install the recipe payload and expose its new identity for weight publication."""
+        self._require_awake()
         handler = self.cfg.recipe.candidate_handler
         if handler is None:
             raise ValueError("This recipe cannot apply candidates")
@@ -399,6 +467,7 @@ class SingleRankGRPOLearner:
         return self.policy_version
 
     def update(self, batch):
+        self._require_awake()
         if batch.policy_version != self.policy_version:
             raise ValueError(
                 f"Learner policy {self.policy_version} cannot consume batch {batch.policy_version}"

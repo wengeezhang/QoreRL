@@ -227,6 +227,13 @@ class VLLMRecipeInstallation:
     def invalidate(self):
         self._ready = False
 
+    def clear_caches(self):
+        """Drop packed low-precision weight carriers and device scale caches before sleep."""
+        self.invalidate()
+        for method in self.methods:
+            method.carrier = None
+        self.state.clear_device_caches()
+
     @torch.no_grad()
     def refresh(self):
         self.invalidate()

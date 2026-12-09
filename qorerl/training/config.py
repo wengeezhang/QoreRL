@@ -35,6 +35,7 @@ class TrainConfig:
     max_model_len: int = 512
     rollout_workers: int = 1
     worker_placement: str = "separate"
+    collocate_offload: bool = False
     gpu_memory_utilization: float | None = None
     recompute_granularity: str | None = None
     loss_chunk_tokens: int = 512
@@ -114,15 +115,22 @@ class TrainConfig:
             raise ValueError("loss_chunk_tokens must be a nonnegative integer")
         if self.worker_placement not in ("separate", "collocate"):
             raise ValueError("worker_placement must be separate or collocate")
+        if type(self.collocate_offload) is not bool:
+            raise ValueError("collocate_offload must be a bool")
+        if self.collocate_offload and self.worker_placement != "collocate":
+            raise ValueError("collocate_offload requires worker_placement='collocate'")
         if self.worker_placement == "collocate" and self.rollout_workers != 1:
             raise ValueError("collocate currently requires exactly one rollout worker")
         if self.gpu_memory_utilization is None:
             # Reserve room for learner parameters, optimizer state and activations
-            # when both engines remain resident on one GPU. This is a budget,
-            # not a guarantee that a particular model or batch will fit.
-            object.__setattr__(
-                self, "gpu_memory_utilization", 0.2 if self.worker_placement == "collocate" else 0.7
+            # when both engines remain resident on one GPU, or allow full KV cache
+            # sizing when bidirectional offload puts the learner to sleep first.
+            default_util = (
+                0.75
+                if self.worker_placement == "collocate" and self.collocate_offload
+                else (0.2 if self.worker_placement == "collocate" else 0.7)
             )
+            object.__setattr__(self, "gpu_memory_utilization", default_util)
         pair = (self.learner_backend, self.rollout_backend)
         if pair not in {("megatron", "vllm"), ("torch_test", "torch_test")}:
             raise ValueError("Supported pairs: megatron/vllm or explicit torch_test/torch_test")

@@ -147,6 +147,7 @@ class MegatronLearner(SingleRankGRPOLearner):
         return {down_proj_name(i): layer.mlp.linear_fc2 for i, layer in enumerate(layers)}
 
     def export_weights(self):
+        self._require_awake()
         # Any prior publication barrier has already completed before a new export begins.
         _cleanup_all_mmap_paths()
         if self.recipe_installation is not None:

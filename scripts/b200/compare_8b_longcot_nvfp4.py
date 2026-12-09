@@ -82,6 +82,11 @@ def prepare(args):
         eval_options["enable_thinking"] = bool(args.enable_thinking)
 
     clip_high = args.clip_epsilon_high if args.clip_epsilon_high > 0 else None
+    raw_offload = getattr(args, "collocate_offload", None)
+    collocate_offload = (args.worker_placement == "collocate") if raw_offload is None else bool(raw_offload)
+    gpu_mem_util = args.gpu_memory_utilization
+    if gpu_mem_util is None:
+        gpu_mem_util = 0.75 if collocate_offload else (0.20 if args.worker_placement == "collocate" else 0.80)
     shared = dict(
         learner_backend="megatron",
         rollout_backend="vllm",
@@ -107,7 +112,8 @@ def prepare(args):
         loss_chunk_tokens=args.loss_chunk_tokens,
         rollout_workers=args.rollout_workers,
         worker_placement=args.worker_placement,
-        gpu_memory_utilization=args.gpu_memory_utilization,
+        collocate_offload=collocate_offload,
+        gpu_memory_utilization=gpu_mem_util,
         checkpoint_every=args.steps,
         keep_checkpoints=1,
         save_learner_weights=args.keep_pt_blobs,
@@ -140,15 +146,17 @@ def prepare(args):
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
         },
     }
+    rollout_env_vars = {
+        **common_worker_env,
+        "PATH": f"{env_root / 'rollout/bin'}:{base_path}",
+        "VLLM_BATCH_INVARIANT": "1",
+        "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+    }
+    if not collocate_offload:
+        rollout_env_vars["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     shared["rollout_runtime_env"] = {
         "py_executable": shlex.quote(str(env_root / "rollout/bin/python")),
-        "env_vars": {
-            **common_worker_env,
-            "PATH": f"{env_root / 'rollout/bin'}:{base_path}",
-            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "VLLM_BATCH_INVARIANT": "1",
-            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
-        },
+        "env_vars": rollout_env_vars,
     }
 
     full_mlp = args.scope == "mlp_full_36"
@@ -244,8 +252,9 @@ def prepare(args):
             "enable_thinking": bool(args.enable_thinking) if args.task_id == "math" else False,
             "eval_split": args.eval_split,
             "worker_placement": args.worker_placement,
+            "collocate_offload": collocate_offload,
             "rollout_workers": args.rollout_workers,
-            "gpu_memory_utilization": args.gpu_memory_utilization,
+            "gpu_memory_utilization": gpu_mem_util,
             "recompute_granularity": recompute,
             "loss_chunk_tokens": args.loss_chunk_tokens,
             "loss_reduction": args.loss_reduction,
@@ -409,6 +418,7 @@ def run_arms(args):
         "TOKENIZERS_PARALLELISM": "false",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
     }
+    env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
     if manifest.get("hf_home"):
         env.update(
             {
@@ -666,9 +676,14 @@ def main():
         action=argparse.BooleanOptionalAction,
         default=True,
     )
-    prep.add_argument("--worker-placement", choices=("separate", "collocate"), default="separate")
+    prep.add_argument("--worker-placement", choices=("separate", "collocate"), default="collocate")
+    prep.add_argument(
+        "--collocate-offload",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
     prep.add_argument("--rollout-workers", type=int, default=1)
-    prep.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    prep.add_argument("--gpu-memory-utilization", type=float, default=None)
     prep.add_argument(
         "--recompute-granularity",
         choices=("none", "selective", "full"),

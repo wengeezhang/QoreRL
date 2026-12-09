@@ -169,6 +169,12 @@ class RecipeState:
             self._device_smoothing_factors[key] = self._smoothing_factors[name].to(device)
         return self._device_smoothing_factors[key]
 
+    def clear_device_caches(self):
+        """Release cached GPU scale/sign vectors while retaining canonical CPU state."""
+        self._device_smoothing_factors.clear()
+        for transform in self._transforms.values():
+            transform.clear_device_caches()
+
     def rotate(self, value, name):
         if not self.spec.uses_hadamard:
             return value

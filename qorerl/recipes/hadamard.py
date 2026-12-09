@@ -100,6 +100,10 @@ class PreparedHadamard:
         self._width = signs.shape[0]
         self._device_signs = {(torch.device("cpu"), torch.float32): self._signs_cpu}
 
+    def clear_device_caches(self):
+        """Drop GPU sign copies so offloading can release device memory cleanly."""
+        self._device_signs = {(torch.device("cpu"), torch.float32): self._signs_cpu}
+
     def apply(self, x: torch.Tensor, inverse: bool = False) -> torch.Tensor:
         """Apply the prepared rotation, or its inverse, to the final axis."""
         _validate_input(x)

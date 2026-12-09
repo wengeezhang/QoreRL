@@ -150,6 +150,7 @@ class TestLearner(SingleRankGRPOLearner):
         return self.model(input_ids)
 
     def export_weights(self):
+        self._require_awake()
         tensors = cpu_tree(self.model.state_dict())
         state = None
         if self.recipe_installation is not None:
@@ -167,9 +168,28 @@ class TestRollout:
     def __init__(self, cfg):
         torch.set_num_threads(1)
         self.cfg, self.model, self.policy_version = cfg, TestLM(cfg.recipe).eval(), None
+        self._sleep_state = None
+
+    def sleep(self, level=2):
+        if level not in (1, 2):
+            raise ValueError("Rollout sleep level must be 1 or 2")
+        if self._sleep_state is not None:
+            if self._sleep_state["level"] == level:
+                return
+            raise RuntimeError("Rollout is already sleeping at a different level")
+        if self.policy_version is None:
+            raise RuntimeError("Cannot sleep rollout without an acknowledged policy")
+        saved = self.policy_version
+        self.policy_version = None
+        self._sleep_state = {"level": level, "policy_version": saved}
 
     def install_weights(self, snapshot):
-        validate_install(snapshot, self.policy_version, self.cfg)
+        current = (
+            self._sleep_state["policy_version"]
+            if self._sleep_state is not None
+            else self.policy_version
+        )
+        validate_install(snapshot, current, self.cfg)
         installation = self.model.installation
         if installation is not None:
             installation.state.validate(snapshot.recipe_state)
@@ -180,11 +200,22 @@ class TestRollout:
         self.model.load_state_dict(snapshot.tensors, strict=True)
         if installation is not None:
             installation.state.load(snapshot.recipe_state)
+        self._sleep_state = None
         self.policy_version = snapshot.policy_version
         return self.policy_version
 
     def acknowledge_unchanged_policy(self, previous, target):
-        self.policy_version = validate_unchanged_policy_advance(self.policy_version, previous, target)
+        current = (
+            self._sleep_state["policy_version"]
+            if self._sleep_state is not None
+            else self.policy_version
+        )
+        validated = validate_unchanged_policy_advance(current, previous, target)
+        if self._sleep_state is not None:
+            if self._sleep_state["level"] != 1:
+                raise RuntimeError("Cannot acknowledge unchanged policy after level-2 sleep")
+            self._sleep_state = None
+        self.policy_version = validated
         return self.policy_version
 
     def execution_report(self):

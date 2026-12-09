@@ -11,8 +11,11 @@ from qorerl.runtime.ray_runtime import run_sync_grpo
 from qorerl.training.config import TrainConfig
 
 
-@pytest.mark.parametrize("placement,replicas", [("separate", 2), ("collocate", 1)])
-def test_ray_group_training_and_resume(tmp_path, placement, replicas):
+@pytest.mark.parametrize(
+    "placement,collocate_offload,replicas",
+    [("separate", False, 2), ("collocate", False, 1), ("collocate", True, 1)],
+)
+def test_ray_group_training_and_resume(tmp_path, placement, collocate_offload, replicas):
     cfg = TrainConfig(
         learner_backend="torch_test",
         rollout_backend="torch_test",
@@ -25,15 +28,23 @@ def test_ray_group_training_and_resume(tmp_path, placement, replicas):
         max_model_len=16,
         rollout_workers=replicas,
         worker_placement=placement,
+        collocate_offload=collocate_offload,
         learning_rate=0.003,
         micro_batch_size=7,
         checkpoint_every=2,
-        rpc_timeout=60,
+        rpc_timeout=180,
     )
     uninterrupted = run_sync_grpo(cfg, tmp_path / "continuous")
     # Exercise migration from separate placement into collocation on resume.
     partial = run_sync_grpo(
-        replace(cfg, steps=2, worker_placement="separate", gpu_memory_utilization=0.7), tmp_path / "partial"
+        replace(
+            cfg,
+            steps=2,
+            worker_placement="separate",
+            collocate_offload=False,
+            gpu_memory_utilization=0.7,
+        ),
+        tmp_path / "partial",
     )
     resumed = run_sync_grpo(cfg, tmp_path / "resumed", resume=partial["checkpoint"])
     workers = json.loads((tmp_path / "continuous/workers.json").read_text())

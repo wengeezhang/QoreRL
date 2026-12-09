@@ -655,6 +655,7 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
 
     sq_cfg = TrainConfig.load(suite_dir / "nvfp4_selective_sq.json")
     assert sq_cfg.worker_placement == "separate"
+    assert sq_cfg.collocate_offload is False
     assert sq_cfg.rollout_workers == 1
     assert sq_cfg.recompute_granularity == "full"
     assert sq_cfg.loss_chunk_tokens == 512
@@ -674,6 +675,27 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
     assert (
         sq_cfg.learner_runtime_env["env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     )
+
+    collocate_suite = tmp_path / "suite_collocate"
+    collocate_args = argparse.Namespace(**{
+        **vars(args),
+        "suite": str(collocate_suite),
+        "worker_placement": "collocate",
+        "gpu_memory_utilization": None,
+    })
+    longcot_runner.prepare(collocate_args)
+    col_manifest = json.loads((collocate_suite / "suite_manifest.json").read_text(encoding="utf-8"))
+    assert col_manifest["worker_placement"] == "collocate"
+    assert col_manifest["collocate_offload"] is True
+    assert col_manifest["gpu_memory_utilization"] == 0.75
+    col_cfg = TrainConfig.load(collocate_suite / "nvfp4_selective_sq.json")
+    assert col_cfg.collocate_offload is True
+    assert col_cfg.gpu_memory_utilization == 0.75
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in col_cfg.rollout_runtime_env["env_vars"]
+    assert (
+        col_cfg.learner_runtime_env["env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    )
+    assert longcot_runner._resolve_visible_devices(col_manifest) == ["0"]
 
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     assert longcot_runner._resolve_visible_devices(suite_manifest) == ["0", "1"]
@@ -1016,3 +1038,144 @@ def test_prepare_math_overlong_prompt_filter_and_calibration_coverage_loader(tmp
     cov = loaded["evaluations"][0]["comparison"]["coverage"]
     assert cov["position_sampling"] == "strided"
     assert cov["position_span_max"] == 5840
+
+
+def test_vllm_sleep_wake_lifecycle_and_carrier_cleanup(monkeypatch):
+    import sys
+
+    from qorerl.engines.vllm import VLLMRollout, WeightLoaderExtension
+
+    with pytest.raises(ValueError, match="worker_placement='collocate'"):
+        TrainConfig(worker_placement="separate", collocate_offload=True)
+
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with pytest.raises(RuntimeError, match="expandable_segments"):
+        VLLMRollout(
+            TrainConfig(
+                recipe_id="bf16-baseline-v1",
+                worker_placement="collocate",
+                collocate_offload=True,
+            )
+        )
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+
+    events = []
+
+    class DummyLLM:
+        def __init__(self, **kw):
+            events.append(("init", kw))
+
+        def sleep(self, *, level):
+            events.append(("sleep", level))
+
+        def wake_up(self, *, tags=None):
+            events.append(("wake_up", tags))
+
+        def collective_rpc(self, method, args=(), timeout=None):
+            events.append(("rpc", method))
+            if method == "qorerl_load_weights":
+                return [1]
+            return [True]
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=DummyLLM))
+    cfg = TrainConfig(
+        recipe_id="mlp-v1",
+        recipe_options={"precision": "nvfp4"},
+        worker_placement="collocate",
+        collocate_offload=True,
+    )
+    assert cfg.gpu_memory_utilization == 0.75
+    rollout = VLLMRollout(cfg)
+    assert events[0][1]["enable_sleep_mode"] is True
+
+    # Acknowledge initial policy p0
+    p0 = PolicyVersion(0, cfg.policy_recipe_id)
+    p1 = PolicyVersion(1, cfg.policy_recipe_id)
+    p2 = PolicyVersion(2, cfg.policy_recipe_id)
+    from qorerl.training.contracts import WeightSnapshot
+
+    snap0 = WeightSnapshot(p0, cfg.model, {"w": torch.ones(2, 2, dtype=torch.bfloat16)})
+    assert rollout.install_weights(snap0) == p0
+
+    # Level-1 sleep -> unchanged policy advance -> wake_up(all) + qorerl_refresh_weights
+    rollout.sleep(level=1)
+    assert rollout.policy_version is None
+    with pytest.raises(ValueError, match="exact requested policy first"):
+        rollout.generate([], p0, 42)
+    assert rollout.acknowledge_unchanged_policy(p0, p1) == p1
+
+    # Level-2 sleep -> install_weights wakes tags=["weights"] -> loads -> wakes tags=["kv_cache"]
+    rollout.sleep(level=2)
+    with pytest.raises(RuntimeError, match="level-2 sleep"):
+        rollout.acknowledge_unchanged_policy(p1, p2)
+    snap2 = WeightSnapshot(p2, cfg.model, {"w": torch.ones(2, 2, dtype=torch.bfloat16)})
+    assert rollout.install_weights(snap2) == p2
+
+    assert [e[0] for e in events if e[0] in ("sleep", "wake_up", "rpc")] == [
+        "rpc",  # initial qorerl_load_weights
+        "rpc",  # qorerl_prepare_sleep (lvl 1)
+        "sleep",
+        "wake_up",  # wake all after lvl 1
+        "rpc",  # qorerl_refresh_weights
+        "rpc",  # qorerl_prepare_sleep (lvl 2)
+        "sleep",
+        "wake_up",  # wake tags=["weights"]
+        "rpc",  # qorerl_load_weights
+        "wake_up",  # wake tags=["kv_cache"]
+    ]
+    assert events[-3][1] == ["weights"]
+    assert events[-1][1] == ["kv_cache"]
+
+    # Verify WeightLoaderExtension.qorerl_prepare_sleep clears packed carriers & device caches
+    cleared = {"caches": False}
+
+    class DummyInst:
+        def __init__(self):
+            self._ready = True
+            self.methods = [SimpleNamespace(carrier=object())]
+
+        def clear_caches(self):
+            self._ready = False
+            self.methods[0].carrier = None
+            cleared["caches"] = True
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    ext = WeightLoaderExtension()
+    ext.qorerl_recipe_installation = DummyInst()
+    assert ext.qorerl_prepare_sleep() is True
+    assert cleared["caches"] is True
+    assert ext.qorerl_recipe_installation.methods[0].carrier is None
+
+
+def test_learner_sleep_guards_reject_ops_while_sleeping():
+    cfg = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        recipe_id="fp32-test-v1",
+        model="cpu-copy",
+        steps=2,
+        prompts_per_step=4,
+        group_size=4,
+        max_new_tokens=2,
+        max_model_len=16,
+        micro_batch_size=2,
+        worker_placement="collocate",
+        collocate_offload=True,
+    )
+    learner = _CPULearner(cfg)
+    pv = learner.policy_version
+    learner.sleep()
+    with pytest.raises(RuntimeError, match="sleeping on CPU"):
+        learner.export_weights()
+    with pytest.raises(RuntimeError, match="sleeping on CPU"):
+        learner.update(
+            TrainingBatch(
+                [Trajectory(0, 0, (1, 2), (4, 5), (-1.0, -1.0), "x", "stop", pv)],
+                torch.tensor([1.0]),
+                torch.tensor([0.0]),
+                pv,
+            )
+        )
+    learner.wake_up()
+    assert learner.export_weights().policy_version == pv
