@@ -37,12 +37,45 @@ def _calibration_prefixes(trajectories, max_rows):
         yield tokens, shared
 
 
-def _group_response_branches(items):
+def _is_completed_trajectory(trajectory) -> bool:
+    if getattr(trajectory, "finish_reason", None) == "stop":
+        return True
+    text = getattr(trajectory, "text", None)
+    return isinstance(text, str) and "</think>" in text
+
+
+def _select_positions(shared_start: int, available_len: int, take: int, *, mode: str = "contiguous"):
+    """Select `take` strictly increasing token indices from [shared_start, shared_start + available_len)."""
+    if take <= 0 or available_len <= 0:
+        return ()
+    take = min(take, available_len)
+    if mode == "contiguous" or take == available_len:
+        return tuple(range(shared_start, shared_start + take))
+    if take == 1:
+        return (shared_start + available_len - 1,)
+    span = available_len - 1
+    denom = take - 1
+    return tuple(shared_start + (i * span) // denom for i in range(take))
+
+
+def _group_response_branches(items, *, prefer_completed=False):
     """Deduplicate response-input suffixes within one prompt group."""
-    first_index = next((i for i, (full, prompt_len) in enumerate(items) if len(full) > prompt_len), 0)
+    first_index = None
+    if prefer_completed:
+        first_index = next(
+            (
+                i
+                for i, (full, prompt_len, completed) in enumerate(items)
+                if len(full) > prompt_len and completed
+            ),
+            None,
+        )
+    if first_index is None:
+        first_index = next((i for i, item in enumerate(items) if len(item[0]) > item[1]), 0)
     ordered = [items[first_index], *(item for i, item in enumerate(items) if i != first_index)]
     trie, branches = {}, []
-    for full, prompt_len in ordered:
+    for item in ordered:
+        full, prompt_len = item[0], item[1]
         resp = full[prompt_len:]
         node, shared = trie, 0
         for token in resp:
@@ -55,20 +88,23 @@ def _group_response_branches(items):
             node[token] = {}
             node = node[token]
         branches.append((full, prompt_len, shared, new_rows))
-    return ordered[0], branches
+    return (ordered[0][0], ordered[0][1]), branches
 
 
-def calibration_sequences(
+def calibration_entries(
     trajectories,
     max_rows,
     *,
     strategy="prefix",
+    position_sampling="contiguous",
     max_rows_per_group=None,
     max_seq_len=None,
 ):
-    """Yield (tokens, shared, group_id, prompt_len) under the configured sampling policy."""
+    """Yield (tokens, shared, positions, group_id, prompt_len) under the configured sampling policy."""
     if strategy not in ("prefix", "balanced"):
         raise ValueError(f"Unsupported calibration sampling strategy: {strategy!r}")
+    if position_sampling not in ("contiguous", "strided"):
+        raise ValueError(f"Unsupported calibration position_sampling: {position_sampling!r}")
     if max_rows_per_group is not None and (type(max_rows_per_group) is not int or max_rows_per_group < 1):
         raise ValueError("max_rows_per_group must be a positive integer or None")
     if max_seq_len is not None and (type(max_seq_len) is not int or max_seq_len < 2):
@@ -100,15 +136,19 @@ def calibration_sequences(
                     break
                 node = node[token]
                 shared += 1
-            stop = min(len(tokens), shared + room)
-            if stop == shared:
+            available = len(tokens) - shared
+            if available <= 0:
                 continue
+            positions = _select_positions(shared, available, room, mode=position_sampling)
+            if not positions:
+                continue
+            stop = positions[-1] + 1
             for token in tokens[shared:stop]:
                 node[token] = {}
                 node = node[token]
-            taken = stop - shared
+            taken = len(positions)
             group_used[group_id] = group_used.get(group_id, 0) + taken
-            yield tokens[:stop], shared, group_id, prompt_len
+            yield tokens[:stop], shared, positions, group_id, prompt_len
             remaining -= taken
             if remaining == 0:
                 break
@@ -123,13 +163,15 @@ def calibration_sequences(
             continue
         prompt_len = min(len(trajectory.prompt_ids), len(full))
         group_id = getattr(trajectory, "group_id", index)
-        groups.setdefault(group_id, []).append((full, prompt_len))
+        completed = _is_completed_trajectory(trajectory)
+        groups.setdefault(group_id, []).append((full, prompt_len, completed))
     if not groups:
         return
 
+    prefer_completed = position_sampling == "strided"
     prepared, capacities = {}, {}
     for group_id, items in groups.items():
-        first, branches = _group_response_branches(items)
+        first, branches = _group_response_branches(items, prefer_completed=prefer_completed)
         total_resp = sum(item[3] for item in branches)
         prepared[group_id] = (first, branches, total_resp)
         cap = first[1] + total_resp
@@ -161,11 +203,13 @@ def calibration_sequences(
         full0, prompt_len = first
         need_prompt = min(prompt_len, max(0, quota - total_resp))
         shared0 = prompt_len - need_prompt
-        take0 = min(quota, len(full0) - shared0)
+        available0 = len(full0) - shared0
+        take0 = min(quota, available0)
         left = quota
         if take0 > 0:
-            yield full0[: shared0 + take0], shared0, group_id, prompt_len
-            left -= take0
+            pos0 = _select_positions(shared0, available0, take0, mode=position_sampling)
+            yield full0[: pos0[-1] + 1], shared0, pos0, group_id, prompt_len
+            left -= len(pos0)
         for full_k, prompt_k, shared_resp, new_resp in branches[1:]:
             if left <= 0:
                 break
@@ -173,8 +217,29 @@ def calibration_sequences(
                 continue
             take_k = min(left, new_resp)
             shared_k = prompt_k + shared_resp
-            yield full_k[: shared_k + take_k], shared_k, group_id, prompt_k
-            left -= take_k
+            pos_k = _select_positions(shared_k, new_resp, take_k, mode=position_sampling)
+            yield full_k[: pos_k[-1] + 1], shared_k, pos_k, group_id, prompt_k
+            left -= len(pos_k)
+
+
+def calibration_sequences(
+    trajectories,
+    max_rows,
+    *,
+    strategy="prefix",
+    max_rows_per_group=None,
+    max_seq_len=None,
+):
+    """Yield contiguous (tokens, shared, group_id, prompt_len) tuples."""
+    for tokens, shared, _, group_id, prompt_len in calibration_entries(
+        trajectories,
+        max_rows,
+        strategy=strategy,
+        position_sampling="contiguous",
+        max_rows_per_group=max_rows_per_group,
+        max_seq_len=max_seq_len,
+    ):
+        yield tokens, shared, group_id, prompt_len
 
 
 class _CalibrationInputs:
@@ -182,8 +247,9 @@ class _CalibrationInputs:
         self.rows = {name: [] for name in targets}
         self.seen = set()
 
-    def begin_sequence(self, length, shared):
+    def begin_sequence(self, length, shared, positions=None):
         self.length, self.shared = length, shared
+        self.positions = list(positions) if positions is not None else None
         self.seen.clear()
 
     def capture(self, name, x):
@@ -193,7 +259,8 @@ class _CalibrationInputs:
             raise ValueError(f"Calibration expected one unpadded token row per position for {name}")
         self.seen.add(name)
         # Single-sequence replay works for both [S,1,K] and [1,S,K] adapters.
-        rows = x.detach().reshape(self.length, -1)[self.shared :]
+        flat = x.detach().reshape(self.length, -1)
+        rows = flat[self.positions] if self.positions is not None else flat[self.shared :]
         self.rows[name].append(rows.clone())
 
 
@@ -232,6 +299,7 @@ class SingleRankGRPOLearner:
         cal_cfg = getattr(self.cfg, "calibration", None)
         if strategy is None:
             strategy = getattr(cal_cfg, "sampling_strategy", "prefix")
+        position_sampling = getattr(cal_cfg, "position_sampling", "contiguous")
         max_rows_per_group = getattr(cal_cfg, "max_rows_per_group", None)
         max_seq_len = getattr(cal_cfg, "max_seq_len", None)
         installation = self.recipe_installation
@@ -252,14 +320,15 @@ class SingleRankGRPOLearner:
                 capture = _CalibrationInputs(observed)
                 cleanup.callback(setattr, installation, "calibrator", installation.calibrator)
                 installation.calibrator = capture
-            for tokens, shared, _, _ in calibration_sequences(
+            for tokens, shared, positions, _, _ in calibration_entries(
                 trajectories,
                 max_rows,
                 strategy=strategy,
+                position_sampling=position_sampling,
                 max_rows_per_group=max_rows_per_group,
                 max_seq_len=max_seq_len,
             ):
-                capture.begin_sequence(len(tokens), shared)
+                capture.begin_sequence(len(tokens), shared, positions=positions)
                 self.logits(torch.tensor([tokens], device=self.device))
                 if capture.seen != capture.rows.keys():
                     raise ValueError("Calibration replay did not execute every scoped target")
@@ -293,6 +362,7 @@ class SingleRankGRPOLearner:
                         batch.trajectories,
                         config.frozen_probe_max_rows,
                         strategy=config.sampling_strategy,
+                        position_sampling=config.position_sampling,
                         max_rows_per_group=config.max_rows_per_group,
                         max_seq_len=config.max_seq_len,
                     )

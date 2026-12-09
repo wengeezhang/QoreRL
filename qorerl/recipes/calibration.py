@@ -41,6 +41,7 @@ class CalibrationConfig:
     max_logits_relative_l2: float | None = None
     max_logits_kl: float | None = None
     sampling_strategy: str = "prefix"
+    position_sampling: str = "contiguous"
     candidate_strategy: str = "all"
     factor_mode: str = "continuous"
     compare_local: bool = False
@@ -62,6 +63,8 @@ class CalibrationConfig:
             raise ValueError("logits_metric must be kl or relative_l2")
         if self.sampling_strategy not in ("prefix", "balanced"):
             raise ValueError("sampling_strategy must be prefix or balanced")
+        if self.position_sampling not in ("contiguous", "strided"):
+            raise ValueError("position_sampling must be contiguous or strided")
         if self.candidate_strategy not in ("all", "selective"):
             raise ValueError("candidate_strategy must be all or selective")
         if self.factor_mode not in ("continuous", "power_of_two", "both"):

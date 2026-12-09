@@ -10,7 +10,11 @@ import pytest
 import torch
 
 from qorerl.engines.calibration_replay import CalibrationReplay, build_frozen_probe_plan
-from qorerl.engines.single_rank_learner import SingleRankGRPOLearner, calibration_sequences
+from qorerl.engines.single_rank_learner import (
+    SingleRankGRPOLearner,
+    calibration_entries,
+    calibration_sequences,
+)
 from qorerl.recipes.calibration import CalibrationConfig
 from qorerl.runtime.checkpoint import resume_metadata
 from qorerl.training.config import TrainConfig
@@ -266,7 +270,129 @@ def test_long_cot_calibration_guards_cap_seq_len_and_diversify_groups():
     )
     assert replay.total_rows == 256
     assert replay.coverage["prompt_groups"] == 4
+    assert replay.coverage["position_sampling"] == "contiguous"
     assert all(len(tokens) <= 512 for tokens, _ in replay.sequences)
+
+
+def test_strided_position_sampling_spans_full_cot_and_prefers_completed_branch(monkeypatch):
+    import qorerl.engines.calibration_replay as replay_mod
+
+    with pytest.raises(ValueError, match="position_sampling"):
+        CalibrationConfig(position_sampling="random")
+
+    trajectories = []
+    for gid in range(4):
+        prompt = tuple(range(100 + gid * 10, 100 + gid * 10 + 50))
+        # Branch 0: truncated at 2000 tokens without closing </think>
+        trunc_resp = tuple(range(10_000 + gid * 5000, 10_000 + gid * 5000 + 2000))
+        trajectories.append(
+            SimpleNamespace(
+                group_id=gid,
+                prompt_ids=prompt,
+                response_ids=trunc_resp,
+                finish_reason="length",
+                text="<think>\nrambling truncated...",
+            )
+        )
+        # Branch 1: completed cleanly at 1500 tokens with </think> and \boxed{}
+        done_resp = tuple(range(20_000 + gid * 5000, 20_000 + gid * 5000 + 1500))
+        trajectories.append(
+            SimpleNamespace(
+                group_id=gid,
+                prompt_ids=prompt,
+                response_ids=done_resp,
+                finish_reason="stop",
+                text="<think>\nclean derivation\n</think>\n\\boxed{42}",
+            )
+        )
+
+    entries = list(
+        calibration_entries(
+            trajectories,
+            64,
+            strategy="balanced",
+            position_sampling="strided",
+            max_rows_per_group=16,
+        )
+    )
+    assert len(entries) == 4
+    for gid, (tokens, shared, positions, entry_gid, prompt_len) in enumerate(entries):
+        assert entry_gid == gid
+        assert shared == prompt_len == 50
+        assert len(positions) == 16
+        assert list(positions) == sorted(set(positions))
+        # Preferred branch 1 (len = 50 + 1499 = 1549), spanning from token 50 all the way to 1548!
+        assert positions[0] == 50
+        assert positions[-1] == 50 + 1499 - 1
+        assert tokens[50] == 20_000 + gid * 5000
+        assert len(tokens) == positions[-1] + 1
+
+    # Verify CalibrationReplay captures exact strided activations & logits and chunks frozen probe.
+    cal_cfg = CalibrationConfig(
+        evaluation_scope="model_logits",
+        sampling_strategy="balanced",
+        position_sampling="strided",
+        candidate_strategy="selective",
+        max_rows=64,
+        max_rows_per_group=16,
+    )
+
+    class DummyInstallation:
+        def __init__(self):
+            self.state = SimpleNamespace(observation_targets=("proj",), targets={"proj": None})
+            self.reference_mode = False
+            self.calibrator = None
+            self.observer = None
+            self.calls = {"proj": 0}
+
+    inst = DummyInstallation()
+
+    def fake_logits(batch_ids):
+        # Encode exact (token_id, position_idx) into deterministic activations and logits.
+        bsz, seq_len = batch_ids.shape
+        pos_grid = torch.arange(seq_len, dtype=torch.float32).unsqueeze(0).expand(bsz, seq_len)
+        tok_float = batch_ids.to(torch.float32)
+        if inst.calibrator is not None:
+            assert bsz == 1
+            act = torch.stack([tok_float[0], pos_grid[0]], dim=-1)
+            inst.calibrator.capture("proj", act)
+        return torch.stack([tok_float, pos_grid, tok_float * 0.01], dim=-1)
+
+    frozen = build_frozen_probe_plan(
+        trajectories,
+        32,
+        strategy="balanced",
+        position_sampling="strided",
+        max_rows_per_group=8,
+    )
+    assert frozen["rows"] == 32
+    assert all(positions[0] == 50 and positions[-1] == 1548 for _, _, positions in frozen["plan"])
+
+    learner = SimpleNamespace(
+        cfg=SimpleNamespace(is_cpu_test=True, calibration=cal_cfg),
+        model=torch.nn.Linear(2, 2),
+        pad_id=0,
+        device="cpu",
+        recipe_installation=inst,
+        recipe_state=inst.state,
+        logits=fake_logits,
+    )
+    replay = CalibrationReplay(learner, trajectories, 64, frozen_probe=frozen)
+    assert replay.coverage["position_sampling"] == "strided"
+    assert replay.coverage["position_span_max"] == 1499
+    inputs, select_logits, heldout_logits = replay.run_splits(collect_inputs=True)
+    assert inputs["proj"].shape == (64, 2)
+    # Check select & heldout captured activations match select_logits & heldout_logits 1-to-1!
+    torch.testing.assert_close(inputs["proj"][replay.select_indices, 0], select_logits[:, 0])
+    torch.testing.assert_close(inputs["proj"][replay.select_indices, 1], select_logits[:, 1])
+    torch.testing.assert_close(inputs["proj"][replay.heldout_indices, 0], heldout_logits[:, 0])
+    torch.testing.assert_close(inputs["proj"][replay.heldout_indices, 1], heldout_logits[:, 1])
+
+    # Force frozen-probe micro-batching (1 sequence per chunk) and verify parity with unchunked!
+    unchunked_probe = replay.run_frozen_probe()
+    monkeypatch.setattr(replay_mod, "_REPLAY_MAX_BATCH_TOKENS", 1024)
+    chunked_probe = replay.run_frozen_probe()
+    torch.testing.assert_close(chunked_probe, unchunked_probe, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -479,9 +605,10 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
         compare_local=False,
         frozen_probe_rows=64,
         hadamard_block_size=128,
+        position_sampling="strided",
         max_rows=1024,
         max_rows_per_group=128,
-        max_seq_len=1024,
+        max_seq_len=0,
         max_singleton_layers=5,
     )
     longcot_runner.prepare(args)
@@ -490,6 +617,7 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
     assert suite_manifest["arms"] == ["bf16", "direct_nvfp4", "nvfp4_hadamard", "nvfp4_selective_sq"]
     assert suite_manifest["worker_placement"] == "separate"
     assert suite_manifest["rollout_workers"] == 1
+    assert suite_manifest["position_sampling"] == "strided"
 
     sq_cfg = TrainConfig.load(suite_dir / "nvfp4_selective_sq.json")
     assert sq_cfg.worker_placement == "separate"
@@ -499,8 +627,9 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
     assert sq_cfg.max_new_tokens == 3072
     assert sq_cfg.max_model_len == 4096
     assert sq_cfg.task_options["enable_thinking"] is True
+    assert sq_cfg.active_calibration.position_sampling == "strided"
     assert sq_cfg.active_calibration.max_rows_per_group == 128
-    assert sq_cfg.active_calibration.max_seq_len == 1024
+    assert sq_cfg.active_calibration.max_seq_len is None
     assert (
         sq_cfg.rollout_runtime_env["env_vars"]["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     )

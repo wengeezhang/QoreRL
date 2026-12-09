@@ -2,8 +2,8 @@
 
 Default topology: 1 Learner B200 + 1 Rollout B200 (`worker_placement="separate"`, `rollout_workers=1`)
 with Megatron full activation recomputation (`recompute_granularity="full"`), memory-safe chunked vocab
-cross-entropy (`loss_chunk_tokens=512`), and Long-CoT calibration guards (`max_rows_per_group=128`,
-`max_seq_len=1024`).
+cross-entropy (`loss_chunk_tokens=512`), and Long-CoT strided calibration (`position_sampling="strided"`,
+`max_rows_per_group=128`).
 
 Arms (identical seed, prompt stream, and held-out greedy evaluation on MATH-500 / AIME 2024):
   1. bf16               : Pure BF16 reference ceiling
@@ -191,6 +191,7 @@ def prepare(args):
                 "evaluation_scope": "model_logits",
                 "logits_metric": "kl",
                 "sampling_strategy": "balanced",
+                "position_sampling": args.position_sampling,
                 "candidate_strategy": "selective",
                 "factor_mode": "both",
                 "alpha": alpha_candidates[-1],
@@ -270,6 +271,7 @@ def prepare(args):
             "max_model_len": args.max_model_len,
             "eval_every": args.eval_every,
             "calibration_every": args.calibration_every,
+            "position_sampling": args.position_sampling,
             "max_rows": args.max_rows,
             "max_rows_per_group": max_rows_per_group,
             "max_seq_len": max_seq_len,
@@ -676,9 +678,14 @@ def main():
     prep.add_argument("--compare-local", action="store_true")
     prep.add_argument("--frozen-probe-rows", type=int, default=64)
     prep.add_argument("--hadamard-block-size", type=int, default=128)
+    prep.add_argument(
+        "--position-sampling",
+        choices=("strided", "contiguous"),
+        default="strided",
+    )
     prep.add_argument("--max-rows", type=int, default=1024)
     prep.add_argument("--max-rows-per-group", type=int, default=128)
-    prep.add_argument("--max-seq-len", type=int, default=1024)
+    prep.add_argument("--max-seq-len", type=int, default=0)
     prep.add_argument("--max-singleton-layers", type=int, default=5)
 
     run = sub.add_parser("run")
