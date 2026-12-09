@@ -165,6 +165,65 @@ def _environments(value):
                 yield from _environments(worker)
 
 
+def _stream_trajectory_summaries(path: Path, versions: dict, warnings: list[str]):
+    """Validate trajectories.jsonl line-by-line without a 16 MiB whole-file read cap."""
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, 2)
+            size = stream.tell()
+            if size == 0:
+                return [], True
+            stream.seek(size - 1)
+            if stream.read(1) != b"\n":
+                warnings.append(f"{path}: final line is incomplete; validation requires a closed run.")
+            stream.seek(0)
+            steps = []
+            samples_ok = True
+            for index, raw_line in enumerate(stream, 1):
+                if not raw_line.strip():
+                    continue
+                try:
+                    row = json.loads(raw_line)
+                    json.dumps(row, allow_nan=False)
+                    if not isinstance(row, dict):
+                        raise ValueError("expected object")
+                except (UnicodeError, ValueError, RecursionError):
+                    if len(warnings) < 50:
+                        warnings.append(f"{path}: invalid completed JSON at line {index}.")
+                    samples_ok = False
+                    continue
+                step, samples = row.get("step"), row.get("trajectories")
+                if type(step) is not int or not isinstance(samples, list) or not samples:
+                    steps.append((step, set()))
+                    samples_ok = False
+                    continue
+                seen_policies = set()
+                for sample in samples:
+                    if not isinstance(sample, dict):
+                        samples_ok = False
+                        continue
+                    pol = sample.get("policy_version")
+                    if _policy(pol):
+                        seen_policies.add((pol["weight_version"], pol["recipe_id"]))
+                    response, logps = sample.get("response_ids"), sample.get("behavior_log_probs")
+                    samples_ok &= (
+                        pol == versions.get(step - 1)
+                        and (step - 1) in versions
+                        and isinstance(response, list)
+                        and bool(response)
+                        and isinstance(logps, list)
+                        and len(response) == len(logps)
+                        and all(_finite_number(p) and p <= 1e-5 for p in logps)
+                    )
+                steps.append((step, seen_policies))
+            return steps, samples_ok
+    except FileNotFoundError:
+        return [], False
+    except OSError as exc:
+        warnings.append(f"{path}: {type(exc).__name__}.")
+        return [], False
+
+
 def _checkpoint_check(directory, *, min_updates):
     """Explicit opt-in: deserialize only local run checkpoints using weights_only=True."""
     import torch
@@ -228,7 +287,6 @@ def validate_run(
     workers = read_json(directory / "workers.json", warnings).get("workers", [])
     metrics = read_events(directory / "metrics.jsonl", warnings, tail=False)
     publications = read_events(directory / "publications.jsonl", warnings, tail=False)
-    trajectories = read_events(directory / "trajectories.jsonl", warnings, tail=False)
     calibration = load_calibration([*related_runs, directory], warnings, tail=False)
     checks = []
     native = (config.get("learner_backend"), config.get("rollout_backend")) == ("megatron", "vllm")
@@ -383,37 +441,21 @@ def validate_run(
         )
     )
     versions = {p["policy"]["weight_version"]: p["policy"] for p in publications if _policy(p.get("policy"))}
-    valid_samples = bool(trajectories)
+    traj_summaries, traj_samples_ok = _stream_trajectory_summaries(
+        directory / "trajectories.jsonl", versions, warnings
+    )
+    valid_samples = bool(traj_summaries) and traj_samples_ok
     first, last = summary.get("first_step"), summary.get("last_step")
     if type(first) is not int or type(last) is not int or first < 0 or last < first:
         valid_samples = False
     else:
         expected_steps = list(range(first + 1, last + 1))
-        valid_samples = (
+        valid_samples &= (
             [r.get("step") for r in metrics] == expected_steps
-            and [r.get("step") for r in trajectories] == expected_steps
+            and [s for s, _ in traj_summaries] == expected_steps
             and bool(expected_steps)
         )
         valid_samples &= versions.get(last) == summary.get("policy_version") and first in versions
-    for row in trajectories:
-        step, samples = row.get("step"), row.get("trajectories")
-        if type(step) is not int or not isinstance(samples, list) or not samples:
-            valid_samples = False
-            continue
-        for sample in samples:
-            if not isinstance(sample, dict):
-                valid_samples = False
-                continue
-            response, logps = sample.get("response_ids"), sample.get("behavior_log_probs")
-            valid_samples &= (
-                sample.get("policy_version") == versions.get(step - 1)
-                and (step - 1) in versions
-                and isinstance(response, list)
-                and bool(response)
-                and isinstance(logps, list)
-                and len(response) == len(logps)
-                and all(_finite_number(p) and p <= 1e-5 for p in logps)
-            )
     checks.append(
         _check(
             "sampling_after_publication",
@@ -463,12 +505,12 @@ def validate_run(
                 event["policy"]["weight_version"] == evaluation["policy"]["weight_version"]
                 and event["policy"]["recipe_id"] != evaluation["policy"]["recipe_id"]
             )
-            sampled = any(
-                t.get("policy_version") == event["policy"]
-                for batch in trajectories
-                if type(batch.get("step")) is int and batch["step"] > event["step"]
-                for t in batch.get("trajectories", [])
-                if isinstance(t, dict)
+            ev_pol = event["policy"]
+            ev_key = (ev_pol["weight_version"], ev_pol["recipe_id"]) if _policy(ev_pol) else None
+            sampled = ev_key is not None and any(
+                ev_key in seen_policies
+                for step, seen_policies in traj_summaries
+                if type(step) is int and step > event["step"]
             )
             verified |= bool(compared and changed and sampled)
         checks.append(

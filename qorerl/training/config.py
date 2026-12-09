@@ -26,6 +26,10 @@ class TrainConfig:
     update_epochs: int = 1
     learning_rate: float = 1e-6
     clip_epsilon: float = 0.2
+    clip_epsilon_high: float | None = None
+    loss_reduction: str = "sequence_mean"
+    overlong_buffer_tokens: int = 0
+    overlong_penalty: float = 0.0
     max_grad_norm: float = 1.0
     max_new_tokens: int = 64
     max_model_len: int = 512
@@ -179,6 +183,27 @@ class TrainConfig:
             or not 0 < self.gpu_memory_utilization < 1
         ):
             raise ValueError("clip_epsilon and gpu_memory_utilization must be between 0 and 1")
+        if self.clip_epsilon_high is not None and (
+            type(self.clip_epsilon_high) not in (int, float)
+            or not math.isfinite(self.clip_epsilon_high)
+            or self.clip_epsilon_high <= 0
+        ):
+            raise ValueError("clip_epsilon_high must be a positive finite number or None")
+        if self.loss_reduction not in ("sequence_mean", "token_mean"):
+            raise ValueError("loss_reduction must be 'sequence_mean' or 'token_mean'")
+        if (
+            type(self.overlong_buffer_tokens) is not int
+            or not 0 <= self.overlong_buffer_tokens <= self.max_new_tokens
+        ):
+            raise ValueError("overlong_buffer_tokens must be an integer in [0, max_new_tokens]")
+        if (
+            type(self.overlong_penalty) not in (int, float)
+            or not math.isfinite(self.overlong_penalty)
+            or self.overlong_penalty < 0
+        ):
+            raise ValueError("overlong_penalty must be a nonnegative finite number")
+        if self.overlong_penalty > 0 and self.overlong_buffer_tokens == 0:
+            raise ValueError("overlong_penalty > 0 requires overlong_buffer_tokens > 0")
         if self.max_new_tokens >= self.max_model_len:
             raise ValueError("max_new_tokens must leave room for the prompt")
         if self.keep_checkpoints is not None and (

@@ -87,6 +87,9 @@ class RayRolloutWorker:
     def install_weights(self, snapshot):
         return self.engine.install_weights(snapshot)
 
+    def acknowledge_unchanged_policy(self, previous, target):
+        return self.engine.acknowledge_unchanged_policy(previous, target)
+
     def generate(self, prompts, policy_version, seed):
         return self.engine.generate(prompts, policy_version, seed)
 

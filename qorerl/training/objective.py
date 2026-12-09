@@ -23,6 +23,37 @@ def compute_group_advantages(rewards, group_size):
     ).flatten()
 
 
+def apply_overlong_reward_shaping(
+    rewards,
+    trajectories,
+    *,
+    max_new_tokens: int,
+    buffer_tokens: int = 0,
+    penalty: float = 0.0,
+):
+    """Apply DAPO linear soft overlong punishment inside the trailing buffer window."""
+    if type(buffer_tokens) is not int or buffer_tokens < 0:
+        raise ValueError("buffer_tokens must be a nonnegative integer")
+    if penalty < 0:
+        raise ValueError("penalty must be nonnegative")
+    if len(trajectories) != rewards.numel():
+        raise ValueError("trajectories length must match rewards")
+    if buffer_tokens == 0 or penalty == 0.0:
+        return rewards, torch.zeros_like(rewards)
+    threshold = max_new_tokens - buffer_tokens
+    penalties = torch.tensor(
+        [
+            0.0
+            if (resp_len := len(t.response_ids)) <= threshold
+            else min(1.0, (resp_len - threshold) / buffer_tokens) * float(penalty)
+            for t in trajectories
+        ],
+        dtype=rewards.dtype,
+        device=rewards.device,
+    )
+    return rewards - penalties, penalties
+
+
 def _chunk_log_probs(logits_slice, labels_slice):
     return -F.cross_entropy(logits_slice.float(), labels_slice, reduction="none")
 
@@ -49,7 +80,17 @@ def token_log_probs(logits, labels, *, chunk_tokens=512):
     return torch.cat(parts, dim=0).reshape(batch_size, seq_len)
 
 
-def grpo_loss(logits, batch, clip_epsilon, *, chunk_tokens=512):
+def grpo_loss(
+    logits,
+    batch,
+    clip_epsilon,
+    *,
+    clip_epsilon_high=None,
+    loss_reduction="sequence_mean",
+    chunk_tokens=512,
+):
+    if loss_reduction not in ("sequence_mean", "token_mean"):
+        raise ValueError("loss_reduction must be 'sequence_mean' or 'token_mean'")
     if logits.shape[:2] != batch.labels.shape:
         raise ValueError("Engine must return [batch, sequence, vocabulary] logits")
     mask = batch.response_mask
@@ -59,14 +100,19 @@ def grpo_loss(logits, batch, clip_epsilon, *, chunk_tokens=512):
     ratio = delta.exp()
     if not torch.isfinite(log_probs[mask]).all() or not torch.isfinite(ratio[mask]).all():
         raise FloatingPointError("Non-finite response log probability/importance ratio")
+    eps_high = clip_epsilon if clip_epsilon_high is None else clip_epsilon_high
     advantages = batch.advantages[:, None]
     raw = ratio * advantages
-    clipped = ratio.clamp(1 - clip_epsilon, 1 + clip_epsilon) * advantages
+    clipped = ratio.clamp(1 - clip_epsilon, 1 + eps_high) * advantages
     terms = -torch.minimum(raw, clipped)
     lengths = mask.sum(-1)
     if (lengths == 0).any():
         raise ValueError("Empty response mask")
-    loss = (torch.where(mask, terms, 0).sum(-1) / lengths).mean()
+    masked_terms = torch.where(mask, terms, 0)
+    if loss_reduction == "token_mean":
+        loss = masked_terms.sum() / lengths.sum()
+    else:
+        loss = (masked_terms.sum(-1) / lengths).mean()
     metrics = {
         "loss": loss.detach().item(),
         "ratio_sum": ratio.detach()[mask].sum().item(),

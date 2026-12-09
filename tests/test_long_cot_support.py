@@ -9,16 +9,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from qorerl.engines.base import validate_unchanged_policy_advance
 from qorerl.engines.calibration_replay import CalibrationReplay, build_frozen_probe_plan
 from qorerl.engines.single_rank_learner import (
     SingleRankGRPOLearner,
     calibration_entries,
     calibration_sequences,
 )
+from qorerl.engines.torch_test import TestLearner as _CPULearner
+from qorerl.engines.torch_test import TestRollout as _CPURollout
 from qorerl.recipes.calibration import CalibrationConfig
 from qorerl.runtime.checkpoint import resume_metadata
 from qorerl.training.config import TrainConfig
-from qorerl.training.contracts import Prompt
+from qorerl.training.contracts import PolicyVersion, Prompt, TrainingBatch, Trajectory
 from qorerl.training.math_task import (
     MathTask,
     extract_boxed_answer,
@@ -26,8 +29,14 @@ from qorerl.training.math_task import (
     load_math_rows,
     math_answers_equal,
 )
-from qorerl.training.objective import grpo_loss, token_log_probs
+from qorerl.training.objective import (
+    apply_overlong_reward_shaping,
+    compute_group_advantages,
+    grpo_loss,
+    token_log_probs,
+)
 from qorerl.training.tasks import make_eval_suite, make_task
+from qorerl.validation import validate_run
 from scripts.b200 import compare_8b_longcot_nvfp4 as longcot_runner
 from scripts.b200.prepare_math import clean_dapo_question, deduplicate_rows, extract_dapo_row, subset_jsonl
 
@@ -584,11 +593,16 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
         loss_chunk_tokens=512,
         seed=42,
         steps=60,
-        prompts_per_step=16,
+        prompts_per_step=8,
         group_size=8,
-        max_new_tokens=3072,
-        max_model_len=4096,
+        max_new_tokens=6144,
+        max_model_len=7168,
         learning_rate=1e-6,
+        loss_reduction="token_mean",
+        clip_epsilon=0.2,
+        clip_epsilon_high=0.28,
+        overlong_buffer_tokens=1024,
+        overlong_penalty=0.5,
         rpc_timeout=3600.0,
         keep_pt_blobs=False,
         eval_every=20,
@@ -618,14 +632,22 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
     assert suite_manifest["worker_placement"] == "separate"
     assert suite_manifest["rollout_workers"] == 1
     assert suite_manifest["position_sampling"] == "strided"
+    assert suite_manifest["loss_reduction"] == "token_mean"
+    assert suite_manifest["clip_epsilon_high"] == 0.28
+    assert suite_manifest["overlong_buffer_tokens"] == 1024
+    assert suite_manifest["overlong_penalty"] == 0.5
 
     sq_cfg = TrainConfig.load(suite_dir / "nvfp4_selective_sq.json")
     assert sq_cfg.worker_placement == "separate"
     assert sq_cfg.rollout_workers == 1
     assert sq_cfg.recompute_granularity == "full"
     assert sq_cfg.loss_chunk_tokens == 512
-    assert sq_cfg.max_new_tokens == 3072
-    assert sq_cfg.max_model_len == 4096
+    assert sq_cfg.loss_reduction == "token_mean"
+    assert sq_cfg.clip_epsilon_high == 0.28
+    assert sq_cfg.overlong_buffer_tokens == 1024
+    assert sq_cfg.overlong_penalty == 0.5
+    assert sq_cfg.max_new_tokens == 6144
+    assert sq_cfg.max_model_len == 7168
     assert sq_cfg.task_options["enable_thinking"] is True
     assert sq_cfg.active_calibration.position_sampling == "strided"
     assert sq_cfg.active_calibration.max_rows_per_group == 128
@@ -643,3 +665,195 @@ def test_compare_8b_longcot_prepare_and_visible_devices(tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     with pytest.raises(RuntimeError, match="requires 2 visible GPUs"):
         longcot_runner._resolve_visible_devices(suite_manifest)
+
+
+def test_dapo_token_mean_clip_higher_microbatch_parity_and_zero_adv_skip():
+    base_cfg = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        recipe_id="fp32-test-v1",
+        model="cpu-copy",
+        group_size=2,
+        prompts_per_step=2,
+        micro_batch_size=4,
+        max_new_tokens=20,
+        max_model_len=32,
+        learning_rate=1e-3,
+        clip_epsilon=0.2,
+        clip_epsilon_high=0.28,
+        loss_reduction="token_mean",
+    )
+    learner_full = _CPULearner(base_cfg)
+    learner_mb1 = _CPULearner(replace(base_cfg, micro_batch_size=1))
+
+    pv = learner_full.policy_version
+    # Group 0: unequal lengths (3 tokens vs 15 tokens) with active advantages (+1, -1)
+    # Group 1: both wrong (0, 0) -> zero advantage, should skip backward under micro_batch_size=1!
+    lengths = [3, 15, 8, 12]
+    trajs = []
+    for idx, resp_len in enumerate(lengths):
+        gid = idx // 2
+        sid = idx % 2
+        resp = tuple((4 + (idx + k) % 10) for k in range(resp_len))
+        trajs.append(
+            Trajectory(
+                group_id=gid,
+                sample_id=sid,
+                prompt_ids=(1, 5, 3),
+                response_ids=resp,
+                behavior_log_probs=tuple(-2.3 for _ in range(resp_len)),
+                text="x",
+                finish_reason="stop",
+                policy_version=pv,
+            )
+        )
+    rewards = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    advantages = compute_group_advantages(rewards, group_size=2)
+    assert advantages[2].item() == 0.0 and advantages[3].item() == 0.0
+    batch = TrainingBatch(trajs, rewards, advantages, pv)
+
+    grad_enabled_flags = []
+    orig_logits = learner_mb1.logits
+
+    def tracked_logits(input_ids):
+        grad_enabled_flags.append(torch.is_grad_enabled())
+        return orig_logits(input_ids)
+
+    learner_mb1.logits = tracked_logits
+
+    metrics_full = learner_full.update(batch)
+    metrics_mb1 = learner_mb1.update(batch)
+
+    # Micro-batches 0 and 1 had active advantages (grad enabled); 2 and 3 had 0 advantage (no_grad)!
+    assert grad_enabled_flags == [True, True, False, False]
+    assert metrics_mb1["loss"] == pytest.approx(metrics_full["loss"], rel=1e-5, abs=1e-6)
+    assert metrics_mb1["gradient_norm"] == pytest.approx(metrics_full["gradient_norm"], rel=1e-5, abs=1e-6)
+    assert metrics_mb1["pre_update_abs_log_ratio_mean"] == pytest.approx(
+        metrics_full["pre_update_abs_log_ratio_mean"], rel=1e-5, abs=1e-6
+    )
+    for (n1, p1), (n2, p2) in zip(
+        learner_full.model.named_parameters(), learner_mb1.model.named_parameters(), strict=True
+    ):
+        assert n1 == n2
+        torch.testing.assert_close(p1, p2, rtol=1e-5, atol=1e-6)
+
+
+def test_overlong_reward_shaping_and_config_validation():
+    raw = torch.tensor([1.0, 0.0, 1.0, 0.0], dtype=torch.float32)
+    trajs = [
+        SimpleNamespace(response_ids=(1,) * 5120),  # at threshold (6144 - 1024): 0 penalty
+        SimpleNamespace(response_ids=(1,) * 5632),  # midpoint (512 / 1024): -0.25 penalty
+        SimpleNamespace(response_ids=(1,) * 6144),  # ceiling: -0.5 penalty -> 1.0 - 0.5 = 0.5
+        SimpleNamespace(response_ids=(1,) * 6144),  # ceiling wrong: 0.0 - 0.5 = -0.5
+    ]
+    shaped, pens = apply_overlong_reward_shaping(
+        raw, trajs, max_new_tokens=6144, buffer_tokens=1024, penalty=0.5
+    )
+    torch.testing.assert_close(pens, torch.tensor([0.0, 0.25, 0.5, 0.5]))
+    torch.testing.assert_close(shaped, torch.tensor([1.0, -0.25, 0.5, -0.5]))
+
+    with pytest.raises(ValueError, match="overlong_buffer_tokens"):
+        TrainConfig(max_new_tokens=64, max_model_len=512, overlong_buffer_tokens=65)
+    with pytest.raises(ValueError, match="overlong_penalty"):
+        TrainConfig(max_new_tokens=64, max_model_len=512, overlong_buffer_tokens=0, overlong_penalty=0.5)
+    with pytest.raises(ValueError, match="loss_reduction"):
+        TrainConfig(loss_reduction="sum")
+    with pytest.raises(ValueError, match="clip_epsilon_high"):
+        TrainConfig(clip_epsilon_high=-0.1)
+
+
+def test_forward_plan_chunking_with_prefix_cache_and_unchanged_policy_advance(monkeypatch):
+    import qorerl.engines.calibration_replay as replay_mod
+
+    cfg = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        recipe_id="fp32-test-v1",
+        model="cpu-copy",
+    )
+    learner = _CPULearner(cfg)
+    rollout = _CPURollout(cfg)
+    p0 = PolicyVersion(0, cfg.policy_recipe_id)
+    p1 = PolicyVersion(1, cfg.policy_recipe_id)
+    p2 = PolicyVersion(2, cfg.policy_recipe_id)
+    with pytest.raises(ValueError, match="without matching acknowledged weights"):
+        rollout.acknowledge_unchanged_policy(p0, p1)
+    assert rollout.install_weights(learner.export_weights()) == p0
+    assert rollout.acknowledge_unchanged_policy(p0, p1) == p1
+    with pytest.raises(ValueError, match="identical recipe_id"):
+        validate_unchanged_policy_advance(p1, p1, PolicyVersion(2, "other-recipe"))
+    with pytest.raises(ValueError, match=r"\+1 weight_version"):
+        validate_unchanged_policy_advance(p1, p1, PolicyVersion(3, cfg.policy_recipe_id))
+    assert rollout.acknowledge_unchanged_policy(p1, p2) == p2
+
+    # Verify _forward_plan multi-chunk execution matches unchunked on CalibrationReplay
+    trajs = [
+        SimpleNamespace(
+            group_id=gid,
+            prompt_ids=(1, 2, 3),
+            response_ids=tuple(4 + (gid + k) % 10 for k in range(30)),
+            finish_reason="stop",
+            text="</think>",
+        )
+        for gid in range(8)
+    ]
+
+    class DummyInst:
+        def __init__(self):
+            self.state = SimpleNamespace(observation_targets=(), targets={})
+            self.reference_mode = False
+            self.calibrator = None
+            self.observer = None
+            self.calls = {}
+
+    cal_cfg = CalibrationConfig(
+        evaluation_scope="model_logits",
+        sampling_strategy="balanced",
+        position_sampling="strided",
+        candidate_strategy="selective",
+        max_rows=64,
+        max_rows_per_group=8,
+    )
+    dummy_learner = SimpleNamespace(
+        cfg=SimpleNamespace(is_cpu_test=True, calibration=cal_cfg),
+        model=learner.model,
+        pad_id=0,
+        device="cpu",
+        recipe_installation=DummyInst(),
+        recipe_state=SimpleNamespace(observation_targets=(), targets={}),
+        logits=learner.logits,
+    )
+    replay = CalibrationReplay(dummy_learner, trajs, 64)
+    _, sel_ref, hold_ref = replay.run_selective(record_prefix_layers=(1,))
+    monkeypatch.setattr(replay_mod, "_REPLAY_MAX_BATCH_TOKENS", 32)
+    replay.clear_prefix_cache()
+    _, sel_chunk, hold_chunk = replay.run_selective(record_prefix_layers=(1,))
+    torch.testing.assert_close(sel_chunk, sel_ref, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(hold_chunk, hold_ref, rtol=1e-5, atol=1e-6)
+
+
+def test_validate_run_streams_large_trajectories_beyond_16_mib(tmp_path):
+    from tests.test_validation import complete_fixture
+
+    complete_fixture(tmp_path)
+    # Write a >17 MiB trajectories.jsonl (2 steps, large padding text/token lists)
+    big_tokens = [3] * 120_000
+    big_logps = [-0.01] * 120_000
+    big_text = "x" * (8 * 1024 * 1024)
+    with (tmp_path / "trajectories.jsonl").open("w", encoding="utf-8") as handle:
+        for step in (1, 2):
+            row = {
+                "step": step,
+                "trajectories": [
+                    {
+                        "policy_version": {"weight_version": step - 1, "recipe_id": "bf16-baseline-v1"},
+                        "response_ids": big_tokens,
+                        "behavior_log_probs": big_logps,
+                        "text": big_text,
+                    }
+                ],
+            }
+            handle.write(json.dumps(row) + "\n")
+    assert (tmp_path / "trajectories.jsonl").stat().st_size > 16 * 1024 * 1024
+    result = validate_run(tmp_path, max_logprob_gap=0.01, check_checkpoints=True)
+    assert result["result"] == "passed", result

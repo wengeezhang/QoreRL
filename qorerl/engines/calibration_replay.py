@@ -18,7 +18,7 @@ from qorerl.engines.single_rank_learner import (
 )
 from qorerl.recipes.calibration import NonfiniteLogits
 
-_REPLAY_MAX_BATCH_TOKENS = 16384
+_REPLAY_MAX_BATCH_TOKENS = 4096
 
 
 def build_frozen_probe_plan(
@@ -243,13 +243,24 @@ class CalibrationReplay:
                 module.training = training
 
     @contextmanager
-    def _prefix_cache_scope(self, split_name, *, record_layers=(), start_layer=None):
+    def _prefix_cache_scope(
+        self,
+        split_name,
+        *,
+        chunk_idx=0,
+        num_chunks=1,
+        record_layers=(),
+        start_layer=None,
+    ):
         if not self.cache_prefix_activations:
             yield
             return
         model = self.learner.model
         raw = model.module if hasattr(model, "module") and hasattr(model.module, "decoder") else model
-        store = self._prefix_caches[split_name]
+        root_store = self._prefix_caches[split_name]
+        if record_layers and chunk_idx == 0:
+            root_store.clear()
+        store = root_store if num_chunks == 1 else root_store.setdefault(chunk_idx, {})
         with ExitStack() as cleanup:
             if hasattr(raw, "_prefix_cache"):
                 cleanup.callback(setattr, raw, "_prefix_cache", getattr(raw, "_prefix_cache", None))
@@ -272,8 +283,8 @@ class CalibrationReplay:
                     for target_idx in sorted({idx for idx in record_layers if 0 < idx <= len(layers)}):
                         prev_layer = layers[target_idx - 1]
 
-                        def _save_hook(_mod, _args, output, key=target_idx):
-                            store[key] = _clone_cached(output)
+                        def _save_hook(_mod, _args, output, key=target_idx, target_store=store):
+                            target_store[key] = _clone_cached(output)
 
                         cleanup.callback(prev_layer.register_forward_hook(_save_hook).remove)
                 elif start_layer is not None and 0 < start_layer <= len(layers) and start_layer in store:
@@ -316,25 +327,37 @@ class CalibrationReplay:
         if not plan:
             return torch.empty(0, 0)
         pad_id = getattr(self.learner, "pad_id", 0)
-        max_len = max(len(tokens) for _, tokens, _ in plan)
-        if len(plan) == 1:
-            batch_ids = torch.tensor([plan[0][1]], dtype=torch.long, device=self.learner.device)
-        else:
-            batch_ids = torch.full(
-                (len(plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
-            )
-            for row_idx, (_, tokens, _) in enumerate(plan):
-                batch_ids[row_idx, : len(tokens)] = torch.tensor(
-                    tokens, dtype=torch.long, device=self.learner.device
+        max_global_len = max(len(tokens) for _, tokens, _ in plan)
+        chunk_seqs = max(1, _REPLAY_MAX_BATCH_TOKENS // max(1, max_global_len))
+        chunks = [plan[start : start + chunk_seqs] for start in range(0, len(plan), chunk_seqs)]
+        num_chunks = len(chunks)
+        parts = []
+        for chunk_idx, sub_plan in enumerate(chunks):
+            max_len = max(len(tokens) for _, tokens, _ in sub_plan)
+            if len(sub_plan) == 1:
+                batch_ids = torch.tensor(
+                    [sub_plan[0][1]], dtype=torch.long, device=self.learner.device
                 )
-        with self._prefix_cache_scope(split_name, record_layers=record_layers, start_layer=start_layer):
-            logits = self.learner.logits(batch_ids)
-        self._validate_logits(logits, len(plan), max_len)
-        parts = [
-            logits[row_idx, positions].detach().float().cpu().clone()
-            for row_idx, (_, _, positions) in enumerate(plan)
-        ]
-        del logits
+            else:
+                batch_ids = torch.full(
+                    (len(sub_plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
+                )
+                for row_idx, (_, tokens, _) in enumerate(sub_plan):
+                    batch_ids[row_idx, : len(tokens)] = torch.tensor(
+                        tokens, dtype=torch.long, device=self.learner.device
+                    )
+            with self._prefix_cache_scope(
+                split_name,
+                chunk_idx=chunk_idx,
+                num_chunks=num_chunks,
+                record_layers=record_layers,
+                start_layer=start_layer,
+            ):
+                logits = self.learner.logits(batch_ids)
+            self._validate_logits(logits, len(sub_plan), max_len)
+            for row_idx, (_, _, positions) in enumerate(sub_plan):
+                parts.append(logits[row_idx, positions].detach().float().cpu().clone())
+            del logits
         return torch.cat(parts) if parts else torch.empty(0, 0)
 
     def run_selective(

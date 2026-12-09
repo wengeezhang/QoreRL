@@ -5,7 +5,7 @@ optimizer and schedules, rather than inherit this single-rank implementation.
 """
 
 import io
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 
 import torch
@@ -419,6 +419,10 @@ class SingleRankGRPOLearner:
                 weight_version=self.policy_version.weight_version,
                 optimizer_steps=self.optimizer_steps,
             )
+        total_response_tokens = sum(len(t.response_ids) for t in batch.trajectories)
+        loss_reduction = getattr(self.cfg, "loss_reduction", "sequence_mean")
+        clip_epsilon_high = getattr(self.cfg, "clip_epsilon_high", None)
+        chunk_tokens = getattr(self.cfg, "loss_chunk_tokens", 512)
         for epoch in range(self.cfg.update_epochs):
             self.optimizer.zero_grad(set_to_none=True)
             with ExitStack() as grad_hooks:
@@ -441,21 +445,30 @@ class SingleRankGRPOLearner:
                     indices = list(range(start, min(start + self.cfg.micro_batch_size, count)))
                     microbatch = collate_microbatch(batch, indices, self.pad_id, self.device)
                     self.model.zero_grad(set_to_none=True)
-                    loss, stats = grpo_loss(
-                        self.logits(microbatch.input_ids),
-                        microbatch,
-                        self.cfg.clip_epsilon,
-                        chunk_tokens=getattr(self.cfg, "loss_chunk_tokens", 512),
-                    )
+                    mb_active = active and bool(microbatch.advantages.count_nonzero())
+                    run_with_grad = mb_active or (probe is not None and epoch == 0 and start == 0)
+                    with nullcontext() if run_with_grad else torch.no_grad():
+                        loss, stats = grpo_loss(
+                            self.logits(microbatch.input_ids),
+                            microbatch,
+                            self.cfg.clip_epsilon,
+                            clip_epsilon_high=clip_epsilon_high,
+                            loss_reduction=loss_reduction,
+                            chunk_tokens=chunk_tokens,
+                        )
                     if epoch == 0:
                         # No optimizer step has happened yet. Same snapshot and
                         # recorded tokens isolate engine mismatch from policy learning.
                         for key in pre_update:
                             pre_update[key] += stats[key]
                         pre_update_max = max(pre_update_max, stats["abs_log_ratio_max"])
-                    fraction = len(indices) / count
+                    fraction = (
+                        (stats["tokens"] / total_response_tokens)
+                        if loss_reduction == "token_mean"
+                        else (len(indices) / count)
+                    )
                     # Do not average microbatch means equally: the last may be smaller.
-                    if active:
+                    if mb_active:
                         (loss * fraction).backward()
                         if probe is not None:
                             for param, master in zip(self.parameters, self.master_parameters, strict=True):

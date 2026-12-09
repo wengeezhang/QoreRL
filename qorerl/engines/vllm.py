@@ -2,7 +2,7 @@
 
 import torch
 
-from qorerl.engines.base import validate_install
+from qorerl.engines.base import validate_install, validate_unchanged_policy_advance
 from qorerl.training.contracts import (
     Trajectory,
     decode_recipe_state,
@@ -115,6 +115,10 @@ class VLLMRollout:
         if self.cfg.recipe.uses_smoothquant and acknowledgements != [snapshot.policy_version.recipe_id]:
             raise RuntimeError("vLLM worker failed to acknowledge the active SmoothQuant transform identity")
         self.policy_version = snapshot.policy_version
+        return self.policy_version
+
+    def acknowledge_unchanged_policy(self, previous, target):
+        self.policy_version = validate_unchanged_policy_advance(self.policy_version, previous, target)
         return self.policy_version
 
     def execution_report(self):

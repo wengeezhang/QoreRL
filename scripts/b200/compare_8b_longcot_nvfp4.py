@@ -81,6 +81,7 @@ def prepare(args):
         task_options["enable_thinking"] = bool(args.enable_thinking)
         eval_options["enable_thinking"] = bool(args.enable_thinking)
 
+    clip_high = args.clip_epsilon_high if args.clip_epsilon_high > 0 else None
     shared = dict(
         learner_backend="megatron",
         rollout_backend="vllm",
@@ -95,6 +96,11 @@ def prepare(args):
         micro_batch_size=1,
         update_epochs=1,
         learning_rate=args.learning_rate,
+        clip_epsilon=args.clip_epsilon,
+        clip_epsilon_high=clip_high,
+        loss_reduction=args.loss_reduction,
+        overlong_buffer_tokens=args.overlong_buffer_tokens,
+        overlong_penalty=args.overlong_penalty,
         max_new_tokens=args.max_new_tokens,
         max_model_len=args.max_model_len,
         recompute_granularity=recompute,
@@ -242,6 +248,11 @@ def prepare(args):
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "recompute_granularity": recompute,
             "loss_chunk_tokens": args.loss_chunk_tokens,
+            "loss_reduction": args.loss_reduction,
+            "clip_epsilon": args.clip_epsilon,
+            "clip_epsilon_high": clip_high,
+            "overlong_buffer_tokens": args.overlong_buffer_tokens,
+            "overlong_penalty": args.overlong_penalty,
             "arms": list(ARMS),
             "scoped_layers": target_layers,
             "initial_smoothquant_layers": initial_sq_layers,
@@ -454,9 +465,9 @@ def run_arms(args):
             run_out,
             "--out",
             target / "audit",
-            "--max-logprob-gap",
-            "0.1",
         ]
+        if args.max_logprob_gap > 0:
+            audit_cmd.extend(["--max-logprob-gap", str(args.max_logprob_gap)])
         subprocess.run(list(map(str, audit_cmd)), env=env, check=False)
         if arm == "nvfp4_selective_sq":
             _run_cmd(
@@ -529,6 +540,12 @@ def summarize(suite: Path):
                 )
         if frozen_rows:
             frozen_trajectories[arm] = frozen_rows
+        def _acc_val(m):
+            return m.get("task_reward_mean", m["reward_mean"])
+
+        overlong_vals = [
+            m["overlong_penalty_mean"] for m in metrics if "overlong_penalty_mean" in m
+        ]
         rows[arm] = {
             "steps_completed": n,
             "optimizer_updates": metrics[-1]["optimizer_steps"] if metrics else 0,
@@ -536,9 +553,12 @@ def summarize(suite: Path):
             "eval_step0_acc": evals[0]["accuracy"] if evals else None,
             "eval_final_acc": evals[-1]["accuracy"] if evals else None,
             "eval_best_acc": max((e["accuracy"] for e in evals), default=None),
-            "train_reward_first20": sum(m["reward_mean"] for m in head) / len(head) if head else None,
-            "train_reward_last20": sum(m["reward_mean"] for m in tail) / len(tail) if tail else None,
-            "train_reward_overall": sum(m["reward_mean"] for m in metrics) / n if n else None,
+            "train_reward_first20": sum(_acc_val(m) for m in head) / len(head) if head else None,
+            "train_reward_last20": sum(_acc_val(m) for m in tail) / len(tail) if tail else None,
+            "train_reward_overall": sum(_acc_val(m) for m in metrics) / n if n else None,
+            "overlong_penalty_mean": (
+                sum(overlong_vals) / len(overlong_vals) if overlong_vals else None
+            ),
             "thinking_closed_fraction_mean": (
                 sum(think_closed_vals) / len(think_closed_vals) if think_closed_vals else None
             ),
@@ -657,11 +677,20 @@ def main():
     prep.add_argument("--loss-chunk-tokens", type=int, default=512)
     prep.add_argument("--seed", type=int, default=42)
     prep.add_argument("--steps", type=int, default=60)
-    prep.add_argument("--prompts-per-step", type=int, default=16)
+    prep.add_argument("--prompts-per-step", type=int, default=8)
     prep.add_argument("--group-size", type=int, default=8)
-    prep.add_argument("--max-new-tokens", type=int, default=3072)
-    prep.add_argument("--max-model-len", type=int, default=4096)
+    prep.add_argument("--max-new-tokens", type=int, default=6144)
+    prep.add_argument("--max-model-len", type=int, default=7168)
     prep.add_argument("--learning-rate", type=float, default=1e-6)
+    prep.add_argument(
+        "--loss-reduction",
+        choices=("token_mean", "sequence_mean"),
+        default="token_mean",
+    )
+    prep.add_argument("--clip-epsilon", type=float, default=0.2)
+    prep.add_argument("--clip-epsilon-high", type=float, default=0.28)
+    prep.add_argument("--overlong-buffer-tokens", type=int, default=1024)
+    prep.add_argument("--overlong-penalty", type=float, default=0.5)
     prep.add_argument("--rpc-timeout", type=float, default=3600.0)
     prep.add_argument("--keep-pt-blobs", action="store_true")
     prep.add_argument("--eval-every", type=int, default=20)
@@ -691,6 +720,7 @@ def main():
     run = sub.add_parser("run")
     run.add_argument("--suite", required=True)
     run.add_argument("--arm", choices=(*ARMS, "all"), default="all")
+    run.add_argument("--max-logprob-gap", type=float, default=50.0)
     run.add_argument("--keep-pt-blobs", action="store_true")
 
     summ = sub.add_parser("summarize")

@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from qorerl.engines.base import validate_install
+from qorerl.engines.base import validate_install, validate_unchanged_policy_advance
 from qorerl.engines.single_rank_learner import SingleRankGRPOLearner, cpu_tree
 from qorerl.recipes.state import RecipeState, down_proj_name, gate_up_proj_name
 from qorerl.training.contracts import Trajectory, WeightSnapshot
@@ -181,6 +181,10 @@ class TestRollout:
         if installation is not None:
             installation.state.load(snapshot.recipe_state)
         self.policy_version = snapshot.policy_version
+        return self.policy_version
+
+    def acknowledge_unchanged_policy(self, previous, target):
+        self.policy_version = validate_unchanged_policy_advance(self.policy_version, previous, target)
         return self.policy_version
 
     def execution_report(self):

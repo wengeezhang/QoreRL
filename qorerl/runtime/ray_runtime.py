@@ -23,7 +23,7 @@ from qorerl.runtime.checkpoint import resume_metadata, save_checkpoint, write_js
 from qorerl.runtime.placement import WorkerPlacement
 from qorerl.runtime.ray_workers import RayLearnerWorker, RayRolloutWorker
 from qorerl.training.contracts import PolicyVersion, TrainingBatch, validate_and_order_trajectories
-from qorerl.training.objective import compute_group_advantages
+from qorerl.training.objective import apply_overlong_reward_shaping, compute_group_advantages
 from qorerl.training.tasks import make_eval_suite, make_task
 
 
@@ -140,6 +140,26 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
             )
             return versions[0]
 
+        def acknowledge_unchanged(previous, expected):
+            versions = ray.get(
+                [
+                    worker.acknowledge_unchanged_policy.remote(previous, expected)
+                    for worker in rollout_workers
+                ],
+                timeout=cfg.rpc_timeout,
+            )
+            if any(v != expected for v in versions):
+                raise RuntimeError("Rollout acknowledgment does not match the expected policy")
+            append_json(
+                directory / "publications.jsonl",
+                {
+                    "policy": asdict(expected),
+                    "acknowledged": [asdict(v) for v in versions],
+                    "unchanged_weights": True,
+                },
+            )
+            return versions[0]
+
         def apply_and_publish(candidate):
             expected = ray.get(learner.apply_candidate.remote(candidate), timeout=cfg.rpc_timeout)
             return policy_version if expected == policy_version else publish(expected)
@@ -252,7 +272,14 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
             trajectories = validate_and_order_trajectories(
                 prompts, [t for reply in replies for t in reply], cfg.group_size, policy_version
             )
-            rewards = task.rewards(prompts, trajectories)
+            raw_rewards = task.rewards(prompts, trajectories)
+            rewards, overlong_penalties = apply_overlong_reward_shaping(
+                raw_rewards,
+                trajectories,
+                max_new_tokens=cfg.max_new_tokens,
+                buffer_tokens=cfg.overlong_buffer_tokens,
+                penalty=cfg.overlong_penalty,
+            )
             advantages = compute_group_advantages(rewards, cfg.group_size)
             batch = TrainingBatch(trajectories, rewards, advantages, policy_version)
             update_start = time.perf_counter()
@@ -264,12 +291,17 @@ def run_sync_grpo(cfg, output, *, address=None, resume=None, accept_candidate=No
             train_seconds = time.perf_counter() - update_start
             sync_start = time.perf_counter()
             expected = PolicyVersion(step, policy_version.recipe_id)
-            policy_version = publish(expected)
+            if metrics["skipped_zero_advantage"]:
+                policy_version = acknowledge_unchanged(policy_version, expected)
+            else:
+                policy_version = publish(expected)
             if policy_version.weight_version != step or metrics["weight_version"] != step:
                 raise RuntimeError("Publication did not commit the expected training version")
             metrics.update(
                 step=step,
                 reward_mean=batch.rewards.mean().item(),
+                task_reward_mean=raw_rewards.mean().item(),
+                overlong_penalty_mean=overlong_penalties.mean().item(),
                 nonzero_advantage_fraction=(batch.advantages != 0).float().mean().item(),
                 response_length_mean=sum(len(t.response_ids) for t in batch.trajectories)
                 / len(batch.trajectories),

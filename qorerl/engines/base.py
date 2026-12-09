@@ -29,10 +29,24 @@ class LearnerEngine(Protocol):
 
 class RolloutEngine(Protocol):
     def install_weights(self, snapshot: WeightSnapshot) -> PolicyVersion: ...
+    def acknowledge_unchanged_policy(
+        self, previous: PolicyVersion, target: PolicyVersion
+    ) -> PolicyVersion: ...
     def generate(
         self, prompts: list[Prompt], policy_version: PolicyVersion, seed: int
     ) -> list[Trajectory]: ...
     def close(self) -> None: ...
+
+
+def validate_unchanged_policy_advance(
+    current: PolicyVersion | None, previous: PolicyVersion, target: PolicyVersion
+) -> PolicyVersion:
+    """Advance rollout policy version when a zero-advantage step left model weights unchanged."""
+    if current is None or current != previous:
+        raise ValueError("Cannot advance policy identity without matching acknowledged weights")
+    if target.recipe_id != previous.recipe_id or target.weight_version != previous.weight_version + 1:
+        raise ValueError("Unchanged-policy advance requires identical recipe_id and +1 weight_version")
+    return target
 
 
 def validate_install(snapshot: WeightSnapshot, current: PolicyVersion | None, cfg):
