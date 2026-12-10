@@ -93,7 +93,49 @@ def parse_smoothing_artifact(artifact, *, model, model_revision, recipe_id, targ
     return smoothing_factors
 
 
-def _fit_smoothing_factor(maxima, weight, current_factor, alpha, *, power_of_two=False):
+def _block_medians(vec: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Compute per-microblock channel median baseline (or global median if indivisible)."""
+    width = vec.numel()
+    if block_size <= 1 or width <= block_size or width % block_size != 0:
+        return vec.median().expand_as(vec)
+    blocks = vec.reshape(-1, block_size)
+    return blocks.median(dim=-1, keepdim=True).values.expand_as(blocks).reshape(width)
+
+
+def _fit_smoothing_factor(
+    maxima,
+    weight,
+    current_factor,
+    alpha,
+    *,
+    power_of_two=False,
+    sparse_channel_ratio=None,
+    quant_block_size=16,
+):
+    if sparse_channel_ratio is not None:
+        w_rms = weight.double().square().mean(dim=0).sqrt()
+        active = (maxima > 0) & (w_rms > 0)
+        # Non-outlier channels stay at 1.0 so healthy micro-blocks suffer zero perturbation.
+        factor = torch.ones_like(current_factor, device=weight.device, dtype=torch.float32)
+        if active.any().item():
+            x_base = _block_medians(maxima, quant_block_size).clamp_min(1e-12)
+            w_base = _block_medians(w_rms, quant_block_size).clamp_min(1e-12)
+            x_ratio = maxima / x_base
+            w_ratio = (w_rms / w_base).clamp_min(1e-12)
+            outlier_mask = active & (x_ratio >= float(sparse_channel_ratio))
+            if outlier_mask.any().item():
+                raw = (x_ratio[outlier_mask].pow(alpha) / w_ratio[outlier_mask].pow(1.0 - alpha)).clamp_min(
+                    1.0
+                )
+                if power_of_two:
+                    raw = torch.exp2(torch.round(torch.log2(raw)))
+                factor[outlier_mask] = raw.float()
+        # Preserve existing scaling on completely unseen zero-activation channels.
+        unseen = maxima == 0
+        if unseen.any().item():
+            factor[unseen] = current_factor.to(device=weight.device)[unseen]
+        return factor.cpu()
+
     weight_maxima = weight.abs().amax(0).double()
     active = (maxima > 0) & (weight_maxima > 0)
     # Channels unseen in the fit window retain their current smoothing factor.
@@ -231,7 +273,13 @@ def prepare_smoothquant_candidate(
                 )
             event["current_relative_l2"] = current_relative_l2
             candidate_factor = _fit_smoothing_factor(
-                maxima, weight, current_factor, config.alpha, power_of_two=power_of_two
+                maxima,
+                weight,
+                current_factor,
+                config.alpha,
+                power_of_two=power_of_two,
+                sparse_channel_ratio=getattr(config, "sparse_channel_ratio", None),
+                quant_block_size=getattr(config, "quant_block_size", 16),
             )
             if not torch.isfinite(candidate_factor).all().item() or not (candidate_factor > 0).all().item():
                 event.update(status="invalid_candidate", reason="scale_outside_positive_fp32_range")

@@ -50,11 +50,15 @@ class CalibrationConfig:
     cache_prefix_activations: bool = True
     frozen_probe_max_rows: int = 0
     include_all_fitted: bool = True
+    include_fc1_fitted: bool = False
     min_select_group_improve_fraction: float = 0.0
     min_factor_log2_drift: float = 0.0
     two_stage_refine_top_layers: int | None = None
     drift_trigger_kl_ratio: float | None = None
     drift_trigger_metric_ratio: float | None = None
+    activation_quantile: float | None = None
+    sparse_channel_ratio: float | None = None
+    quant_block_size: int = 16
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -77,6 +81,22 @@ class CalibrationConfig:
             raise ValueError("cache_prefix_activations must be boolean")
         if type(self.include_all_fitted) is not bool:
             raise ValueError("include_all_fitted must be boolean")
+        if type(self.include_fc1_fitted) is not bool:
+            raise ValueError("include_fc1_fitted must be boolean")
+        if self.activation_quantile is not None and (
+            type(self.activation_quantile) not in (int, float)
+            or not math.isfinite(self.activation_quantile)
+            or not 0.0 < self.activation_quantile <= 1.0
+        ):
+            raise ValueError("activation_quantile must be a finite number in (0, 1] or None")
+        if self.sparse_channel_ratio is not None and (
+            type(self.sparse_channel_ratio) not in (int, float)
+            or not math.isfinite(self.sparse_channel_ratio)
+            or self.sparse_channel_ratio < 1.0
+        ):
+            raise ValueError("sparse_channel_ratio must be a finite number >= 1.0 or None")
+        if type(self.quant_block_size) is not int or self.quant_block_size < 1:
+            raise ValueError("quant_block_size must be a positive integer")
         if (
             type(self.min_select_group_improve_fraction) not in (int, float)
             or not math.isfinite(self.min_select_group_improve_fraction)
@@ -152,6 +172,8 @@ class CalibrationConfig:
                 raise ValueError("frozen_probe_max_rows requires model_logits evaluation")
             if not self.include_all_fitted:
                 raise ValueError("include_all_fitted applies to selective model_logits evaluation")
+            if self.include_fc1_fitted:
+                raise ValueError("include_fc1_fitted requires selective model_logits evaluation")
             if self.min_select_group_improve_fraction > 0:
                 raise ValueError(
                     "min_select_group_improve_fraction requires selective model_logits evaluation"
@@ -170,6 +192,8 @@ class CalibrationConfig:
             raise ValueError("alpha_candidates requires selective candidate_strategy")
         if not self.include_all_fitted and self.candidate_strategy != "selective":
             raise ValueError("include_all_fitted=False requires selective candidate_strategy")
+        if self.include_fc1_fitted and self.candidate_strategy != "selective":
+            raise ValueError("include_fc1_fitted=True requires selective candidate_strategy")
         if self.min_select_group_improve_fraction > 0 and self.candidate_strategy != "selective":
             raise ValueError("min_select_group_improve_fraction requires selective candidate_strategy")
         if self.min_factor_log2_drift > 0 and self.candidate_strategy != "selective":
@@ -251,6 +275,14 @@ class CalibrationConfig:
         return cls(**options)
 
 
+def channel_activation_stat(rows: torch.Tensor, quantile: float | None = None) -> torch.Tensor:
+    """Compute per-channel activation amplitude across tokens (amax or persistent quantile)."""
+    abs_rows = rows.abs().double()
+    if quantile is None or quantile >= 1.0 or len(abs_rows) < 2:
+        return abs_rows.amax(0)
+    return torch.quantile(abs_rows, float(quantile), dim=0)
+
+
 def activation_windows(
     samples, config, *, explicit_targets=None, fit_indices=None, eval_indices=None
 ):
@@ -279,7 +311,9 @@ def activation_windows(
         else:
             fit_rows = len(rows) if config.discovery_only else len(rows) // 2
             fit, heldout = rows[:fit_rows], rows[fit_rows:]
-        maxima = fit.abs().amax(0).double() if len(fit) else None
+        maxima = (
+            channel_activation_stat(fit, getattr(config, "activation_quantile", None)) if len(fit) else None
+        )
         require_outlier = config.discover_outliers or (
             explicit_targets is not None and name not in explicit_targets
         )

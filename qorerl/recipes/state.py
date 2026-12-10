@@ -68,6 +68,10 @@ def smooth_weight(value, smoothing_factors):
     return (value * smoothing_factors.to(value.device)).to(value.dtype)
 
 
+def _is_identity_factor(factor: torch.Tensor) -> bool:
+    return bool((factor == 1.0).all().item())
+
+
 class RecipeState:
     def __init__(self, spec):
         self.spec = spec
@@ -76,6 +80,7 @@ class RecipeState:
         self._transforms = {}
         self._initial_smoothing_targets = set()
         self._smoothing_factors = {}
+        self._non_identity_smoothing = set()
         self._smoothing_factor_digest = None
         self._device_smoothing_factors = {}
 
@@ -160,6 +165,9 @@ class RecipeState:
         self._smoothing_factors = {
             name: value.contiguous().clone() for name, value in smoothing_factors.items()
         }
+        self._non_identity_smoothing = {
+            name for name, value in self._smoothing_factors.items() if not _is_identity_factor(value)
+        }
         self._smoothing_factor_digest = digest
         self._device_smoothing_factors.clear()
 
@@ -182,11 +190,15 @@ class RecipeState:
 
     def transform_input(self, value, name):
         if name in self._smoothing_factors:
+            if name not in self._non_identity_smoothing:
+                return value
             return smooth_input(value, self._smoothing_factors_for(name, value.device))
         return self.rotate(value, name)
 
     def transform_weight(self, value, name):
         if name in self._smoothing_factors:
+            if name not in self._non_identity_smoothing:
+                return value
             return smooth_weight(value, self._smoothing_factors_for(name, value.device))
         return self.rotate(value, name)
 

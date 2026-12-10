@@ -189,7 +189,7 @@ def _candidate_record(row, *, metric="relative_l2"):
     if (
         not isinstance(label, str)
         or not 0 < len(label) <= 256
-        or kind not in ("single_layer", "positive_subset", "all_layers")
+        or kind not in ("single_layer", "positive_subset", "all_layers", "projection_subset")
         or mode not in ("continuous", "power_of_two")
         or status not in ("evaluated", "invalid_candidate")
         or type(selected) is not bool
@@ -398,6 +398,25 @@ def _comparison(value):
         if type(value["include_all_fitted"]) is not bool:
             raise ValueError("invalid comparison include_all_fitted")
         result["include_all_fitted"] = value["include_all_fitted"]
+    if "include_fc1_fitted" in value:
+        if type(value["include_fc1_fitted"]) is not bool:
+            raise ValueError("invalid comparison include_fc1_fitted")
+        result["include_fc1_fitted"] = value["include_fc1_fitted"]
+    if "activation_quantile" in value and value["activation_quantile"] is not None:
+        aq = value["activation_quantile"]
+        if not _number(aq) or not 0 < aq <= 1:
+            raise ValueError("invalid comparison activation_quantile")
+        result["activation_quantile"] = float(aq)
+    if "sparse_channel_ratio" in value and value["sparse_channel_ratio"] is not None:
+        scr = value["sparse_channel_ratio"]
+        if not _number(scr) or scr < 1:
+            raise ValueError("invalid comparison sparse_channel_ratio")
+        result["sparse_channel_ratio"] = float(scr)
+    if "quant_block_size" in value and value["quant_block_size"] is not None:
+        qbs = value["quant_block_size"]
+        if not _number(qbs, integer=True) or qbs < 1:
+            raise ValueError("invalid comparison quant_block_size")
+        result["quant_block_size"] = int(qbs)
     if "min_select_group_improve_fraction" in value:
         frac = value["min_select_group_improve_fraction"]
         if not _number(frac) or frac > 1:

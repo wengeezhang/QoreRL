@@ -18,12 +18,12 @@ from qorerl.training.objective import compute_group_advantages
 from qorerl.training.tasks import CopyTask, exact_match_rewards
 
 
-def setup(*, recipe_options=None, **calibration):
+def setup(*, recipe_id="mxfp8-smoothquant-mlp-down-v1", recipe_options=None, **calibration):
     cfg = TrainConfig(
         learner_backend="torch_test",
         rollout_backend="torch_test",
         model="cpu-fixture",
-        recipe_id="mxfp8-smoothquant-mlp-down-v1",
+        recipe_id=recipe_id,
         group_size=8,
         max_new_tokens=1,
         recipe_options=recipe_options or {},
@@ -1371,3 +1371,204 @@ def test_drift_trigger_kl_ratio_fast_skips_calm_windows_and_fires_on_spike(monke
         )
     with pytest.raises(ValueError, match="drift_trigger_metric_ratio"):
         CalibrationConfig(drift_trigger_metric_ratio=0.9)
+
+
+def test_recipe_state_identity_smoothing_bypass_avoids_noop_transforms():
+    """Targets with all-1.0 smoothing factors return input/weight tensors without division/copy."""
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState, down_proj_name, gate_up_proj_name
+
+    spec = resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4", "allow_layer_expansion": True})
+    state = RecipeState(spec)
+    w_fc1 = torch.ones((64, 32), dtype=torch.bfloat16)
+    w_down = torch.ones((32, 64), dtype=torch.bfloat16)
+    n_fc1 = state.add_target(0, w_fc1, projection="gate_up_proj")
+    n_down = state.add_target(0, w_down, projection="down_proj")
+    assert n_fc1 == gate_up_proj_name(0) and n_down == down_proj_name(0)
+
+    x_fc1 = torch.full((4, 32), 3.0, dtype=torch.bfloat16)
+    x_down = torch.full((4, 64), 5.0, dtype=torch.bfloat16)
+    # Initial all-ones factors bypass division/multiplication completely.
+    assert state.transform_input(x_fc1, n_fc1) is x_fc1
+    assert state.transform_weight(w_fc1, n_fc1) is w_fc1
+    assert state.transform_input(x_down, n_down) is x_down
+    assert state.transform_weight(w_down, n_down) is w_down
+
+    # Activating sparse scaling on fc1 only leaves down_proj on the zero-overhead fast path.
+    sparse_fc1 = torch.ones(32, dtype=torch.float32)
+    sparse_fc1[3] = 4.0
+    state.install_smoothing_factors({**state.smoothing_factors, n_fc1: sparse_fc1})
+    tx_fc1 = state.transform_input(x_fc1, n_fc1)
+    tw_fc1 = state.transform_weight(w_fc1, n_fc1)
+    assert tx_fc1 is not x_fc1 and tw_fc1 is not w_fc1
+    assert tx_fc1[0, 3].item() == pytest.approx(0.75)
+    assert tw_fc1[0, 3].item() == pytest.approx(4.0)
+    assert state.transform_input(x_down, n_down) is x_down
+    assert state.transform_weight(w_down, n_down) is w_down
+
+    # Resetting back to all-ones restores fast-path identity bypass.
+    state.install_smoothing_factors({**state.smoothing_factors, n_fc1: torch.ones(32, dtype=torch.float32)})
+    assert state.transform_input(x_fc1, n_fc1) is x_fc1
+    assert state.transform_weight(w_fc1, n_fc1) is w_fc1
+
+
+def test_quantile_and_sparse_block_scaling_ignore_sink_spikes_and_target_persistent_channels():
+    """Quantile + sparse block scaling reject 1-token sink spikes and scale persistent channels."""
+    from qorerl.recipes.calibration import activation_windows
+    from qorerl.recipes.smoothquant import _fit_smoothing_factor
+    from qorerl.recipes.state import down_proj_name, gate_up_proj_name
+
+    torch.manual_seed(7)
+    n_sink = down_proj_name(16)
+    n_pers = gate_up_proj_name(2)
+    x_sink = torch.randn((128, 32), dtype=torch.bfloat16).abs().clamp_min(0.5)
+    x_sink[0, 5] = 3000.0  # 1-token SwiGLU sink spike (<5% of fit tokens)
+
+    x_pers = torch.ones((128, 32), dtype=torch.bfloat16)
+    x_pers[:, 2] = 32.0  # All-token persistent RMSNorm channel outlier (32x neighbors)
+    x_pers[:, 19] = 16.0  # Second micro-block persistent outlier (16x neighbors)
+    x_pers[0, 11] = 2000.0  # Coexisting 1-token spike inside persistent layer
+
+    cfg = CalibrationConfig(
+        outlier_threshold=4.0,
+        alpha=0.5,
+        max_rows=128,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+    )
+    win = {
+        name: (maxima, ev)
+        for name, maxima, _, ev in activation_windows({n_sink: x_sink, n_pers: x_pers}, cfg)
+    }
+    assert win[n_sink][1]["status"] == "not_selected"
+    assert win[n_sink][1]["outlier_score"] < 4.0
+    assert win[n_pers][1]["status"] == "discovered"
+    assert win[n_pers][1]["outlier_score"] > 10.0
+
+    w_pers = torch.full((64, 32), 0.1, dtype=torch.bfloat16)
+    s_fit = _fit_smoothing_factor(
+        win[n_pers][0],
+        w_pers,
+        torch.ones(32, dtype=torch.float32),
+        0.5,
+        power_of_two=True,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+    )
+    # Only the 2 persistent channels (2 and 19) are scaled; 30 healthy/spike-only channels stay exact 1.0!
+    changed = torch.nonzero(s_fit != 1.0, as_tuple=False).flatten().tolist()
+    assert changed == [2, 19]
+    assert s_fit[11].item() == 1.0
+    assert s_fit[2].item() >= 4.0 and s_fit[19].item() >= 4.0
+
+    with pytest.raises(ValueError, match="activation_quantile"):
+        CalibrationConfig(activation_quantile=0.0)
+    with pytest.raises(ValueError, match="sparse_channel_ratio"):
+        CalibrationConfig(sparse_channel_ratio=0.5)
+    with pytest.raises(ValueError, match="quant_block_size"):
+        CalibrationConfig(quant_block_size=0)
+    with pytest.raises(ValueError, match="include_fc1_fitted"):
+        CalibrationConfig(evaluation_scope="local", include_fc1_fitted=True)
+
+
+def test_full_mlp_two_stage_reserves_fc1_quota_screens_gentle_alpha_and_emits_all_fc1(monkeypatch, tmp_path):
+    """Full-MLP two-stage reserves fc1 quota, screens fc1 at min(alpha), and emits all_fc1."""
+    import json
+    from types import SimpleNamespace
+
+    from qorerl.observability.viewer import load_report
+    from qorerl.recipes import smoothquant_model
+    from qorerl.recipes.state import down_proj_name, gate_up_proj_name
+
+    cfg, learner, _ = setup(
+        recipe_id="smoothquant-mlp-v1",
+        recipe_options={"layers": [0, 1, 2], "allow_layer_expansion": True},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="both",
+        alpha=0.5,
+        alpha_candidates=(0.25, 0.5),
+        max_singleton_layers=4,
+        two_stage_refine_top_layers=2,
+        include_all_fitted=False,
+        include_fc1_fitted=True,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+        min_relative_improvement=0.01,
+    )
+    fc1_names = [gate_up_proj_name(i) for i in (0, 1, 2)]
+    down_names = [down_proj_name(i) for i in (0, 1, 2)]
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+
+    def fake_fit(*args, power_of_two=False, alpha=None, **kwargs):
+        base_scale = 4.0 if power_of_two else 3.25
+        val = base_scale if alpha == 0.5 else (base_scale - 1.5)
+        factors = {}
+        ev = []
+        for n in down_names:
+            w_in = learner.recipe_state.targets[n][1]
+            vec = torch.ones(w_in, dtype=torch.float32)
+            vec[0] = val
+            factors[n] = vec
+            # Artificially huge down_proj outlier scores that previously monopolized 100% of Top-M slots!
+            ev.append({"target": n, "status": "fitted", "outlier_score": 500.0, "action": "refresh"})
+        for idx, n in enumerate(fc1_names):
+            w_in = learner.recipe_state.targets[n][1]
+            vec = torch.ones(w_in, dtype=torch.float32)
+            vec[0] = val + 0.25 * idx
+            factors[n] = vec
+            ev.append({"target": n, "status": "fitted", "outlier_score": 60.0 - idx, "action": "refresh"})
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit)
+    monkeypatch.setattr(
+        smoothquant_model,
+        "_live_outlier_scores",
+        lambda *_a, **_kw: {**{n: 500.0 for n in down_names}, **{n: 60.0 for n in fc1_names}},
+    )
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    cands = result.comparison["candidates"]
+    # First 4 candidates are Stage-1 coarse singletons: 2 reserved fc1 (@a0.25) + 2 down (@a0.5)!
+    stage1 = cands[:4]
+    stage1_fc1 = [c for c in stage1 if c["label"].startswith("only_L") and "_fc1:" in c["label"]]
+    stage1_down = [c for c in stage1 if c["label"].startswith("only_L") and "_down:" in c["label"]]
+    assert len(stage1_fc1) == 2 and len(stage1_down) == 2
+    assert all(c["factor_mode"] == "power_of_two" and c["alpha"] == 0.25 for c in stage1_fc1)
+    assert all(c["factor_mode"] == "power_of_two" and c["alpha"] == 0.5 for c in stage1_down)
+
+    # Multi-layer all_fc1 candidates exist across all 4 specs and contain strictly gate_up_proj targets.
+    fc1_subsets = [c for c in cands if c["kind"] == "projection_subset"]
+    assert len(fc1_subsets) == 4
+    for sub_c in fc1_subsets:
+        assert sub_c["label"].startswith("all_fc1:")
+        assert set(sub_c["targets"]) == set(fc1_names)
+
+    # Verify observability report loader accepts the new metadata and projection_subset kind cleanly.
+    run_dir = tmp_path / "run_fc1_report"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(json.dumps({"status": "completed"}))
+    (run_dir / "calibration.jsonl").write_text(
+        json.dumps(
+            {
+                "event": "evaluated",
+                "evaluation_id": "eval_fc1_1",
+                "step": 1,
+                "policy": {"weight_version": 1, "recipe_id": learner.recipe_state.spec.identity},
+                "optimizer_steps": 1,
+                "evaluation_seconds": 1.2,
+                "evidence": result.evidence,
+                "comparison": result.comparison,
+            }
+        )
+        + "\n"
+    )
+    report = load_report(run_dir)
+    assert not report["warnings"], f"Unexpected viewer warnings: {report['warnings']}"

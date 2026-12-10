@@ -7,7 +7,12 @@ from dataclasses import replace
 
 import torch
 
-from qorerl.recipes.calibration import CandidatePreparation, NonfiniteLogits, activation_windows
+from qorerl.recipes.calibration import (
+    CandidatePreparation,
+    NonfiniteLogits,
+    activation_windows,
+    channel_activation_stat,
+)
 from qorerl.recipes.smoothquant import (
     _fit_smoothing_factor,
     apply_smoothquant_candidate,
@@ -61,7 +66,7 @@ def _live_outlier_scores(live_samples, config, *, fit_indices=None):
         fit = rows[fit_indices] if fit_indices is not None else rows[: len(rows) // 2]
         if not len(fit) or not torch.isfinite(fit).all().item():
             continue
-        maxima = fit.abs().amax(0).double()
+        maxima = channel_activation_stat(fit, getattr(config, "activation_quantile", None))
         peak = maxima.max().item()
         if peak > 0:
             score = peak / maxima.mean().item()
@@ -101,8 +106,25 @@ def _select_singleton_targets(
             if math.isfinite(live_val):
                 outlier_val = min(outlier_val, float(live_val))
         scored.append((outlier_val * drift, _layer_index(name), name))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    if max_singleton_layers is not None:
+    scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+    if max_singleton_layers is not None and len(scored) > max_singleton_layers:
+        fc1_items = [it for it in scored if it[2].endswith(".mlp.gate_up_proj.weight")]
+        down_items = [it for it in scored if it[2].endswith(".mlp.down_proj.weight")]
+        if fc1_items and down_items and max_singleton_layers >= 2:
+            floor = max_singleton_layers // 2
+            picked = []
+            picked_names = set()
+            for bucket in (fc1_items[:floor], down_items[:floor], scored):
+                for it in bucket:
+                    if len(picked) >= max_singleton_layers:
+                        break
+                    if it[2] not in picked_names:
+                        picked.append(it)
+                        picked_names.add(it[2])
+            scored = picked
+        else:
+            scored = scored[:max_singleton_layers]
+    elif max_singleton_layers is not None:
         scored = scored[:max_singleton_layers]
     chosen = {name for _, _, name in scored}
     return [name for name in ordered if name in chosen]
@@ -157,7 +179,13 @@ def _fit_joint_factors(
             raise ValueError(f"Expected matching finite canonical BF16 weights for {name}")
         current_factor = current_factors.get(name, torch.ones(weight.shape[1], dtype=torch.float32))
         factor = _fit_smoothing_factor(
-            maxima, weight, current_factor, fit_alpha, power_of_two=power_of_two
+            maxima,
+            weight,
+            current_factor,
+            fit_alpha,
+            power_of_two=power_of_two,
+            sparse_channel_ratio=getattr(config, "sparse_channel_ratio", None),
+            quant_block_size=getattr(config, "quant_block_size", 16),
         )
         if not torch.isfinite(factor).all().item() or not (factor > 0).all().item():
             event.update(status="invalid_candidate", reason="smoothing_factor_outside_positive_fp32_range")
@@ -299,6 +327,7 @@ def _evaluate_local_shadow(
         first_refresh_optimizer_steps=None,
         frozen_probe_max_rows=0,
         include_all_fitted=True,
+        include_fc1_fitted=False,
         min_select_group_improve_fraction=0.0,
         min_factor_log2_drift=0.0,
         two_stage_refine_top_layers=None,
@@ -503,6 +532,13 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
         comparison["alpha_candidates"] = list(config.alpha_candidates)
     if not config.include_all_fitted:
         comparison["include_all_fitted"] = False
+    if config.include_fc1_fitted:
+        comparison["include_fc1_fitted"] = True
+    if config.activation_quantile is not None:
+        comparison["activation_quantile"] = float(config.activation_quantile)
+    if config.sparse_channel_ratio is not None:
+        comparison["sparse_channel_ratio"] = float(config.sparse_channel_ratio)
+        comparison["quant_block_size"] = int(config.quant_block_size)
     if config.min_select_group_improve_fraction > 0:
         comparison["min_select_group_improve_fraction"] = float(config.min_select_group_improve_fraction)
     if config.min_factor_log2_drift > 0:
@@ -641,6 +677,7 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
             config.max_singleton_layers is not None or config.min_factor_log2_drift > 0
         )
         need_live_inputs = config.compare_local or need_live_rank
+        live_outliers = None
         can_split_capture = (
             need_live_rank
             and hasattr(replay, "run_selective")
@@ -677,6 +714,12 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     min_all = _min_layer_index(ordered_names)
                     if min_all is not None:
                         needed_prefix_layers.add(min_all)
+                if config.include_fc1_fitted:
+                    min_fc1 = _min_layer_index(
+                        [n for n in ordered_names if n.endswith(".mlp.gate_up_proj.weight")]
+                    )
+                    if min_fc1 is not None:
+                        needed_prefix_layers.add(min_fc1)
             _, cur_select, current = _run_replay(
                 replay,
                 collect_inputs=False,
@@ -961,35 +1004,96 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
         two_stage = config.two_stage_refine_top_layers is not None and len(fit_specs) > 1
         if two_stage:
             primary_mode = "power_of_two" if "power_of_two" in modes else modes[0]
-            primary_alpha = config.alpha if config.alpha in alphas else alphas[0]
-            primary_spec = (primary_mode, primary_alpha)
+            down_primary_alpha = config.alpha if config.alpha in alphas else alphas[0]
+            fc1_primary_alpha = min(alphas) if (uses_full_mlp and multi_alpha) else down_primary_alpha
+            primary_spec = (primary_mode, down_primary_alpha)
+            fc1_primary_spec = (primary_mode, fc1_primary_alpha)
             ordered_specs = [primary_spec] + [spec for spec in fit_specs if spec != primary_spec]
         else:
             primary_spec = None
+            fc1_primary_spec = None
             ordered_specs = list(fit_specs)
 
+        stage1_targets_by_spec = {}
+        stage1_improving_by_spec = {}
         refine_targets = None
+        if two_stage:
+            combined_factors = {}
+            combined_ev_by_target = {}
+            for spec_key, is_fc1_spec in ((fc1_primary_spec, True), (primary_spec, False)):
+                s_factors, s_ev = mode_fits.get(spec_key, ({}, []))
+                if any(r["status"] == "invalid_candidate" for r in s_ev):
+                    continue
+                for n, f in s_factors.items():
+                    if n.endswith(".mlp.gate_up_proj.weight") == is_fc1_spec:
+                        combined_factors[n] = f
+                for r in s_ev:
+                    if r["target"].endswith(".mlp.gate_up_proj.weight") == is_fc1_spec:
+                        combined_ev_by_target[r["target"]] = r
+            if combined_factors:
+                combined_ordered = sorted(combined_factors, key=lambda n: (_layer_index(n), n))
+                stage1_pool = _select_singleton_targets(
+                    combined_ordered,
+                    combined_factors,
+                    list(combined_ev_by_target.values()),
+                    state.smoothing_factors,
+                    config.max_singleton_layers,
+                    live_outliers=live_outliers if need_live_rank else None,
+                    min_factor_log2_drift=config.min_factor_log2_drift,
+                )
+                stage1_scored = []
+                for name in stage1_pool:
+                    t_spec = fc1_primary_spec if name.endswith(".mlp.gate_up_proj.weight") else primary_spec
+                    t_mode, t_alpha = t_spec
+                    stage1_targets_by_spec.setdefault(t_spec, []).append(name)
+                    rec = _score_candidate(
+                        _candidate_label(
+                            _singleton_base_label(name, uses_full_mlp),
+                            t_mode,
+                            config.factor_mode,
+                            alpha=t_alpha,
+                            multi_alpha=multi_alpha,
+                        ),
+                        "single_layer",
+                        t_mode,
+                        t_alpha,
+                        {name: mode_fits[t_spec][0][name]},
+                    )
+                    if rec["status"] == "evaluated":
+                        stage1_scored.append((rec[select_key], _layer_index(name), name))
+                        if rec[select_key] < select_baseline:
+                            stage1_improving_by_spec.setdefault(t_spec, []).append(name)
+                if stage1_scored:
+                    stage1_scored.sort(key=lambda item: (item[0], item[1], item[2]))
+                    refine_targets = [
+                        name for _, _, name in stage1_scored[: config.two_stage_refine_top_layers]
+                    ]
+
         for mode, alpha_val in ordered_specs:
-            mode_factors, mode_ev = mode_fits[(mode, alpha_val)]
+            spec_key = (mode, alpha_val)
+            mode_factors, mode_ev = mode_fits[spec_key]
             if any(r["status"] == "invalid_candidate" for r in mode_ev) or not mode_factors:
                 continue
             ordered = sorted(mode_factors, key=lambda n: (_layer_index(n), n))
-            if two_stage and (mode, alpha_val) != primary_spec:
-                if refine_targets:
-                    allowed = set(mode_singletons[(mode, alpha_val)])
+            if two_stage:
+                already = set(stage1_targets_by_spec.get(spec_key, ()))
+                improving = list(stage1_improving_by_spec.get(spec_key, ()))
+                allowed = set(mode_singletons[spec_key])
+                if refine_targets is not None:
                     singleton_targets = [
                         name
                         for name in refine_targets
-                        if name in mode_factors and (not allowed or name in allowed)
+                        if name not in already and name in mode_factors and (not allowed or name in allowed)
                     ]
                 else:
-                    singleton_targets = mode_singletons[(mode, alpha_val)][
-                        : config.two_stage_refine_top_layers
+                    singleton_targets = [
+                        name
+                        for name in mode_singletons[spec_key][: config.two_stage_refine_top_layers]
+                        if name not in already
                     ]
             else:
-                singleton_targets = mode_singletons[(mode, alpha_val)]
-            improving = []
-            stage1_scored = []
+                singleton_targets = mode_singletons[spec_key]
+                improving = []
             for name in singleton_targets:
                 rec = _score_candidate(
                     _candidate_label(
@@ -1004,15 +1108,9 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     alpha_val,
                     {name: mode_factors[name]},
                 )
-                if rec["status"] == "evaluated":
-                    stage1_scored.append((rec[select_key], _layer_index(name), name))
-                    if rec[select_key] < select_baseline:
-                        improving.append(name)
-            if two_stage and (mode, alpha_val) == primary_spec and stage1_scored:
-                stage1_scored.sort(key=lambda item: (item[0], item[1]))
-                refine_targets = [
-                    name for _, _, name in stage1_scored[: config.two_stage_refine_top_layers]
-                ]
+                if rec["status"] == "evaluated" and rec[select_key] < select_baseline:
+                    improving.append(name)
+            improving = sorted(set(improving), key=lambda n: (_layer_index(n), n))
             if 2 <= len(improving) < len(ordered) or (
                 not config.include_all_fitted and len(improving) >= 2
             ):
@@ -1029,6 +1127,26 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     alpha_val,
                     {name: mode_factors[name] for name in improving},
                 )
+            if config.include_fc1_fitted and uses_full_mlp:
+                fc1_factors = {
+                    name: mode_factors[name]
+                    for name in ordered
+                    if name.endswith(".mlp.gate_up_proj.weight")
+                }
+                if len(fc1_factors) >= 2:
+                    _score_candidate(
+                        _candidate_label(
+                            "all_fc1",
+                            mode,
+                            config.factor_mode,
+                            alpha=alpha_val,
+                            multi_alpha=multi_alpha,
+                        ),
+                        "projection_subset",
+                        mode,
+                        alpha_val,
+                        fc1_factors,
+                    )
             if config.include_all_fitted and len(ordered) > 1:
                 _score_candidate(
                     _candidate_label(

@@ -164,6 +164,15 @@ def prepare(args):
     initial_sq_layers = None if full_mlp else list(INITIAL_SQ_LAYERS)
     max_rows_per_group = args.max_rows_per_group if args.max_rows_per_group > 0 else None
     max_seq_len = args.max_seq_len if args.max_seq_len > 0 else None
+    raw_act_q = getattr(args, "activation_quantile", 0.95)
+    activation_quantile = float(raw_act_q) if raw_act_q is not None and 0.0 < float(raw_act_q) < 1.0 else None
+    raw_sparse_r = getattr(args, "sparse_channel_ratio", 4.0)
+    sparse_channel_ratio = (
+        float(raw_sparse_r) if raw_sparse_r is not None and float(raw_sparse_r) >= 1.0 else None
+    )
+    quant_block_size = int(getattr(args, "quant_block_size", 16))
+    raw_fc1_fit = getattr(args, "allow_fc1_fitted", None)
+    include_fc1_fitted = bool(full_mlp if raw_fc1_fit is None else raw_fc1_fit)
 
     configs = {}
     for arm in ARMS:
@@ -211,6 +220,7 @@ def prepare(args):
                 "alpha": alpha_candidates[-1],
                 "alpha_candidates": alpha_candidates,
                 "include_all_fitted": args.allow_all_fitted,
+                "include_fc1_fitted": include_fc1_fitted,
                 "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
                 "min_factor_log2_drift": args.min_factor_log2_drift,
                 "two_stage_refine_top_layers": (
@@ -224,6 +234,9 @@ def prepare(args):
                 "drift_trigger_metric_ratio": (
                     args.drift_trigger_metric_ratio if args.drift_trigger_metric_ratio > 0 else None
                 ),
+                "activation_quantile": activation_quantile,
+                "sparse_channel_ratio": sparse_channel_ratio,
+                "quant_block_size": quant_block_size,
                 "compare_local": args.compare_local,
                 "max_singleton_layers": args.max_singleton_layers,
                 "evaluate_all_heldout": False,
@@ -714,6 +727,14 @@ def main():
     prep.add_argument("--scope", choices=("mlp_full_36", "mlp_down_12"), default="mlp_full_36")
     prep.add_argument("--alpha-candidates", default="0.25,0.5")
     prep.add_argument("--allow-all-fitted", action="store_true")
+    prep.add_argument(
+        "--allow-fc1-fitted",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+    )
+    prep.add_argument("--activation-quantile", type=float, default=0.95)
+    prep.add_argument("--sparse-channel-ratio", type=float, default=4.0)
+    prep.add_argument("--quant-block-size", type=int, default=16)
     prep.add_argument("--min-select-group-improve-fraction", type=float, default=0.6)
     prep.add_argument("--min-factor-log2-drift", type=float, default=0.25)
     prep.add_argument("--two-stage-refine-top-layers", type=int, default=2)
