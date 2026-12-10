@@ -64,6 +64,10 @@ def make_task(cfg):
         from qorerl.training.gsm8k import GSM8KTask
 
         return GSM8KTask(cfg)
+    if cfg.task_id == "math":
+        from qorerl.training.math_task import MathTask
+
+        return MathTask(cfg)
     return ArithmeticTask(cfg)
 
 
@@ -76,6 +80,14 @@ def make_eval_suite(cfg, task):
             cfg.eval_options["data_path"],
             cfg.eval_options["sha256"],
             max_new_tokens=limit,
+        )
+        return prompts, limit
+    if not cfg.is_cpu_test and cfg.task_id == "math":
+        prompts = task.eval_prompts(
+            cfg.eval_options["data_path"],
+            cfg.eval_options["sha256"],
+            max_new_tokens=limit,
+            enable_thinking=cfg.eval_options.get("enable_thinking"),
         )
         return prompts, limit
     count = cfg.eval_options.get("count", 16)

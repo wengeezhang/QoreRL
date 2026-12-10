@@ -367,3 +367,49 @@ def test_periodic_heldout_eval_records_step0_and_scheduled_accuracy(tmp_path, cl
     rows = [json.loads(line) for line in (out / "eval.jsonl").read_text().splitlines()]
     assert [r["step"] for r in rows] == [0, 1, 2]
     assert all(r["total"] == 6 and 0.0 <= r["accuracy"] <= 1.0 for r in rows)
+
+
+def test_collocate_offload_matches_resident_calibration_workflow(tmp_path, cluster):
+    cfg = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        recipe_id="smoothquant-mlp-down-v1",
+        recipe_options={"layers": [0, 1], "smoothquant_layers": [1], "allow_layer_expansion": True},
+        recipe_calibration={
+            "refresh_every_optimizer_steps": 1,
+            "approval": "auto",
+            "evaluation_scope": "model_logits",
+            "sampling_strategy": "balanced",
+            "candidate_strategy": "selective",
+            "evaluate_all_heldout": False,
+            "max_rows": 32,
+            "min_relative_improvement": 0.01,
+        },
+        model="cpu-copy",
+        steps=2,
+        prompts_per_step=4,
+        group_size=4,
+        max_new_tokens=2,
+        max_model_len=16,
+        micro_batch_size=2,
+        worker_placement="collocate",
+        collocate_offload=True,
+        learning_rate=0.003,
+        checkpoint_every=2,
+        rpc_timeout=120,
+    )
+    offload_res = run_sync_grpo(cfg, tmp_path / "offload_cal")
+    resident_res = run_sync_grpo(replace(cfg, collocate_offload=False), tmp_path / "resident_cal")
+    assert offload_res["status"] == resident_res["status"] == "completed"
+    assert offload_res["policy_version"] == resident_res["policy_version"]
+    assert [
+        json.loads(ln)["trajectories"]
+        for ln in (tmp_path / "offload_cal/trajectories.jsonl").read_text().splitlines()
+    ] == [
+        json.loads(ln)["trajectories"]
+        for ln in (tmp_path / "resident_cal/trajectories.jsonl").read_text().splitlines()
+    ]
+    a = torch.load(Path(offload_res["checkpoint"]) / "learner.pt", weights_only=True)
+    b = torch.load(Path(resident_res["checkpoint"]) / "learner.pt", weights_only=True)
+    for field in ("model", "master_parameters", "optimizer", "optimizer_steps"):
+        torch.testing.assert_close(a[field], b[field], rtol=0, atol=0)

@@ -57,6 +57,15 @@ class MegatronLearner(SingleRankGRPOLearner):
             timeout=timedelta(seconds=cfg.rpc_timeout),
         )
         self.bridge = _load_bridge_from_snapshot(cfg.model, cfg.model_revision)
+        recompute_overrides = {}
+        if cfg.recompute_granularity == "full":
+            recompute_overrides = {
+                "recompute_granularity": "full",
+                "recompute_method": "uniform",
+                "recompute_num_layers": 1,
+            }
+        elif cfg.recompute_granularity == "selective":
+            recompute_overrides = {"recompute_granularity": "selective"}
         provider = self.bridge.to_megatron_provider(load_weights=False)
         provider.apply_overrides_and_finalize(
             dtype=torch.bfloat16,
@@ -71,11 +80,31 @@ class MegatronLearner(SingleRankGRPOLearner):
                 "attention_dropout": 0.0,
                 "hidden_dropout": 0.0,
                 "perform_initialization": True,
+                **recompute_overrides,
             },
         )
         self.modules = provider.provide_distributed_model(wrap_with_ddp=False)
         if len(self.modules) != 1:
             raise ValueError("This adapter implements one Megatron rank, not pipeline parallel training")
+        raw_model = self.modules[0].module if hasattr(self.modules[0], "module") else self.modules[0]
+        if cfg.recompute_granularity is not None:
+            actual_recompute = getattr(raw_model.config, "recompute_granularity", None)
+            if actual_recompute != cfg.recompute_granularity:
+                raise RuntimeError(
+                    f"Megatron provider did not apply recompute_granularity={cfg.recompute_granularity!r} "
+                    f"(got {actual_recompute!r})"
+                )
+            try:
+                from megatron.core.tensor_parallel.random import (
+                    get_cuda_rng_tracker,
+                    model_parallel_cuda_manual_seed,
+                )
+
+                tracker = get_cuda_rng_tracker()
+                if hasattr(tracker, "is_initialized") and not tracker.is_initialized():
+                    model_parallel_cuda_manual_seed(cfg.seed)
+            except ImportError:
+                pass
         self.bridge.load_hf_weights(self.modules)
         self._conversion_tasks = (
             self.bridge.get_conversion_tasks(self.modules)
@@ -118,6 +147,7 @@ class MegatronLearner(SingleRankGRPOLearner):
         return {down_proj_name(i): layer.mlp.linear_fc2 for i, layer in enumerate(layers)}
 
     def export_weights(self):
+        self._require_awake()
         # Any prior publication barrier has already completed before a new export begins.
         _cleanup_all_mmap_paths()
         if self.recipe_installation is not None:
@@ -161,6 +191,8 @@ class MegatronLearner(SingleRankGRPOLearner):
                 }
         else:
             report = {"identity": self.cfg.policy_recipe_id, "precision": "bf16", "validation": "pending"}
+        report["recompute_granularity"] = self.cfg.recompute_granularity
+        report["loss_chunk_tokens"] = self.cfg.loss_chunk_tokens
         report["environment"] = environment_report()
         return report
 

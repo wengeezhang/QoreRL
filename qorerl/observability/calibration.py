@@ -151,6 +151,16 @@ def _coverage(value):
     ):
         raise ValueError("invalid coverage sampling_strategy or split_granularity")
     result = {"sampling_strategy": strategy, "split_granularity": granularity}
+    pos_sampling = value.get("position_sampling")
+    if pos_sampling is not None:
+        if pos_sampling not in ("contiguous", "strided"):
+            raise ValueError("invalid coverage position_sampling")
+        result["position_sampling"] = pos_sampling
+    pos_span = value.get("position_span_max")
+    if pos_span is not None:
+        if not _number(pos_span, integer=True):
+            raise ValueError("invalid coverage position_span_max")
+        result["position_span_max"] = pos_span
     for key in (
         "prompt_groups",
         "fit_prompt_rows",

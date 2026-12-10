@@ -46,6 +46,12 @@ class RayLearnerWorker:
     def export_weights(self):
         return self.engine.export_weights()
 
+    def sleep(self):
+        return self.engine.sleep()
+
+    def wake_up(self):
+        return self.engine.wake_up()
+
     def checkpoint(self):
         return self.engine.checkpoint()
 
@@ -86,6 +92,12 @@ class RayRolloutWorker:
 
     def install_weights(self, snapshot):
         return self.engine.install_weights(snapshot)
+
+    def acknowledge_unchanged_policy(self, previous, target):
+        return self.engine.acknowledge_unchanged_policy(previous, target)
+
+    def sleep(self, level=2):
+        return self.engine.sleep(level=level)
 
     def generate(self, prompts, policy_version, seed):
         return self.engine.generate(prompts, policy_version, seed)

@@ -12,19 +12,40 @@ from copy import deepcopy
 
 import torch
 
-from qorerl.engines.single_rank_learner import _CalibrationInputs, calibration_sequences
+from qorerl.engines.single_rank_learner import (
+    _CalibrationInputs,
+    calibration_entries,
+)
 from qorerl.recipes.calibration import NonfiniteLogits
 
+_REPLAY_MAX_BATCH_TOKENS = 4096
 
-def build_frozen_probe_plan(trajectories, max_rows, *, strategy="balanced"):
+
+def build_frozen_probe_plan(
+    trajectories,
+    max_rows,
+    *,
+    strategy="balanced",
+    position_sampling="contiguous",
+    max_rows_per_group=None,
+    max_seq_len=None,
+):
     """Freeze a bounded, deterministic (tokens, positions) evaluation plan for cross-window drift tracking."""
-    entries = list(calibration_sequences(trajectories, max_rows, strategy=strategy))
+    entries = list(
+        calibration_entries(
+            trajectories,
+            max_rows,
+            strategy=strategy,
+            position_sampling=position_sampling,
+            max_rows_per_group=max_rows_per_group,
+            max_seq_len=max_seq_len,
+        )
+    )
     plan = []
     total_rows = 0
-    for seq_idx, (tokens, shared, _, _) in enumerate(entries):
-        positions = list(range(shared, len(tokens)))
+    for seq_idx, (tokens, _, positions, _, _) in enumerate(entries):
         if positions:
-            plan.append((seq_idx, list(tokens), positions))
+            plan.append((seq_idx, list(tokens), list(positions)))
             total_rows += len(positions)
     if not plan:
         return None
@@ -106,15 +127,28 @@ class CalibrationReplay:
         if use_select is None:
             use_select = getattr(cal_cfg, "candidate_strategy", "all") == "selective"
         self.sampling_strategy = sampling_strategy
+        self.position_sampling = getattr(cal_cfg, "position_sampling", "contiguous")
         self.use_select = bool(use_select)
         self.cache_prefix_activations = bool(getattr(cal_cfg, "cache_prefix_activations", True))
-        entries = list(calibration_sequences(trajectories, max_rows, strategy=sampling_strategy))
-        self.sequences = [(tokens, shared) for tokens, shared, _, _ in entries]
+        max_rows_per_group = getattr(cal_cfg, "max_rows_per_group", None)
+        max_seq_len = getattr(cal_cfg, "max_seq_len", None)
+        entries = list(
+            calibration_entries(
+                trajectories,
+                max_rows,
+                strategy=sampling_strategy,
+                position_sampling=self.position_sampling,
+                max_rows_per_group=max_rows_per_group,
+                max_seq_len=max_seq_len,
+            )
+        )
+        self.sequences = [(tokens, shared) for tokens, shared, _, _, _ in entries]
+        self._sequence_positions = [positions for _, _, positions, _, _ in entries]
         self._initial_sequences = list(self.sequences)
         row_meta = [
             (group_id, pos >= prompt_len)
-            for tokens, shared, group_id, prompt_len in entries
-            for pos in range(shared, len(tokens))
+            for _, _, positions, group_id, prompt_len in entries
+            for pos in positions
         ]
         self.total_rows = len(row_meta)
         self.fit_indices, self.select_indices, self.heldout_indices, granularity = _assign_splits(
@@ -133,6 +167,11 @@ class CalibrationReplay:
 
         self.coverage = {
             "sampling_strategy": sampling_strategy,
+            "position_sampling": self.position_sampling,
+            "position_span_max": max(
+                (positions[-1] - positions[0] + 1 for positions in self._sequence_positions if positions),
+                default=0,
+            ),
             "split_granularity": granularity,
             "prompt_groups": len({g for g, _ in row_meta}),
             "fit_prompt_rows": _count(self.fit_indices, False),
@@ -149,12 +188,13 @@ class CalibrationReplay:
         heldout_set = set(self.heldout_indices)
         select_plan, heldout_plan = [], []
         offset = 0
-        for seq_idx, (tokens, shared) in enumerate(self.sequences):
-            new_rows = len(tokens) - shared
-            sel_pos = [shared + k for k in range(new_rows) if (offset + k) in select_set]
+        for seq_idx, positions in enumerate(self._sequence_positions):
+            tokens, _ = self.sequences[seq_idx]
+            new_rows = len(positions)
+            sel_pos = [positions[k] for k in range(new_rows) if (offset + k) in select_set]
             if sel_pos:
                 select_plan.append((seq_idx, tokens, sel_pos))
-            hold_pos = [shared + k for k in range(new_rows) if (offset + k) in heldout_set]
+            hold_pos = [positions[k] for k in range(new_rows) if (offset + k) in heldout_set]
             if hold_pos:
                 heldout_plan.append((seq_idx, tokens, hold_pos))
             offset += new_rows
@@ -203,13 +243,24 @@ class CalibrationReplay:
                 module.training = training
 
     @contextmanager
-    def _prefix_cache_scope(self, split_name, *, record_layers=(), start_layer=None):
+    def _prefix_cache_scope(
+        self,
+        split_name,
+        *,
+        chunk_idx=0,
+        num_chunks=1,
+        record_layers=(),
+        start_layer=None,
+    ):
         if not self.cache_prefix_activations:
             yield
             return
         model = self.learner.model
         raw = model.module if hasattr(model, "module") and hasattr(model.module, "decoder") else model
-        store = self._prefix_caches[split_name]
+        root_store = self._prefix_caches[split_name]
+        if record_layers and chunk_idx == 0:
+            root_store.clear()
+        store = root_store if num_chunks == 1 else root_store.setdefault(chunk_idx, {})
         with ExitStack() as cleanup:
             if hasattr(raw, "_prefix_cache"):
                 cleanup.callback(setattr, raw, "_prefix_cache", getattr(raw, "_prefix_cache", None))
@@ -232,8 +283,8 @@ class CalibrationReplay:
                     for target_idx in sorted({idx for idx in record_layers if 0 < idx <= len(layers)}):
                         prev_layer = layers[target_idx - 1]
 
-                        def _save_hook(_mod, _args, output, key=target_idx):
-                            store[key] = _clone_cached(output)
+                        def _save_hook(_mod, _args, output, key=target_idx, target_store=store):
+                            target_store[key] = _clone_cached(output)
 
                         cleanup.callback(prev_layer.register_forward_hook(_save_hook).remove)
                 elif start_layer is not None and 0 < start_layer <= len(layers) and start_layer in store:
@@ -276,25 +327,37 @@ class CalibrationReplay:
         if not plan:
             return torch.empty(0, 0)
         pad_id = getattr(self.learner, "pad_id", 0)
-        max_len = max(len(tokens) for _, tokens, _ in plan)
-        if len(plan) == 1:
-            batch_ids = torch.tensor([plan[0][1]], dtype=torch.long, device=self.learner.device)
-        else:
-            batch_ids = torch.full(
-                (len(plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
-            )
-            for row_idx, (_, tokens, _) in enumerate(plan):
-                batch_ids[row_idx, : len(tokens)] = torch.tensor(
-                    tokens, dtype=torch.long, device=self.learner.device
+        max_global_len = max(len(tokens) for _, tokens, _ in plan)
+        chunk_seqs = max(1, _REPLAY_MAX_BATCH_TOKENS // max(1, max_global_len))
+        chunks = [plan[start : start + chunk_seqs] for start in range(0, len(plan), chunk_seqs)]
+        num_chunks = len(chunks)
+        parts = []
+        for chunk_idx, sub_plan in enumerate(chunks):
+            max_len = max(len(tokens) for _, tokens, _ in sub_plan)
+            if len(sub_plan) == 1:
+                batch_ids = torch.tensor(
+                    [sub_plan[0][1]], dtype=torch.long, device=self.learner.device
                 )
-        with self._prefix_cache_scope(split_name, record_layers=record_layers, start_layer=start_layer):
-            logits = self.learner.logits(batch_ids)
-        self._validate_logits(logits, len(plan), max_len)
-        parts = [
-            logits[row_idx, positions].detach().float().cpu().clone()
-            for row_idx, (_, _, positions) in enumerate(plan)
-        ]
-        del logits
+            else:
+                batch_ids = torch.full(
+                    (len(sub_plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
+                )
+                for row_idx, (_, tokens, _) in enumerate(sub_plan):
+                    batch_ids[row_idx, : len(tokens)] = torch.tensor(
+                        tokens, dtype=torch.long, device=self.learner.device
+                    )
+            with self._prefix_cache_scope(
+                split_name,
+                chunk_idx=chunk_idx,
+                num_chunks=num_chunks,
+                record_layers=record_layers,
+                start_layer=start_layer,
+            ):
+                logits = self.learner.logits(batch_ids)
+            self._validate_logits(logits, len(sub_plan), max_len)
+            for row_idx, (_, _, positions) in enumerate(sub_plan):
+                parts.append(logits[row_idx, positions].detach().float().cpu().clone())
+            del logits
         return torch.cat(parts) if parts else torch.empty(0, 0)
 
     def run_selective(
@@ -343,7 +406,8 @@ class CalibrationReplay:
         with self._execution(reference=reference, state=state, capture=capture):
             if capture is not None:
                 for seq_idx, (tokens, shared) in enumerate(self.sequences):
-                    capture.begin_sequence(len(tokens), shared)
+                    positions = self._sequence_positions[seq_idx]
+                    capture.begin_sequence(len(tokens), shared, positions=positions)
                     logits = self.learner.logits(torch.tensor([tokens], device=self.learner.device))
                     self._validate_logits(logits, 1, len(tokens))
                     if capture.seen != capture.rows.keys():
@@ -396,30 +460,35 @@ class CalibrationReplay:
         )
 
     def run_frozen_probe(self, *, reference=False, state=None):
-        """Evaluate logits on the locked frozen-input probe without touching prefix caches."""
+        """Evaluate logits on the locked frozen-input probe with bounded batch-token chunks."""
         if not self.frozen_probe or not self.frozen_probe.get("plan"):
             return torch.empty(0, 0)
         plan = self.frozen_probe["plan"]
         pad_id = getattr(self.learner, "pad_id", 0)
-        max_len = max(len(tokens) for _, tokens, _ in plan)
+        max_global_len = max(len(tokens) for _, tokens, _ in plan)
+        chunk_seqs = max(1, _REPLAY_MAX_BATCH_TOKENS // max(1, max_global_len))
+        parts = []
         with self._execution(reference=reference, state=state, capture=None):
-            if len(plan) == 1:
-                batch_ids = torch.tensor([plan[0][1]], dtype=torch.long, device=self.learner.device)
-            else:
-                batch_ids = torch.full(
-                    (len(plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
-                )
-                for row_idx, (_, tokens, _) in enumerate(plan):
-                    batch_ids[row_idx, : len(tokens)] = torch.tensor(
-                        tokens, dtype=torch.long, device=self.learner.device
+            for start in range(0, len(plan), chunk_seqs):
+                sub_plan = plan[start : start + chunk_seqs]
+                max_len = max(len(tokens) for _, tokens, _ in sub_plan)
+                if len(sub_plan) == 1:
+                    batch_ids = torch.tensor(
+                        [sub_plan[0][1]], dtype=torch.long, device=self.learner.device
                     )
-            logits = self.learner.logits(batch_ids)
-        self._validate_logits(logits, len(plan), max_len)
-        parts = [
-            logits[row_idx, positions].detach().float().cpu().clone()
-            for row_idx, (_, _, positions) in enumerate(plan)
-        ]
-        del logits
+                else:
+                    batch_ids = torch.full(
+                        (len(sub_plan), max_len), pad_id, dtype=torch.long, device=self.learner.device
+                    )
+                    for row_idx, (_, tokens, _) in enumerate(sub_plan):
+                        batch_ids[row_idx, : len(tokens)] = torch.tensor(
+                            tokens, dtype=torch.long, device=self.learner.device
+                        )
+                logits = self.learner.logits(batch_ids)
+                self._validate_logits(logits, len(sub_plan), max_len)
+                for row_idx, (_, _, positions) in enumerate(sub_plan):
+                    parts.append(logits[row_idx, positions].detach().float().cpu().clone())
+                del logits
         return torch.cat(parts) if parts else torch.empty(0, 0)
 
     def run(self, *, reference=False, state=None, collect_inputs=False):

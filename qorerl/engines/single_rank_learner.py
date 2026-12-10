@@ -4,8 +4,9 @@ Native distributed learners should implement LearnerEngine using their backend's
 optimizer and schedules, rather than inherit this single-rank implementation.
 """
 
+import gc
 import io
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 
 import torch
@@ -37,12 +38,45 @@ def _calibration_prefixes(trajectories, max_rows):
         yield tokens, shared
 
 
-def _group_response_branches(items):
+def _is_completed_trajectory(trajectory) -> bool:
+    if getattr(trajectory, "finish_reason", None) == "stop":
+        return True
+    text = getattr(trajectory, "text", None)
+    return isinstance(text, str) and "</think>" in text
+
+
+def _select_positions(shared_start: int, available_len: int, take: int, *, mode: str = "contiguous"):
+    """Select `take` strictly increasing token indices from [shared_start, shared_start + available_len)."""
+    if take <= 0 or available_len <= 0:
+        return ()
+    take = min(take, available_len)
+    if mode == "contiguous" or take == available_len:
+        return tuple(range(shared_start, shared_start + take))
+    if take == 1:
+        return (shared_start + available_len - 1,)
+    span = available_len - 1
+    denom = take - 1
+    return tuple(shared_start + (i * span) // denom for i in range(take))
+
+
+def _group_response_branches(items, *, prefer_completed=False):
     """Deduplicate response-input suffixes within one prompt group."""
-    first_index = next((i for i, (full, prompt_len) in enumerate(items) if len(full) > prompt_len), 0)
+    first_index = None
+    if prefer_completed:
+        first_index = next(
+            (
+                i
+                for i, (full, prompt_len, completed) in enumerate(items)
+                if len(full) > prompt_len and completed
+            ),
+            None,
+        )
+    if first_index is None:
+        first_index = next((i for i, item in enumerate(items) if len(item[0]) > item[1]), 0)
     ordered = [items[first_index], *(item for i, item in enumerate(items) if i != first_index)]
     trie, branches = {}, []
-    for full, prompt_len in ordered:
+    for item in ordered:
+        full, prompt_len = item[0], item[1]
         resp = full[prompt_len:]
         node, shared = trie, 0
         for token in resp:
@@ -55,36 +89,68 @@ def _group_response_branches(items):
             node[token] = {}
             node = node[token]
         branches.append((full, prompt_len, shared, new_rows))
-    return ordered[0], branches
+    return (ordered[0][0], ordered[0][1]), branches
 
 
-def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
-    """Yield (tokens, shared, group_id, prompt_len) under the configured sampling policy."""
+def calibration_entries(
+    trajectories,
+    max_rows,
+    *,
+    strategy="prefix",
+    position_sampling="contiguous",
+    max_rows_per_group=None,
+    max_seq_len=None,
+):
+    """Yield (tokens, shared, positions, group_id, prompt_len) under the configured sampling policy."""
     if strategy not in ("prefix", "balanced"):
         raise ValueError(f"Unsupported calibration sampling strategy: {strategy!r}")
+    if position_sampling not in ("contiguous", "strided"):
+        raise ValueError(f"Unsupported calibration position_sampling: {position_sampling!r}")
+    if max_rows_per_group is not None and (type(max_rows_per_group) is not int or max_rows_per_group < 1):
+        raise ValueError("max_rows_per_group must be a positive integer or None")
+    if max_seq_len is not None and (type(max_seq_len) is not int or max_seq_len < 2):
+        raise ValueError("max_seq_len must be an integer >= 2 or None")
     if max_rows <= 0:
         return
     if strategy == "prefix":
         trie = {}
+        group_used = {}
         remaining = max_rows
         for index, trajectory in enumerate(trajectories):
             tokens = tuple(trajectory.prompt_ids) + tuple(trajectory.response_ids[:-1])
-            prompt_len = len(trajectory.prompt_ids)
+            if max_seq_len is not None:
+                tokens = tokens[:max_seq_len]
+            if not tokens:
+                continue
+            prompt_len = min(len(trajectory.prompt_ids), len(tokens))
             group_id = getattr(trajectory, "group_id", index)
+            room = (
+                remaining
+                if max_rows_per_group is None
+                else min(remaining, max_rows_per_group - group_used.get(group_id, 0))
+            )
+            if room <= 0:
+                continue
             node, shared = trie, 0
             for token in tokens:
                 if token not in node:
                     break
                 node = node[token]
                 shared += 1
-            stop = min(len(tokens), shared + remaining)
-            if stop == shared:
+            available = len(tokens) - shared
+            if available <= 0:
                 continue
+            positions = _select_positions(shared, available, room, mode=position_sampling)
+            if not positions:
+                continue
+            stop = positions[-1] + 1
             for token in tokens[shared:stop]:
                 node[token] = {}
                 node = node[token]
-            yield tokens[:stop], shared, group_id, prompt_len
-            remaining -= stop - shared
+            taken = len(positions)
+            group_used[group_id] = group_used.get(group_id, 0) + taken
+            yield tokens[:stop], shared, positions, group_id, prompt_len
+            remaining -= taken
             if remaining == 0:
                 break
         return
@@ -92,19 +158,27 @@ def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
     groups = {}
     for index, trajectory in enumerate(trajectories):
         full = tuple(trajectory.prompt_ids) + tuple(trajectory.response_ids[:-1])
+        if max_seq_len is not None:
+            full = full[:max_seq_len]
         if not full:
             continue
+        prompt_len = min(len(trajectory.prompt_ids), len(full))
         group_id = getattr(trajectory, "group_id", index)
-        groups.setdefault(group_id, []).append((full, len(trajectory.prompt_ids)))
+        completed = _is_completed_trajectory(trajectory)
+        groups.setdefault(group_id, []).append((full, prompt_len, completed))
     if not groups:
         return
 
+    prefer_completed = position_sampling == "strided"
     prepared, capacities = {}, {}
     for group_id, items in groups.items():
-        first, branches = _group_response_branches(items)
+        first, branches = _group_response_branches(items, prefer_completed=prefer_completed)
         total_resp = sum(item[3] for item in branches)
         prepared[group_id] = (first, branches, total_resp)
-        capacities[group_id] = first[1] + total_resp
+        cap = first[1] + total_resp
+        if max_rows_per_group is not None:
+            cap = min(cap, max_rows_per_group)
+        capacities[group_id] = cap
 
     quotas = {group_id: 0 for group_id in groups}
     remaining = max_rows
@@ -130,11 +204,13 @@ def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
         full0, prompt_len = first
         need_prompt = min(prompt_len, max(0, quota - total_resp))
         shared0 = prompt_len - need_prompt
-        take0 = min(quota, len(full0) - shared0)
+        available0 = len(full0) - shared0
+        take0 = min(quota, available0)
         left = quota
         if take0 > 0:
-            yield full0[: shared0 + take0], shared0, group_id, prompt_len
-            left -= take0
+            pos0 = _select_positions(shared0, available0, take0, mode=position_sampling)
+            yield full0[: pos0[-1] + 1], shared0, pos0, group_id, prompt_len
+            left -= len(pos0)
         for full_k, prompt_k, shared_resp, new_resp in branches[1:]:
             if left <= 0:
                 break
@@ -142,8 +218,29 @@ def calibration_sequences(trajectories, max_rows, *, strategy="prefix"):
                 continue
             take_k = min(left, new_resp)
             shared_k = prompt_k + shared_resp
-            yield full_k[: shared_k + take_k], shared_k, group_id, prompt_k
-            left -= take_k
+            pos_k = _select_positions(shared_k, new_resp, take_k, mode=position_sampling)
+            yield full_k[: pos_k[-1] + 1], shared_k, pos_k, group_id, prompt_k
+            left -= len(pos_k)
+
+
+def calibration_sequences(
+    trajectories,
+    max_rows,
+    *,
+    strategy="prefix",
+    max_rows_per_group=None,
+    max_seq_len=None,
+):
+    """Yield contiguous (tokens, shared, group_id, prompt_len) tuples."""
+    for tokens, shared, _, group_id, prompt_len in calibration_entries(
+        trajectories,
+        max_rows,
+        strategy=strategy,
+        position_sampling="contiguous",
+        max_rows_per_group=max_rows_per_group,
+        max_seq_len=max_seq_len,
+    ):
+        yield tokens, shared, group_id, prompt_len
 
 
 class _CalibrationInputs:
@@ -151,8 +248,9 @@ class _CalibrationInputs:
         self.rows = {name: [] for name in targets}
         self.seen = set()
 
-    def begin_sequence(self, length, shared):
+    def begin_sequence(self, length, shared, positions=None):
         self.length, self.shared = length, shared
+        self.positions = list(positions) if positions is not None else None
         self.seen.clear()
 
     def capture(self, name, x):
@@ -162,7 +260,8 @@ class _CalibrationInputs:
             raise ValueError(f"Calibration expected one unpadded token row per position for {name}")
         self.seen.add(name)
         # Single-sequence replay works for both [S,1,K] and [1,S,K] adapters.
-        rows = x.detach().reshape(self.length, -1)[self.shared :]
+        flat = x.detach().reshape(self.length, -1)
+        rows = flat[self.positions] if self.positions is not None else flat[self.shared :]
         self.rows[name].append(rows.clone())
 
 
@@ -187,9 +286,74 @@ class SingleRankGRPOLearner:
             self.master_parameters, lr=cfg.learning_rate, weight_decay=0.0, fused=use_fused
         )
         self.optimizer_steps = 0
+        self._sleeping = False
+        self._offload_records = None
         # These adapters disable dropout; eval() retains autograd and removes an
         # avoidable difference between tokenwise generation and teacher forcing.
         self.model.eval()
+
+    def _require_awake(self):
+        if getattr(self, "_sleeping", False):
+            raise RuntimeError("Learner is sleeping on CPU; call wake_up() before GPU execution")
+
+    def sleep(self):
+        """Offload model weights, FP32 masters, AdamW states, and recipe caches to CPU RAM."""
+        if getattr(self, "_sleeping", False):
+            return
+        self.model.eval()
+        self.model.zero_grad(set_to_none=True)
+        self.optimizer.zero_grad(set_to_none=True)
+        if str(self.device).startswith("cuda"):
+            torch.cuda.synchronize(self.device)
+            with torch.no_grad():
+                offloaded_params = []
+                for param in self.model.parameters():
+                    if param.device.type == "cuda":
+                        offloaded_params.append((param, param.device))
+                        param.data = param.data.detach().to("cpu")
+                    param.grad = None
+                offloaded_masters = []
+                for master in self.master_parameters:
+                    if master.device.type == "cuda":
+                        offloaded_masters.append((master, master.device))
+                        master.data = master.data.detach().to("cpu")
+                    master.grad = None
+                offloaded_opt_states = []
+                for state in self.optimizer.state.values():
+                    if not isinstance(state, dict):
+                        continue
+                    for key, val in state.items():
+                        if isinstance(val, torch.Tensor) and val.device.type == "cuda":
+                            offloaded_opt_states.append((state, key, val.device))
+                            state[key] = val.detach().to("cpu")
+                self._offload_records = (offloaded_params, offloaded_masters, offloaded_opt_states)
+            installation = getattr(self, "recipe_installation", None)
+            if installation is not None and hasattr(installation, "state"):
+                installation.state.clear_device_caches()
+            elif hasattr(self, "recipe_state"):
+                self.recipe_state.clear_device_caches()
+            gc.collect()
+            torch.cuda.empty_cache()
+        self._sleeping = True
+
+    def wake_up(self):
+        """Restore offloaded model weights, FP32 masters, and AdamW states back to GPU."""
+        if not getattr(self, "_sleeping", False):
+            return
+        records = getattr(self, "_offload_records", None)
+        if records is not None:
+            offloaded_params, offloaded_masters, offloaded_opt_states = records
+            with torch.no_grad():
+                for param, dev in offloaded_params:
+                    param.data = param.data.to(dev)
+                for master, dev in offloaded_masters:
+                    master.data = master.data.to(dev)
+                for state, key, dev in offloaded_opt_states:
+                    state[key] = state[key].to(dev)
+            self._offload_records = None
+            if str(self.device).startswith("cuda"):
+                torch.cuda.synchronize(self.device)
+        self._sleeping = False
 
     def logits(self, input_ids):
         raise NotImplementedError
@@ -198,8 +362,12 @@ class SingleRankGRPOLearner:
         raise ValueError("This learner has no scoped projections for outlier discovery")
 
     def _sample_calibration_inputs(self, trajectories, max_rows, *, strategy=None):
+        cal_cfg = getattr(self.cfg, "calibration", None)
         if strategy is None:
-            strategy = getattr(getattr(self.cfg, "calibration", None), "sampling_strategy", "prefix")
+            strategy = getattr(cal_cfg, "sampling_strategy", "prefix")
+        position_sampling = getattr(cal_cfg, "position_sampling", "contiguous")
+        max_rows_per_group = getattr(cal_cfg, "max_rows_per_group", None)
+        max_seq_len = getattr(cal_cfg, "max_seq_len", None)
         installation = self.recipe_installation
         with ExitStack() as cleanup:
             if installation is None:
@@ -218,8 +386,15 @@ class SingleRankGRPOLearner:
                 capture = _CalibrationInputs(observed)
                 cleanup.callback(setattr, installation, "calibrator", installation.calibrator)
                 installation.calibrator = capture
-            for tokens, shared, _, _ in calibration_sequences(trajectories, max_rows, strategy=strategy):
-                capture.begin_sequence(len(tokens), shared)
+            for tokens, shared, positions, _, _ in calibration_entries(
+                trajectories,
+                max_rows,
+                strategy=strategy,
+                position_sampling=position_sampling,
+                max_rows_per_group=max_rows_per_group,
+                max_seq_len=max_seq_len,
+            ):
+                capture.begin_sequence(len(tokens), shared, positions=positions)
                 self.logits(torch.tensor([tokens], device=self.device))
                 if capture.seen != capture.rows.keys():
                     raise ValueError("Calibration replay did not execute every scoped target")
@@ -228,6 +403,7 @@ class SingleRankGRPOLearner:
     @torch.no_grad()
     def prepare_candidate(self, batch, *, force_refresh=False):
         """Replay a bounded activation window and let the recipe evaluate a possible update."""
+        self._require_awake()
         from qorerl.recipes.calibration import outlier_report
 
         config = self.cfg.calibration
@@ -253,6 +429,9 @@ class SingleRankGRPOLearner:
                         batch.trajectories,
                         config.frozen_probe_max_rows,
                         strategy=config.sampling_strategy,
+                        position_sampling=config.position_sampling,
+                        max_rows_per_group=config.max_rows_per_group,
+                        max_seq_len=config.max_seq_len,
                     )
                     self._frozen_probe_plan = frozen_probe
             replay = CalibrationReplay(
@@ -277,6 +456,7 @@ class SingleRankGRPOLearner:
 
     def apply_candidate(self, artifact, *, initial=False):
         """Install the recipe payload and expose its new identity for weight publication."""
+        self._require_awake()
         handler = self.cfg.recipe.candidate_handler
         if handler is None:
             raise ValueError("This recipe cannot apply candidates")
@@ -287,6 +467,7 @@ class SingleRankGRPOLearner:
         return self.policy_version
 
     def update(self, batch):
+        self._require_awake()
         if batch.policy_version != self.policy_version:
             raise ValueError(
                 f"Learner policy {self.policy_version} cannot consume batch {batch.policy_version}"
@@ -307,6 +488,11 @@ class SingleRankGRPOLearner:
                 weight_version=self.policy_version.weight_version,
                 optimizer_steps=self.optimizer_steps,
             )
+        total_response_tokens = sum(len(t.response_ids) for t in batch.trajectories)
+        loss_reduction = getattr(self.cfg, "loss_reduction", "sequence_mean")
+        clip_epsilon_high = getattr(self.cfg, "clip_epsilon_high", None)
+        chunk_tokens = getattr(self.cfg, "loss_chunk_tokens", 512)
+        recompute_active = getattr(self.cfg, "recompute_granularity", None) is not None
         for epoch in range(self.cfg.update_epochs):
             self.optimizer.zero_grad(set_to_none=True)
             with ExitStack() as grad_hooks:
@@ -329,30 +515,52 @@ class SingleRankGRPOLearner:
                     indices = list(range(start, min(start + self.cfg.micro_batch_size, count)))
                     microbatch = collate_microbatch(batch, indices, self.pad_id, self.device)
                     self.model.zero_grad(set_to_none=True)
-                    loss, stats = grpo_loss(
-                        self.logits(microbatch.input_ids), microbatch, self.cfg.clip_epsilon
-                    )
-                    if epoch == 0:
-                        # No optimizer step has happened yet. Same snapshot and
-                        # recorded tokens isolate engine mismatch from policy learning.
-                        for key in pre_update:
-                            pre_update[key] += stats[key]
-                        pre_update_max = max(pre_update_max, stats["abs_log_ratio_max"])
-                    fraction = len(indices) / count
-                    # Do not average microbatch means equally: the last may be smaller.
-                    if active:
-                        (loss * fraction).backward()
-                        if probe is not None:
-                            for param, master in zip(self.parameters, self.master_parameters, strict=True):
-                                if param.grad is not None:
-                                    grad = param.grad.detach().to(dtype=torch.float32, copy=True)
-                                    if master.grad is None:
-                                        master.grad = grad
-                                    else:
-                                        master.grad.add_(grad)
-                    # The zero-advantage path has no backward to free its graph.
-                    # Drop its last root before allocating any replay intermediates.
-                    del loss
+                    mb_active = active and bool(microbatch.advantages.count_nonzero())
+                    run_with_grad = mb_active or (probe is not None and epoch == 0 and start == 0)
+                    use_train_mode = run_with_grad and recompute_active
+                    if use_train_mode:
+                        # Megatron-Core gates _checkpointed_forward and selective recompute on
+                        # module.training; dropout is fixed to 0.0 in MegatronLearner.
+                        self.model.train()
+                    try:
+                        with nullcontext() if run_with_grad else torch.no_grad():
+                            loss, stats = grpo_loss(
+                                self.logits(microbatch.input_ids),
+                                microbatch,
+                                self.cfg.clip_epsilon,
+                                clip_epsilon_high=clip_epsilon_high,
+                                loss_reduction=loss_reduction,
+                                chunk_tokens=chunk_tokens,
+                            )
+                        if epoch == 0:
+                            # No optimizer step has happened yet. Same snapshot and
+                            # recorded tokens isolate engine mismatch from policy learning.
+                            for key in pre_update:
+                                pre_update[key] += stats[key]
+                            pre_update_max = max(pre_update_max, stats["abs_log_ratio_max"])
+                        fraction = (
+                            (stats["tokens"] / total_response_tokens)
+                            if loss_reduction == "token_mean"
+                            else (len(indices) / count)
+                        )
+                        # Do not average microbatch means equally: the last may be smaller.
+                        if mb_active:
+                            (loss * fraction).backward()
+                            if probe is not None:
+                                pairs = zip(self.parameters, self.master_parameters, strict=True)
+                                for param, master in pairs:
+                                    if param.grad is not None:
+                                        grad = param.grad.detach().to(dtype=torch.float32, copy=True)
+                                        if master.grad is None:
+                                            master.grad = grad
+                                        else:
+                                            master.grad.add_(grad)
+                        # The zero-advantage path has no backward to free its graph.
+                        # Drop its last root before allocating any replay intermediates.
+                        del loss
+                    finally:
+                        if use_train_mode:
+                            self.model.eval()
                     if probe is not None and epoch == 0 and start == 0:
                         # Canonical snapshots were captured before rotation. Replay
                         # after backward releases training activations first; no

@@ -1,8 +1,11 @@
 """vLLM rollout adapter; canonical-weight refits and explicit recipe rebuilds."""
 
+import gc
+import os
+
 import torch
 
-from qorerl.engines.base import validate_install
+from qorerl.engines.base import validate_install, validate_unchanged_policy_advance
 from qorerl.training.contracts import (
     Trajectory,
     decode_recipe_state,
@@ -55,6 +58,34 @@ class WeightLoaderExtension:
             return installation.state.active_identity
         return len(loaded)
 
+    def qorerl_prepare_sleep(self):
+        installation = getattr(self, "qorerl_recipe_installation", None)
+        if installation is not None:
+            installation.clear_caches()
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        return True
+
+    def qorerl_refresh_weights(self, expected_recipe_id=None):
+        installation = getattr(self, "qorerl_recipe_installation", None)
+        if installation is None:
+            return 0
+        if (
+            expected_recipe_id is not None or installation.state.spec.uses_smoothquant
+        ) and expected_recipe_id != installation.state.active_identity:
+            raise ValueError("Published policy identity disagrees with the worker's recipe state")
+        try:
+            installation.refresh()
+            torch.cuda.synchronize()
+        except BaseException:
+            installation.invalidate()
+            raise
+        if installation.state.spec.uses_smoothquant:
+            return installation.state.active_identity
+        return len(installation.methods)
+
     def qorerl_execution_report(self):
         from qorerl.validation import environment_report
 
@@ -68,9 +99,18 @@ class VLLMRollout:
     def __init__(self, cfg):
         if not torch.cuda.is_available():
             raise RuntimeError("vLLM requires a Ray-assigned NVIDIA GPU; no CPU fallback")
+        self._sleep_enabled = bool(cfg.worker_placement == "collocate" and cfg.collocate_offload)
+        if self._sleep_enabled and "expandable_segments:true" in os.environ.get(
+            "PYTORCH_CUDA_ALLOC_CONF", ""
+        ).lower():
+            raise RuntimeError(
+                "vLLM sleep mode (CuMemAllocator) is incompatible with "
+                "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True; omit it from rollout_runtime_env"
+            )
         from vllm import LLM
 
         self.cfg, self.policy_version = cfg, None
+        self._sleep_state = None
         worker_options = {"worker_extension_cls": "qorerl.engines.vllm.WeightLoaderExtension"}
         if cfg.recipe.is_low_precision:
             worker_options = {
@@ -79,6 +119,7 @@ class VLLMRollout:
                     "qorerl_recipe": {"name": cfg.recipe_id, "options": cfg.recipe_options}
                 },
             }
+        sleep_options = {"enable_sleep_mode": True} if self._sleep_enabled else {}
         self.llm = LLM(
             model=cfg.model,
             revision=cfg.model_revision,
@@ -92,14 +133,39 @@ class VLLMRollout:
             enforce_eager=True,
             generation_config="vllm",  # Do not inherit HF sampling penalties/filters.
             seed=cfg.seed,
+            **sleep_options,
             **worker_options,
         )
 
+    def sleep(self, level=2):
+        if not getattr(self, "_sleep_enabled", False):
+            raise RuntimeError(
+                "Rollout sleep requires worker_placement='collocate' and collocate_offload=True"
+            )
+        if level not in (1, 2):
+            raise ValueError("vLLM sleep level must be 1 or 2")
+        sleep_state = getattr(self, "_sleep_state", None)
+        if sleep_state is not None:
+            if sleep_state["level"] == level:
+                return
+            raise RuntimeError("Rollout is already sleeping at a different sleep level")
+        if self.policy_version is None:
+            raise RuntimeError("Cannot sleep rollout without an acknowledged policy")
+        saved_policy = self.policy_version
+        self.policy_version = None
+        self.llm.collective_rpc("qorerl_prepare_sleep", timeout=self.cfg.rpc_timeout)
+        self.llm.sleep(level=level)
+        self._sleep_state = {"level": level, "policy_version": saved_policy}
+
     def install_weights(self, snapshot):
-        validate_install(snapshot, self.policy_version, self.cfg)
+        sleep_state = getattr(self, "_sleep_state", None)
+        current_policy = sleep_state["policy_version"] if sleep_state is not None else self.policy_version
+        validate_install(snapshot, current_policy, self.cfg)
         # generate() is blocking; no in-flight requests exist at publication.
         # Prefix caching and CUDA graphs are disabled in this initial refit path.
         self.policy_version = None
+        if sleep_state is not None:
+            self.llm.wake_up(tags=["weights"])
         encoded_weights = getattr(snapshot, "_encoded_payload", None)
         if encoded_weights is None:
             encoded_weights = encode_weight_tensors(snapshot.tensors)
@@ -114,7 +180,34 @@ class VLLMRollout:
         )
         if self.cfg.recipe.uses_smoothquant and acknowledgements != [snapshot.policy_version.recipe_id]:
             raise RuntimeError("vLLM worker failed to acknowledge the active SmoothQuant transform identity")
+        if sleep_state is not None:
+            self.llm.wake_up(tags=["kv_cache"])
+            self._sleep_state = None
         self.policy_version = snapshot.policy_version
+        return self.policy_version
+
+    def acknowledge_unchanged_policy(self, previous, target):
+        sleep_state = getattr(self, "_sleep_state", None)
+        current_policy = sleep_state["policy_version"] if sleep_state is not None else self.policy_version
+        validated = validate_unchanged_policy_advance(current_policy, previous, target)
+        if sleep_state is not None:
+            if sleep_state["level"] != 1:
+                raise RuntimeError(
+                    "Cannot acknowledge unchanged policy after level-2 sleep without weight reload"
+                )
+            self.llm.wake_up()
+            if self.cfg.recipe.is_low_precision:
+                acks = self.llm.collective_rpc(
+                    "qorerl_refresh_weights",
+                    args=(validated.recipe_id,),
+                    timeout=self.cfg.rpc_timeout,
+                )
+                if self.cfg.recipe.uses_smoothquant and acks != [validated.recipe_id]:
+                    raise RuntimeError(
+                        "vLLM worker failed to acknowledge refreshed SmoothQuant transform identity"
+                    )
+            self._sleep_state = None
+        self.policy_version = validated
         return self.policy_version
 
     def execution_report(self):
