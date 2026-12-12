@@ -13,7 +13,13 @@ from dataclasses import replace
 import torch
 from torch.nn import functional as F
 
-from qorerl.recipes.calibration import activation_windows, outlier_report
+from qorerl.recipes.calibration import (
+    activation_windows,
+    block_medians,
+    channel_block_occupancy,
+    outlier_report,
+    resolve_quant_block_size,
+)
 from qorerl.recipes.state import (
     mlp_projection_name,
     smooth_input,
@@ -94,12 +100,59 @@ def parse_smoothing_artifact(artifact, *, model, model_revision, recipe_id, targ
 
 
 def _block_medians(vec: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Compute per-microblock channel median baseline (or global median if indivisible)."""
-    width = vec.numel()
-    if block_size <= 1 or width <= block_size or width % block_size != 0:
-        return vec.median().expand_as(vec)
-    blocks = vec.reshape(-1, block_size)
-    return blocks.median(dim=-1, keepdim=True).values.expand_as(blocks).reshape(width)
+    """Compute per-microblock channel median baseline, rejecting non-divisible widths."""
+    return block_medians(vec, block_size)
+
+
+def _aggregate_tile_ratios(tile_ratios: torch.Tensor, *, is_fused_gate_up: bool) -> torch.Tensor:
+    """Aggregate per-row-tile relative column ratios across output tiles (preserving gate/up asymmetry)."""
+    num_tiles = tile_ratios.shape[0]
+    if is_fused_gate_up and num_tiles >= 2 and num_tiles % 2 == 0:
+        half = num_tiles // 2
+        gate_agg = _aggregate_tile_ratios(tile_ratios[:half], is_fused_gate_up=False)
+        up_agg = _aggregate_tile_ratios(tile_ratios[half:], is_fused_gate_up=False)
+        return torch.maximum(gate_agg, up_agg)
+    if num_tiles == 1:
+        return tile_ratios[0]
+    return torch.quantile(tile_ratios, 0.95, dim=0)
+
+
+def _weight_tile_ratios(
+    weight: torch.Tensor,
+    block_size: int,
+    *,
+    weight_2d_tiles: bool = True,
+    is_fused_gate_up: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute intra-tile weight dominance ratios matching 2D [B, B] (NVFP4 16x16) or 1D [1, B] blocks.
+
+    For 2D [B, B] tiles (A, B), max_{n in A, j in B} |W[n,j] * S[j]| = max_{j in B} (S[j] * C[A,B,j])
+    where C[A,B,j] = max_{n in A} |W[n,j]|. Normalizing C[A,B,j] by median_{k in B} C[A,B,k] inside
+    each tile and taking the high-quantile across row tiles (separately across gate and up halves
+    for fused gate_up_proj) captures 16-row tile coupling, heavy tails, and gate/up asymmetry.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"Expected 2D weight matrix, got shape {tuple(weight.shape)}")
+    out_rows, in_cols = weight.shape
+    if type(block_size) is not int or block_size < 2 or in_cols < block_size or in_cols % block_size != 0:
+        raise ValueError(
+            f"Weight input width {in_cols} is not divisible by quantization block_size {block_size}"
+        )
+    w_abs = weight.detach().abs().double()
+    col_peak = w_abs.amax(dim=0)
+    if weight_2d_tiles:
+        if out_rows < block_size or out_rows % block_size != 0:
+            raise ValueError(
+                f"Weight output height {out_rows} is not divisible by 2D tile size {block_size}"
+            )
+        tiles = w_abs.reshape(out_rows // block_size, block_size, in_cols // block_size, block_size)
+        tile_col_max = tiles.amax(dim=1)
+    else:
+        tile_col_max = w_abs.reshape(out_rows, in_cols // block_size, block_size)
+    tile_med = tile_col_max.median(dim=-1, keepdim=True).values.clamp_min(1e-12)
+    tile_ratios = tile_col_max / tile_med
+    w_ratio = _aggregate_tile_ratios(tile_ratios, is_fused_gate_up=is_fused_gate_up).reshape(in_cols)
+    return w_ratio.clamp_min(1e-12), col_peak
 
 
 def _fit_smoothing_factor(
@@ -111,30 +164,54 @@ def _fit_smoothing_factor(
     power_of_two=False,
     sparse_channel_ratio=None,
     quant_block_size=16,
+    occupancy=None,
+    min_channel_occupancy=None,
+    weight_2d_tiles=True,
+    is_fused_gate_up=False,
+    return_diagnostics=False,
 ):
     if sparse_channel_ratio is not None:
-        w_rms = weight.double().square().mean(dim=0).sqrt()
-        active = (maxima > 0) & (w_rms > 0)
-        # Non-outlier channels stay at 1.0 so healthy micro-blocks suffer zero perturbation.
+        w_ratio, col_peak = _weight_tile_ratios(
+            weight,
+            quant_block_size,
+            weight_2d_tiles=weight_2d_tiles,
+            is_fused_gate_up=is_fused_gate_up,
+        )
+        active = (maxima > 0) & (col_peak > 0)
+        # Non-selected channels keep S_j = 1.0 so their pre-quantization values are unscaled
+        # (note: NVFP4 also applies a per-tensor global FP32 scale before E4M3 block scales).
         factor = torch.ones_like(current_factor, device=weight.device, dtype=torch.float32)
+        masked_count = 0
         if active.any().item():
             x_base = _block_medians(maxima, quant_block_size).clamp_min(1e-12)
-            w_base = _block_medians(w_rms, quant_block_size).clamp_min(1e-12)
             x_ratio = maxima / x_base
-            w_ratio = (w_rms / w_base).clamp_min(1e-12)
             outlier_mask = active & (x_ratio >= float(sparse_channel_ratio))
-            if outlier_mask.any().item():
+            if min_channel_occupancy is not None and occupancy is not None:
+                occ = occupancy.to(device=weight.device, dtype=torch.float64)
+                outlier_mask = outlier_mask & (occ >= float(min_channel_occupancy))
+            masked_count = int(outlier_mask.sum().item())
+            if masked_count > 0:
                 raw = (x_ratio[outlier_mask].pow(alpha) / w_ratio[outlier_mask].pow(1.0 - alpha)).clamp_min(
                     1.0
                 )
                 if power_of_two:
                     raw = torch.exp2(torch.round(torch.log2(raw)))
                 factor[outlier_mask] = raw.float()
-        # Preserve existing scaling on completely unseen zero-activation channels.
-        unseen = maxima == 0
-        if unseen.any().item():
-            factor[unseen] = current_factor.to(device=weight.device)[unseen]
-        return factor.cpu()
+        # Channels with zero observed activation stat retain their currently installed factor.
+        zero_stat = maxima == 0
+        if zero_stat.any().item():
+            factor[zero_stat] = current_factor.to(device=weight.device)[zero_stat]
+        out = factor.cpu()
+        if return_diagnostics:
+            cur_cpu = current_factor.detach().cpu().double()
+            drift = torch.log2(out.double() / cur_cpu).abs().max().item() if out.numel() else 0.0
+            non_id = int((out != 1.0).sum().item())
+            return out, {
+                "masked_channels": masked_count,
+                "non_identity_channels": non_id,
+                "max_factor_log2_drift": float(drift),
+            }
+        return out
 
     weight_maxima = weight.abs().amax(0).double()
     active = (maxima > 0) & (weight_maxima > 0)
@@ -186,6 +263,7 @@ def prepare_smoothquant_candidate(
     allow_layer_expansion=False,
     fit_indices=None,
     eval_indices=None,
+    precision=None,
 ):
     """Measure a new overlay against direct low precision, or a refresh against the active S.
 
@@ -218,12 +296,17 @@ def prepare_smoothquant_candidate(
         fprop = native_mxfp8_linear
     smoothing_factors, evidence = {}, []
     power_of_two = getattr(config, "factor_mode", "continuous") == "power_of_two"
+    sparse_ratio = getattr(config, "sparse_channel_ratio", None)
+    min_occ = getattr(config, "min_channel_occupancy", None)
+    block_size = resolve_quant_block_size(config, precision) if sparse_ratio is not None else 16
+    weight_2d_tiles = precision != "mxfp8"
     for name, maxima, heldout, event in activation_windows(
         samples,
         config,
         explicit_targets=current_smoothing_factors.keys(),
         fit_indices=fit_indices,
         eval_indices=eval_indices,
+        precision=precision,
     ):
         activating = name not in current_smoothing_factors
         event["action"] = "activate" if activating else "refresh"
@@ -272,15 +355,34 @@ def prepare_smoothquant_candidate(
                     fprop, heldout, weight, current_factor, reference, norm
                 )
             event["current_relative_l2"] = current_relative_l2
-            candidate_factor = _fit_smoothing_factor(
+            occ_vec = None
+            if sparse_ratio is not None and min_occ is not None:
+                raw_rows = samples[name][: config.max_rows].detach()
+                fit_slice = (
+                    raw_rows[fit_indices]
+                    if fit_indices is not None
+                    else raw_rows[: len(raw_rows) // 2]
+                )
+                occ_vec = channel_block_occupancy(fit_slice, block_size, sparse_ratio)
+            fit_out = _fit_smoothing_factor(
                 maxima,
                 weight,
                 current_factor,
                 config.alpha,
                 power_of_two=power_of_two,
-                sparse_channel_ratio=getattr(config, "sparse_channel_ratio", None),
-                quant_block_size=getattr(config, "quant_block_size", 16),
+                sparse_channel_ratio=sparse_ratio,
+                quant_block_size=block_size,
+                occupancy=occ_vec,
+                min_channel_occupancy=min_occ,
+                weight_2d_tiles=weight_2d_tiles,
+                is_fused_gate_up=name.endswith(".mlp.gate_up_proj.weight"),
+                return_diagnostics=(sparse_ratio is not None),
             )
+            if sparse_ratio is not None:
+                candidate_factor, fit_diag = fit_out
+                event.update(fit_diag)
+            else:
+                candidate_factor = fit_out
             if not torch.isfinite(candidate_factor).all().item() or not (candidate_factor > 0).all().item():
                 event.update(status="invalid_candidate", reason="scale_outside_positive_fp32_range")
                 continue
@@ -339,6 +441,7 @@ def prepare_candidate(cfg, state, installation, samples):
         cfg.calibration,
         fprop=installation.linear,
         allow_layer_expansion=state.spec.allow_layer_expansion,
+        precision=getattr(state.spec, "precision", None),
     )
     if not smoothing_factors:
         return None, evidence

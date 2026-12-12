@@ -189,6 +189,7 @@ class RecipeState:
         return self._transforms[name].apply(value)
 
     def transform_input(self, value, name):
+        """Apply active input transform; returns a borrowed read-only alias when SmoothQuant S == 1."""
         if name in self._smoothing_factors:
             if name not in self._non_identity_smoothing:
                 return value
@@ -196,6 +197,7 @@ class RecipeState:
         return self.rotate(value, name)
 
     def transform_weight(self, value, name):
+        """Apply active weight transform; returns a borrowed read-only alias when SmoothQuant S == 1."""
         if name in self._smoothing_factors:
             if name not in self._non_identity_smoothing:
                 return value

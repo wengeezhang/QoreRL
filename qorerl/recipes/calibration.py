@@ -58,7 +58,8 @@ class CalibrationConfig:
     drift_trigger_metric_ratio: float | None = None
     activation_quantile: float | None = None
     sparse_channel_ratio: float | None = None
-    quant_block_size: int = 16
+    quant_block_size: int | None = None
+    min_channel_occupancy: float | None = None
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -95,8 +96,16 @@ class CalibrationConfig:
             or self.sparse_channel_ratio < 1.0
         ):
             raise ValueError("sparse_channel_ratio must be a finite number >= 1.0 or None")
-        if type(self.quant_block_size) is not int or self.quant_block_size < 1:
-            raise ValueError("quant_block_size must be a positive integer")
+        if self.quant_block_size is not None and (
+            type(self.quant_block_size) is not int or self.quant_block_size < 2
+        ):
+            raise ValueError("quant_block_size must be an integer >= 2 or None")
+        if self.min_channel_occupancy is not None and (
+            type(self.min_channel_occupancy) not in (int, float)
+            or not math.isfinite(self.min_channel_occupancy)
+            or not 0.0 < self.min_channel_occupancy <= 1.0
+        ):
+            raise ValueError("min_channel_occupancy must be a finite number in (0, 1] or None")
         if (
             type(self.min_select_group_improve_fraction) not in (int, float)
             or not math.isfinite(self.min_select_group_improve_fraction)
@@ -275,16 +284,70 @@ class CalibrationConfig:
         return cls(**options)
 
 
+_PRECISION_BLOCK_SIZES = {"nvfp4": 16, "mxfp8": 32}
+
+
+def resolve_quant_block_size(config, precision: str | None = None) -> int:
+    """Resolve and validate micro-block width against the active quantization format (NVFP4=16, MXFP8=32)."""
+    configured = getattr(config, "quant_block_size", None) if config is not None else None
+    expected = _PRECISION_BLOCK_SIZES.get(precision) if isinstance(precision, str) else None
+    if configured is not None:
+        if type(configured) is not int or configured < 2:
+            raise ValueError("quant_block_size must be an integer >= 2")
+        if expected is not None and configured != expected:
+            raise ValueError(
+                f"quant_block_size={configured} does not match {precision.upper()} block size {expected}"
+            )
+        return configured
+    return expected if expected is not None else 16
+
+
+def block_medians(vec: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Compute per-microblock channel median baseline, rejecting non-divisible widths."""
+    width = vec.numel()
+    if type(block_size) is not int or block_size < 2:
+        raise ValueError(f"block_size must be an integer >= 2, got {block_size!r}")
+    if width < block_size or width % block_size != 0:
+        raise ValueError(
+            f"Channel width {width} is not divisible by quantization block_size {block_size}"
+        )
+    blocks = vec.reshape(-1, block_size)
+    return blocks.median(dim=-1, keepdim=True).values.expand_as(blocks).reshape(width)
+
+
 def channel_activation_stat(rows: torch.Tensor, quantile: float | None = None) -> torch.Tensor:
-    """Compute per-channel activation amplitude across tokens (amax or persistent quantile)."""
+    """Compute per-channel activation amplitude across tokens (amax or tail-robust quantile)."""
     abs_rows = rows.abs().double()
     if quantile is None or quantile >= 1.0 or len(abs_rows) < 2:
         return abs_rows.amax(0)
     return torch.quantile(abs_rows, float(quantile), dim=0)
 
 
+def channel_block_occupancy(
+    rows: torch.Tensor, block_size: int, ratio_threshold: float
+) -> torch.Tensor:
+    """Fraction of fit positions where each channel dominates its 1D activation micro-block median."""
+    width = rows.shape[1]
+    if type(block_size) is not int or block_size < 2 or width < block_size or width % block_size != 0:
+        raise ValueError(
+            f"Channel width {width} is not divisible by quantization block_size {block_size}"
+        )
+    if len(rows) == 0:
+        return torch.zeros(width, dtype=torch.float64, device=rows.device)
+    abs_rows = rows.abs().double().reshape(len(rows), width // block_size, block_size)
+    med = abs_rows.median(dim=-1, keepdim=True).values.clamp_min(1e-12)
+    dominant = (abs_rows > 0) & ((abs_rows / med) >= float(ratio_threshold))
+    return dominant.double().mean(dim=0).reshape(width)
+
+
 def activation_windows(
-    samples, config, *, explicit_targets=None, fit_indices=None, eval_indices=None
+    samples,
+    config,
+    *,
+    explicit_targets=None,
+    fit_indices=None,
+    eval_indices=None,
+    precision: str | None = None,
 ):
     """Yield per-channel maxima, held-out rows, and discovery evidence for each observed module.
 
@@ -297,6 +360,8 @@ def activation_windows(
         raise ValueError("Activation samples must have nonempty module names")
     if (fit_indices is None) != (eval_indices is None):
         raise ValueError("Supply both fit_indices and eval_indices or neither")
+    sparse_ratio = getattr(config, "sparse_channel_ratio", None)
+    block_size = resolve_quant_block_size(config, precision) if sparse_ratio is not None else None
     for name in sorted(samples):
         x = samples[name]
         if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] == 0:
@@ -317,33 +382,45 @@ def activation_windows(
         require_outlier = config.discover_outliers or (
             explicit_targets is not None and name not in explicit_targets
         )
-        score, reason = None, None
+        score, block_score, max_occ, reason = None, None, None, None
         if maxima is None:
             status, reason = "insufficient_rows", "empty_fit_window"
         elif maxima.max().item() == 0:
             status, reason = "insufficient_signal", "all_zero_fit_window"
         else:
-            score = (maxima.max() / maxima.mean()).item()
+            global_score = (maxima.max() / maxima.mean()).item()
+            score = global_score
+            if sparse_ratio is not None:
+                x_base = block_medians(maxima, block_size).clamp_min(1e-12)
+                block_score = (maxima / x_base).max().item()
+                score = max(global_score, block_score)
+                occ = channel_block_occupancy(fit, block_size, sparse_ratio)
+                max_occ = occ.max().item()
             selected = not require_outlier or score >= config.outlier_threshold
             status = "discovered" if selected else "not_selected"
+        event = {
+            "target": name,
+            "selection": "outlier" if require_outlier else "explicit",
+            "outlier_score": score,
+            "threshold": config.outlier_threshold,
+            "alpha": config.alpha,
+            "fit_rows": fit_rows,
+            "heldout_rows": len(heldout),
+            "status": status,
+            "reason": reason,
+            "current_relative_l2": None,
+            "candidate_relative_l2": None,
+            "relative_improvement": None,
+        }
+        if block_score is not None:
+            event["block_outlier_score"] = block_score
+        if max_occ is not None:
+            event["max_channel_occupancy"] = max_occ
         yield (
             name,
             maxima,
             heldout,
-            {
-                "target": name,
-                "selection": "outlier" if require_outlier else "explicit",
-                "outlier_score": score,
-                "threshold": config.outlier_threshold,
-                "alpha": config.alpha,
-                "fit_rows": fit_rows,
-                "heldout_rows": len(heldout),
-                "status": status,
-                "reason": reason,
-                "current_relative_l2": None,
-                "candidate_relative_l2": None,
-                "relative_improvement": None,
-            },
+            event,
         )
 
 

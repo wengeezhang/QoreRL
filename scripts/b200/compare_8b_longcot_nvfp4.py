@@ -170,9 +170,23 @@ def prepare(args):
     sparse_channel_ratio = (
         float(raw_sparse_r) if raw_sparse_r is not None and float(raw_sparse_r) >= 1.0 else None
     )
+    raw_min_occ = getattr(args, "min_channel_occupancy", 0.5)
+    min_channel_occupancy = (
+        float(raw_min_occ)
+        if raw_min_occ is not None and 0.0 < float(raw_min_occ) <= 1.0
+        else None
+    )
     quant_block_size = int(getattr(args, "quant_block_size", 16))
     raw_fc1_fit = getattr(args, "allow_fc1_fitted", None)
     include_fc1_fitted = bool(full_mlp if raw_fc1_fit is None else raw_fc1_fit)
+    raw_max_singletons = getattr(args, "max_singleton_layers", None)
+    max_singleton_layers = (
+        (12 if full_mlp else 5) if raw_max_singletons is None else int(raw_max_singletons)
+    )
+    raw_refine_top = getattr(args, "two_stage_refine_top_layers", None)
+    two_stage_refine_top_layers = (
+        (4 if full_mlp else 2) if raw_refine_top is None else int(raw_refine_top)
+    )
 
     configs = {}
     for arm in ARMS:
@@ -224,7 +238,7 @@ def prepare(args):
                 "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
                 "min_factor_log2_drift": args.min_factor_log2_drift,
                 "two_stage_refine_top_layers": (
-                    args.two_stage_refine_top_layers if args.two_stage_refine_top_layers > 0 else None
+                    two_stage_refine_top_layers if two_stage_refine_top_layers > 0 else None
                 ),
                 "drift_trigger_kl_ratio": (
                     args.drift_trigger_kl_ratio
@@ -236,9 +250,10 @@ def prepare(args):
                 ),
                 "activation_quantile": activation_quantile,
                 "sparse_channel_ratio": sparse_channel_ratio,
+                "min_channel_occupancy": min_channel_occupancy,
                 "quant_block_size": quant_block_size,
                 "compare_local": args.compare_local,
-                "max_singleton_layers": args.max_singleton_layers,
+                "max_singleton_layers": max_singleton_layers,
                 "evaluate_all_heldout": False,
                 "cache_prefix_activations": True,
                 "frozen_probe_max_rows": args.frozen_probe_rows,
@@ -281,10 +296,15 @@ def prepare(args):
             "hadamard_block_size": args.hadamard_block_size,
             "alpha_candidates": alpha_candidates,
             "include_all_fitted": args.allow_all_fitted,
+            "include_fc1_fitted": include_fc1_fitted,
+            "activation_quantile": activation_quantile,
+            "sparse_channel_ratio": sparse_channel_ratio,
+            "min_channel_occupancy": min_channel_occupancy,
+            "quant_block_size": quant_block_size,
             "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
             "min_factor_log2_drift": args.min_factor_log2_drift,
             "two_stage_refine_top_layers": (
-                args.two_stage_refine_top_layers if args.two_stage_refine_top_layers > 0 else None
+                two_stage_refine_top_layers if two_stage_refine_top_layers > 0 else None
             ),
             "drift_trigger_kl_ratio": (
                 args.drift_trigger_kl_ratio
@@ -308,7 +328,7 @@ def prepare(args):
             "max_rows": args.max_rows,
             "max_rows_per_group": max_rows_per_group,
             "max_seq_len": max_seq_len,
-            "max_singleton_layers": args.max_singleton_layers,
+            "max_singleton_layers": max_singleton_layers,
             "env_root": str(env_root),
             "hf_home": hf_home or None,
             "data_manifest": manifest,
@@ -734,10 +754,11 @@ def main():
     )
     prep.add_argument("--activation-quantile", type=float, default=0.95)
     prep.add_argument("--sparse-channel-ratio", type=float, default=4.0)
+    prep.add_argument("--min-channel-occupancy", type=float, default=0.5)
     prep.add_argument("--quant-block-size", type=int, default=16)
     prep.add_argument("--min-select-group-improve-fraction", type=float, default=0.6)
     prep.add_argument("--min-factor-log2-drift", type=float, default=0.25)
-    prep.add_argument("--two-stage-refine-top-layers", type=int, default=2)
+    prep.add_argument("--two-stage-refine-top-layers", type=int, default=None)
     prep.add_argument("--drift-trigger-kl-ratio", type=float, default=1.15)
     prep.add_argument("--drift-trigger-metric-ratio", type=float, default=1.25)
     prep.add_argument("--compare-local", action="store_true")
@@ -751,7 +772,7 @@ def main():
     prep.add_argument("--max-rows", type=int, default=1024)
     prep.add_argument("--max-rows-per-group", type=int, default=128)
     prep.add_argument("--max-seq-len", type=int, default=0)
-    prep.add_argument("--max-singleton-layers", type=int, default=5)
+    prep.add_argument("--max-singleton-layers", type=int, default=None)
 
     run = sub.add_parser("run")
     run.add_argument("--suite", required=True)

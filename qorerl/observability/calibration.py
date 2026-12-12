@@ -125,6 +125,18 @@ def _evidence(row):
         if current_relative_l2 and candidate_relative_l2 is not None
         else None
     )
+    for key in (
+        "block_outlier_score",
+        "max_channel_occupancy",
+        "max_factor_log2_drift",
+        "masked_channels",
+        "non_identity_channels",
+    ):
+        if key in row and row[key] is not None:
+            is_int = key.endswith("_channels")
+            if not _number(row[key], integer=is_int):
+                raise ValueError(f"invalid {key}")
+            result[key] = row[key]
     return result
 
 
@@ -414,9 +426,14 @@ def _comparison(value):
         result["sparse_channel_ratio"] = float(scr)
     if "quant_block_size" in value and value["quant_block_size"] is not None:
         qbs = value["quant_block_size"]
-        if not _number(qbs, integer=True) or qbs < 1:
+        if not _number(qbs, integer=True) or qbs < 2:
             raise ValueError("invalid comparison quant_block_size")
         result["quant_block_size"] = int(qbs)
+    if "min_channel_occupancy" in value and value["min_channel_occupancy"] is not None:
+        occ = value["min_channel_occupancy"]
+        if not _number(occ) or not 0 < occ <= 1:
+            raise ValueError("invalid comparison min_channel_occupancy")
+        result["min_channel_occupancy"] = float(occ)
     if "min_select_group_improve_fraction" in value:
         frac = value["min_select_group_improve_fraction"]
         if not _number(frac) or frac > 1:
