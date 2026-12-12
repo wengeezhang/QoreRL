@@ -31,6 +31,7 @@ import contextlib
 import copy
 import json
 import math
+from contextlib import ExitStack
 from pathlib import Path
 from types import MethodType
 
@@ -264,10 +265,16 @@ def _load_or_make_trajectories(
     return out
 
 
-def _build_padded_tensor_batch(trajectories: list[Trajectory], pad_id: int, device, max_seqs: int = 8):
+def _build_padded_tensor_batch(
+    trajectories: list[Trajectory],
+    pad_id: int,
+    device,
+    max_seqs: int = 2,
+    max_seq_tokens: int = 4096,
+):
     chosen = trajectories[:max_seqs]
-    seqs = [list(t.prompt_ids) + list(t.response_ids) for t in chosen]
-    p_lens = [len(t.prompt_ids) for t in chosen]
+    seqs = [(list(t.prompt_ids) + list(t.response_ids))[:max_seq_tokens] for t in chosen]
+    p_lens = [min(len(t.prompt_ids), max_seq_tokens - 1) for t in chosen]
     width = max(len(s) for s in seqs)
     # Pad sequence length to multiple of 32 for Megatron TE native alignment
     width = ((width + 31) // 32) * 32
@@ -311,6 +318,10 @@ def run_diagnostic(args) -> dict:
         if is_cpu
         else {"precision": "nvfp4", "allow_layer_expansion": True}
     )
+    cfg_kwargs = {}
+    if not is_cpu:
+        cfg_kwargs["recompute_granularity"] = "full"
+        cfg_kwargs["loss_chunk_tokens"] = 512
     cfg = TrainConfig(
         learner_backend=args.backend,
         rollout_backend="torch_test",
@@ -320,8 +331,9 @@ def run_diagnostic(args) -> dict:
         seed=args.seed,
         steps=1,
         prompts_per_step=args.prompt_groups,
-        group_size=2,
+        group_size=args.group_size,
         learning_rate=1e-5,
+        **cfg_kwargs,
         recipe_id="smoothquant-mlp-v1",
         recipe_options=recipe_opts,
         recipe_calibration={
@@ -346,6 +358,7 @@ def run_diagnostic(args) -> dict:
             "min_relative_improvement": 0.01,
             "max_rows": args.max_rows,
             "max_rows_per_group": args.max_rows_per_group,
+            "max_seq_len": args.max_seq_tokens,
         },
     )
     learner = make_learner_engine(cfg)
@@ -363,11 +376,16 @@ def run_diagnostic(args) -> dict:
         policy_version=learner.policy_version,
     )
     ids, logit_mask, loss_mask = _build_padded_tensor_batch(
-        trajs, learner.pad_id, learner.device, max_seqs=min(len(trajs), args.eval_sequences)
+        trajs,
+        learner.pad_id,
+        learner.device,
+        max_seqs=min(len(trajs), args.eval_sequences),
+        max_seq_tokens=args.max_seq_tokens,
     )
 
-    # Save exact canonical parameter & optimizer state so Phase 3 leaves checkpoint untouched
+    # Save exact canonical BF16 parameters, FP32 master parameters, and optimizer state
     saved_model_state = {k: v.detach().cpu().clone() for k, v in learner.model.state_dict().items()}
+    saved_masters = [m.detach().cpu().clone() for m in learner.master_parameters]
     saved_opt_state = copy.deepcopy(learner.optimizer.state_dict())
     was_training = learner.model.training
     learner.model.eval()
@@ -485,22 +503,35 @@ def run_diagnostic(args) -> dict:
                 }
                 eval_factors[t_name] = s_cand
         else:
-            # If gate rejected all candidates, synthesize one non-identity fc1 factor from captured
-            # persistent channels (shadow-only) so Phase 2 tile & Phase 3 gradient sensitivity still run
+            # Fit real sparse factors (continuous@0.25) on captured fc1 activations as shadow probe
+            from qorerl.recipes.smoothquant import _fit_smoothing_factor
+
             for item in anatomy_by_family["gate_up_proj"]:
+                if item["persistent_outlier_channels"] <= 0:
+                    continue
                 t_name = item["target"]
                 act = captured_activations[t_name]
+                w_t = learner.recipe_installation.weights[t_name].detach().cpu()
                 p95_v = channel_activation_stat(act, args.activation_quantile)
-                p95_ratio = p95_v / block_medians(p95_v, block_sz).clamp_min(1e-12)
-                if p95_ratio.max().item() > 1.05:
-                    s_shadow = torch.ones(act.shape[1], dtype=torch.float32)
-                    top_c = int(p95_ratio.argmax().item())
-                    s_shadow[top_c] = float(max(p95_ratio[top_c].item() ** 0.25, 1.25))
+                occ_v = channel_block_occupancy(act, block_sz, args.sparse_channel_ratio)
+                s_shadow = _fit_smoothing_factor(
+                    p95_v,
+                    w_t,
+                    torch.ones(act.shape[1], dtype=torch.float32),
+                    0.25,
+                    power_of_two=False,
+                    sparse_channel_ratio=args.sparse_channel_ratio,
+                    quant_block_size=block_sz,
+                    occupancy=occ_v,
+                    min_channel_occupancy=args.min_channel_occupancy,
+                    weight_2d_tiles=(not is_cpu),
+                    is_fused_gate_up=True,
+                )
+                if not (s_shadow == 1.0).all().item():
                     eval_factors[t_name] = s_shadow
-                    break
 
         tile_comparison = {}
-        for t_name, s_vec in list(eval_factors.items())[:4]:
+        for t_name, s_vec in list(eval_factors.items())[:8]:
             w_cpu = learner.recipe_installation.weights[t_name].detach().cpu()
             is_fc1 = t_name.endswith(".mlp.gate_up_proj.weight")
             tile_comparison[t_name] = {
@@ -518,10 +549,14 @@ def run_diagnostic(args) -> dict:
             "heldout_candidate_kl": comp.get("candidate_kl"),
             "heldout_kl_relative_improvement": comp.get("kl_relative_improvement"),
             "candidate_count": len(comp.get("candidates", ())),
+            "candidates": comp.get("candidates", ()),
+            "coverage": comp.get("coverage"),
             "payload_evidence_audit": payload_audit,
             "evaluation_factors_source": (
-                "proposed_candidate" if prep.candidate is not None else "shadow_probe"
+                "proposed_candidate" if prep.candidate is not None else "fitted_fc1_shadow_probe"
             ),
+            "evaluation_factors_target_count": len(eval_factors),
+            "anatomy_per_target": anatomy_by_family,
             "anatomy_summary": {
                 fam: {
                     "target_count": len(items),
@@ -539,11 +574,36 @@ def run_diagnostic(args) -> dict:
         }
 
         # ---------------- Phase 3: Grad-Enabled Dgrad/Wgrad & 1-Step Update Fidelity (R-12) ----------------
-        def _run_grad_and_one_step(active_projs: set[str], s_override: dict[str, torch.Tensor] | None):
-            learner.model.load_state_dict(
-                {k: v.to(learner.device) for k, v in saved_model_state.items()}
-            )
+        def _restore_exact_learner_state():
+            with torch.no_grad():
+                learner.model.load_state_dict(
+                    {k: v.to(learner.device) for k, v in saved_model_state.items()}
+                )
+                for m_live, m_saved in zip(learner.master_parameters, saved_masters, strict=True):
+                    m_live.data.copy_(m_saved.to(m_live.device))
+                    m_live.grad = None
+                for p_live in learner.parameters:
+                    p_live.grad = None
             learner.optimizer.load_state_dict(copy.deepcopy(saved_opt_state))
+            learner.optimizer.zero_grad(set_to_none=True)
+
+        def _chunked_masked_ce(logits_t: torch.Tensor, target_ids: torch.Tensor, mask_t: torch.Tensor):
+            valid_logits = logits_t[mask_t]
+            valid_targets = target_ids[mask_t]
+            total_toks = valid_logits.shape[0]
+            chunk = 512
+            parts = []
+            for start in range(0, total_toks, chunk):
+                end = min(start + chunk, total_toks)
+                parts.append(
+                    F.cross_entropy(
+                        valid_logits[start:end].float(), valid_targets[start:end], reduction="sum"
+                    )
+                )
+            return torch.stack(parts).sum() / max(total_toks, 1)
+
+        def _run_grad_and_one_step(active_projs: set[str], s_override: dict[str, torch.Tensor] | None):
+            _restore_exact_learner_state()
             base_factors = {
                 k: torch.ones_like(v) for k, v in learner.recipe_state.smoothing_factors.items()
             }
@@ -551,47 +611,56 @@ def run_diagnostic(args) -> dict:
             if s_override:
                 apply_smoothquant_candidate(learner.recipe_state, s_override)
 
-            learner.optimizer.zero_grad(set_to_none=True)
-            with torch.enable_grad():
-                with _projection_intervention(learner, active_projs) as call_log:
-                    logits = learner.logits(ids)
-                    targets = torch.roll(ids, shifts=-1, dims=1)
-                    per_tok = F.cross_entropy(
-                        logits.float().reshape(-1, logits.shape[-1]),
-                        targets.reshape(-1),
-                        reduction="none",
-                    ).reshape_as(ids)
-                    loss = per_tok[loss_mask].mean()
-                    loss.backward()
-
-            grads = {}
-            pre_weights = {}
-            for p_name, param in learner.model.named_parameters():
-                if param.grad is not None:
-                    grads[p_name] = param.grad.detach().cpu().clone()
-                    pre_weights[p_name] = param.detach().cpu().clone()
-            # Note: Megatron SingleRankLearner may accumulate into master FP32 grads via hook
-            if not grads and hasattr(learner, "_main_params"):
-                for idx_p, m_param in enumerate(getattr(learner, "_main_params", ())):
-                    if getattr(m_param, "grad", None) is not None:
-                        grads[f"master_param_{idx_p}"] = m_param.grad.detach().cpu().clone()
-                for p_name, param in learner.model.named_parameters():
-                    pre_weights[p_name] = param.detach().cpu().clone()
-
-            learner.optimizer.step()
-            deltas = {}
-            for p_name, param in learner.model.named_parameters():
-                if p_name in pre_weights:
-                    deltas[p_name] = (param.detach().cpu() - pre_weights[p_name]).double()
-            flat_grad = (
-                torch.cat([g.double().reshape(-1) for _, g in sorted(grads.items())])
-                if grads
-                else torch.zeros(1, dtype=torch.float64)
+            use_recompute_train = (
+                not is_cpu and getattr(learner.cfg, "recompute_granularity", None) is not None
             )
-            flat_delta = (
-                torch.cat([d.reshape(-1) for _, d in sorted(deltas.items())])
-                if deltas
-                else torch.zeros(1, dtype=torch.float64)
+            if use_recompute_train:
+                learner.model.train()
+            try:
+                with ExitStack() as grad_hooks:
+                    for param, master in zip(learner.parameters, learner.master_parameters, strict=True):
+
+                        def _acc_hook(p, target=master):
+                            if p.grad is not None:
+                                g32 = p.grad.detach().to(dtype=torch.float32, copy=True)
+                                if target.grad is None:
+                                    target.grad = g32
+                                else:
+                                    target.grad.add_(g32)
+                                p.grad = None
+
+                        grad_hooks.callback(param.register_post_accumulate_grad_hook(_acc_hook).remove)
+
+                    with torch.enable_grad():
+                        with _projection_intervention(learner, active_projs) as call_log:
+                            logits = learner.logits(ids)
+                            targets = torch.roll(ids, shifts=-1, dims=1)
+                            loss = _chunked_masked_ce(logits, targets, loss_mask)
+                            loss.backward()
+            finally:
+                if use_recompute_train:
+                    learner.model.eval()
+
+            flat_grad = torch.cat(
+                [
+                    (
+                        m.grad.detach().cpu().double()
+                        if m.grad is not None
+                        else torch.zeros_like(m, device="cpu", dtype=torch.float64)
+                    ).reshape(-1)
+                    for m in learner.master_parameters
+                ]
+            )
+            pre_masters = [m.detach().cpu().double().clone() for m in learner.master_parameters]
+            learner.optimizer.step()
+            with torch.no_grad():
+                for param, master in zip(learner.parameters, learner.master_parameters, strict=True):
+                    param.copy_(master)
+            flat_delta = torch.cat(
+                [
+                    (m.detach().cpu().double() - pre_m).reshape(-1)
+                    for m, pre_m in zip(learner.master_parameters, pre_masters, strict=True)
+                ]
             )
             return {
                 "loss": float(loss.detach().cpu().item()),
@@ -685,16 +754,24 @@ def run_diagnostic(args) -> dict:
             out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         return report
     finally:
-        # Unconditionally restore canonical weights, identity S=1, optimizer state, and mode
-        learner.model.load_state_dict(
-            {k: v.to(learner.device) for k, v in saved_model_state.items()}
-        )
+        # Unconditionally restore canonical BF16 weights, FP32 masters, identity S=1, and optimizer
+        with torch.no_grad():
+            learner.model.load_state_dict(
+                {k: v.to(learner.device) for k, v in saved_model_state.items()}
+            )
+            for m_live, m_saved in zip(learner.master_parameters, saved_masters, strict=True):
+                m_live.data.copy_(m_saved.to(m_live.device))
+                m_live.grad = None
+            for p_live in learner.parameters:
+                p_live.grad = None
         learner.optimizer.load_state_dict(saved_opt_state)
         learner.optimizer.zero_grad(set_to_none=True)
         learner.recipe_state.install_smoothing_factors(
             {k: torch.ones_like(v) for k, v in learner.recipe_state.smoothing_factors.items()}
         )
         learner.model.train(was_training)
+        if hasattr(learner, "close"):
+            learner.close()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -706,7 +783,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", default=None)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--prompt-groups", type=int, default=8)
-    p.add_argument("--eval-sequences", type=int, default=8)
+    p.add_argument("--group-size", type=int, default=8)
+    p.add_argument("--eval-sequences", type=int, default=2)
+    p.add_argument("--max-seq-tokens", type=int, default=7168)
     p.add_argument("--max-rows", type=int, default=1024)
     p.add_argument("--max-rows-per-group", type=int, default=128)
     p.add_argument("--activation-quantile", type=float, default=0.95)
