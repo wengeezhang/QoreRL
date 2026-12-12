@@ -244,7 +244,13 @@ def test_individually_better_projections_can_fail_the_joint_gate(monkeypatch):
         {
             "evaluation_scope": "model_logits",
             "candidate_strategy": "selective",
+            "max_singleton_layers": -1,
+        },
+        {
+            "evaluation_scope": "model_logits",
+            "candidate_strategy": "selective",
             "max_singleton_layers": 0,
+            "include_all_fitted": False,
         },
         {
             "evaluation_scope": "model_logits",
@@ -2015,3 +2021,89 @@ def test_single_checkpoint_nvfp4_diagnostic_dryrun_covers_all_four_phases(tmp_pa
     assert p3["nvfp4_s1_vs_bf16"]["canonical_grad"]["finite"] is True
     assert p3["nvfp4_s1_vs_bf16"]["one_step_delta_w"]["finite"] is True
     assert p3["local_projection_backward"]["nvfp4_s1_vs_bf16"]["dW"]["finite"] is True
+
+
+def test_candidate_projections_and_zero_singletons_emit_only_all_fc1():
+    """candidate_projections=('gate_up_proj',) + max_singleton_layers=0 evaluates only all_fc1."""
+    from types import SimpleNamespace as NS
+
+    from qorerl.observability.calibration import _comparison
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import CalibrationConfig
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    with pytest.raises(ValueError, match="max_singleton_layers=0 requires"):
+        CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            max_singleton_layers=0,
+            include_all_fitted=False,
+            include_fc1_fitted=False,
+        )
+    with pytest.raises(ValueError, match="candidate_projections"):
+        CalibrationConfig(candidate_projections=("invalid_proj",))
+
+    bf = torch.bfloat16
+    st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w = torch.ones((64, 32), dtype=bf)
+    fc1_names = [st.add_target(i, w, projection="gate_up_proj") for i in range(2)]
+    down_names = [st.add_target(i, w, projection="down_proj") for i in range(2)]
+
+    x = torch.ones((24, 32), dtype=bf)
+    x[:, 0] = 16.0
+    samples = {n: x for n in (*fc1_names, *down_names)}
+    weights = {n: w for n in (*fc1_names, *down_names)}
+
+    base = torch.arange(16, dtype=bf).repeat(12, 1)
+
+    class Replay:
+        reference_execution = "cpu_fixture"
+        fit_rows, select_rows, heldout_rows = 12, 6, 6
+        fit_indices = list(range(12))
+        heldout_indices = list(range(18, 24))
+        select_group_ids = [0, 0, 0, 1, 1, 1]
+        precision = "nvfp4"
+        sequences = _initial_sequences = (1,)
+
+        def run_splits(self, **_kw):
+            raise AssertionError("expected selective replay")
+
+        def run_selective(self, *, state=None, reference=False, collect_inputs=False, **kw):
+            smoothed = state and all(state.smoothing_factors[n][0] > 1 for n in fc1_names)
+            d = 0.0 if reference else (0.1 if smoothed else 1.0)
+            out = base.clone()
+            out[:, 0] = base[:, 0] + d
+            s = {k: v.clone() for k, v in samples.items()} if collect_inputs else {}
+            sel = out[:6] if kw.get("need_select") else None
+            hold = out[6:] if kw.get("need_heldout") else None
+            return s, sel, hold
+
+    cfg = NS(
+        calibration=CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            factor_mode="continuous",
+            alpha=0.25,
+            alpha_candidates=(0.25,),
+            activation_quantile=0.95,
+            sparse_channel_ratio=4.0,
+            min_channel_occupancy=0.5,
+            min_factor_log2_drift=0.25,
+            min_select_group_improve_fraction=0.5,
+            max_singleton_layers=0,
+            include_all_fitted=False,
+            include_fc1_fitted=True,
+            candidate_projections=("gate_up_proj",),
+            sampling_strategy="balanced",
+        ),
+        model="synthetic",
+        model_revision="v1",
+    )
+    out = sm.prepare_candidate(cfg, st, NS(weights=weights), Replay())
+    assert out.comparison["status"] == "proposed"
+    assert [c["label"] for c in out.comparison["candidates"]] == ["all_fc1"]
+    assert set(out.candidate["scales"]) == set(fc1_names)
+    parsed = _comparison(out.comparison)
+    assert parsed["max_singleton_layers"] == 0
+    assert parsed["candidate_projections"] == ["gate_up_proj"]

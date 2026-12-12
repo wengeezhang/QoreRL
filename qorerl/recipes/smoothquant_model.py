@@ -228,6 +228,14 @@ def _fit_joint_factors(
     precision=None,
 ):
     """Fit all selected layers; no local-error filter can qualify a joint proposal."""
+    cand_projs = getattr(config, "candidate_projections", None)
+    if cand_projs is not None:
+        allowed_suffixes = tuple(f".mlp.{p}.weight" for p in cand_projs)
+        samples = {k: v for k, v in samples.items() if k.endswith(allowed_suffixes)}
+        weights = {k: v for k, v in weights.items() if k.endswith(allowed_suffixes)}
+        current_factors = {k: v for k, v in current_factors.items() if k.endswith(allowed_suffixes)}
+        if not samples:
+            return {}, []
     factors, evidence = {}, []
     fit_alpha = config.alpha if alpha is None else alpha
     sparse_ratio = getattr(config, "sparse_channel_ratio", None)
@@ -639,6 +647,8 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
         comparison["include_all_fitted"] = False
     if config.include_fc1_fitted:
         comparison["include_fc1_fitted"] = True
+    if config.candidate_projections is not None:
+        comparison["candidate_projections"] = list(config.candidate_projections)
     if config.activation_quantile is not None:
         comparison["activation_quantile"] = float(config.activation_quantile)
     if config.sparse_channel_ratio is not None:
@@ -1303,7 +1313,16 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     for name in ordered
                     if name.endswith(".mlp.gate_up_proj.weight")
                 }
-                if len(fc1_factors) >= 2:
+                fc1_drifted = any(
+                    _is_eligible_for_refinement(
+                        name,
+                        fc1_factors,
+                        state.smoothing_factors,
+                        config.min_factor_log2_drift,
+                    )
+                    for name in fc1_factors
+                )
+                if len(fc1_factors) >= 2 and fc1_drifted:
                     _score_candidate(
                         _candidate_label(
                             "all_fc1",

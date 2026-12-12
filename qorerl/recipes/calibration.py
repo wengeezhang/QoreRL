@@ -60,6 +60,7 @@ class CalibrationConfig:
     sparse_channel_ratio: float | None = None
     quant_block_size: int | None = None
     min_channel_occupancy: float | None = None
+    candidate_projections: tuple[str, ...] | None = None
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -113,9 +114,32 @@ class CalibrationConfig:
         ):
             raise ValueError("min_select_group_improve_fraction must be a finite number in [0, 1]")
         if self.max_singleton_layers is not None and (
-            type(self.max_singleton_layers) is not int or self.max_singleton_layers < 1
+            type(self.max_singleton_layers) is not int or self.max_singleton_layers < 0
         ):
-            raise ValueError("max_singleton_layers must be a positive integer or None")
+            raise ValueError("max_singleton_layers must be a nonnegative integer or None")
+        if (
+            self.max_singleton_layers == 0
+            and not self.include_all_fitted
+            and not self.include_fc1_fitted
+        ):
+            raise ValueError(
+                "max_singleton_layers=0 requires include_all_fitted or include_fc1_fitted"
+            )
+        if self.candidate_projections is not None:
+            if isinstance(self.candidate_projections, list):
+                object.__setattr__(self, "candidate_projections", tuple(self.candidate_projections))
+            if (
+                not isinstance(self.candidate_projections, tuple)
+                or not self.candidate_projections
+                or any(
+                    p not in ("gate_up_proj", "down_proj") for p in self.candidate_projections
+                )
+                or len(set(self.candidate_projections)) != len(self.candidate_projections)
+            ):
+                raise ValueError(
+                    "candidate_projections must be a nonempty sequence of distinct projections in "
+                    "('gate_up_proj', 'down_proj')"
+                )
         if self.max_rows_per_group is not None and (
             type(self.max_rows_per_group) is not int or self.max_rows_per_group < 1
         ):

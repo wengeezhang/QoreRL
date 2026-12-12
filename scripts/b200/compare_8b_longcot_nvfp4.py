@@ -188,6 +188,13 @@ def prepare(args):
     two_stage_refine_top_layers = (
         (4 if full_mlp else 2) if raw_refine_top is None else int(raw_refine_top)
     )
+    factor_mode = getattr(args, "factor_mode", "both")
+    raw_cand_projs = getattr(args, "candidate_projections", "")
+    candidate_projections = (
+        [p.strip() for p in raw_cand_projs.split(",") if p.strip()]
+        if raw_cand_projs and raw_cand_projs.strip()
+        else None
+    )
 
     configs = {}
     for arm in ARMS:
@@ -225,17 +232,19 @@ def prepare(args):
                 "refresh_every_optimizer_steps": args.calibration_every,
                 "first_refresh_optimizer_steps": args.first_calibration_step or None,
                 "discover_outliers": True,
+                "outlier_threshold": float(getattr(args, "outlier_threshold", 4.0)),
                 "approval": "auto",
                 "evaluation_scope": "model_logits",
                 "logits_metric": "kl",
                 "sampling_strategy": "balanced",
                 "position_sampling": args.position_sampling,
                 "candidate_strategy": "selective",
-                "factor_mode": "both",
+                "factor_mode": factor_mode,
                 "alpha": alpha_candidates[-1],
                 "alpha_candidates": alpha_candidates,
                 "include_all_fitted": args.allow_all_fitted,
                 "include_fc1_fitted": include_fc1_fitted,
+                "candidate_projections": candidate_projections,
                 "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
                 "min_factor_log2_drift": args.min_factor_log2_drift,
                 "two_stage_refine_top_layers": (
@@ -296,8 +305,11 @@ def prepare(args):
             "initial_smoothquant_layers": initial_sq_layers,
             "hadamard_block_size": args.hadamard_block_size,
             "alpha_candidates": alpha_candidates,
+            "factor_mode": factor_mode,
+            "candidate_projections": candidate_projections,
             "include_all_fitted": args.allow_all_fitted,
             "include_fc1_fitted": include_fc1_fitted,
+            "outlier_threshold": float(getattr(args, "outlier_threshold", 4.0)),
             "activation_quantile": activation_quantile,
             "sparse_channel_ratio": sparse_channel_ratio,
             "min_channel_occupancy": min_channel_occupancy,
@@ -746,6 +758,16 @@ def main():
     prep.add_argument("--calibration-every", type=int, default=10)
     prep.add_argument("--first-calibration-step", type=int, default=1)
     prep.add_argument("--scope", choices=("mlp_full_36", "mlp_down_12"), default="mlp_full_36")
+    prep.add_argument(
+        "--factor-mode",
+        choices=("continuous", "power_of_two", "both"),
+        default="both",
+    )
+    prep.add_argument(
+        "--candidate-projections",
+        default="",
+        help="Optional comma-separated projections to fit (e.g. gate_up_proj)",
+    )
     prep.add_argument("--alpha-candidates", default="0.25,0.5")
     prep.add_argument("--allow-all-fitted", action="store_true")
     prep.add_argument(
@@ -754,6 +776,7 @@ def main():
         default=None,
     )
     prep.add_argument("--activation-quantile", type=float, default=0.95)
+    prep.add_argument("--outlier-threshold", type=float, default=4.0)
     prep.add_argument("--sparse-channel-ratio", type=float, default=4.0)
     prep.add_argument("--min-channel-occupancy", type=float, default=0.5)
     prep.add_argument("--quant-block-size", type=int, default=16)

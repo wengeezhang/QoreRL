@@ -151,6 +151,36 @@ def _relative_l2_and_cosine(cand: torch.Tensor, ref: torch.Tensor) -> dict:
     return {"finite": True, "relative_l2": float(rel_l2), "cosine": cosine}
 
 
+def _relative_l2_and_cosine_stream(
+    cand_iter,
+    ref_list: list[torch.Tensor],
+    *,
+    compute_device: torch.device,
+) -> dict:
+    """Stream parameter-by-parameter FP64 inner products without materializing 65 GiB flat vectors."""
+    r_sq = 0.0
+    c_sq = 0.0
+    diff_sq = 0.0
+    dot_cr = 0.0
+    with torch.no_grad():
+        for cand_t, ref_t in zip(cand_iter, ref_list, strict=True):
+            c = cand_t.detach().to(device=compute_device, dtype=torch.float64).reshape(-1)
+            r = ref_t.detach().to(device=compute_device, dtype=torch.float64).reshape(-1)
+            if not bool(torch.isfinite(c).all().item() and torch.isfinite(r).all().item()):
+                return {"finite": False, "relative_l2": None, "cosine": None}
+            r_sq += float(torch.dot(r, r).item())
+            c_sq += float(torch.dot(c, c).item())
+            diff = c - r
+            diff_sq += float(torch.dot(diff, diff).item())
+            dot_cr += float(torch.dot(c, r).item())
+    r_norm = math.sqrt(max(r_sq, 0.0))
+    c_norm = math.sqrt(max(c_sq, 0.0))
+    diff_norm = math.sqrt(max(diff_sq, 0.0))
+    rel_l2 = diff_norm / r_norm if r_norm > 0 else (0.0 if diff_norm == 0 else None)
+    cosine = float(dot_cr / (c_norm * r_norm)) if (c_norm > 0 and r_norm > 0) else 1.0
+    return {"finite": True, "relative_l2": float(rel_l2), "cosine": cosine}
+
+
 @contextlib.contextmanager
 def _projection_intervention(learner, active_projections: set[str], *, capture_dict: dict | None = None):
     """Route only `active_projections` through low-precision linear while keeping matched RMSNorm."""
@@ -324,10 +354,10 @@ def run_diagnostic(args) -> dict:
         cfg_kwargs["loss_chunk_tokens"] = 512
     cfg = TrainConfig(
         learner_backend=args.backend,
-        rollout_backend="torch_test",
+        rollout_backend="torch_test" if is_cpu else "vllm",
         model="cpu-fixture" if is_cpu else args.model,
         model_revision="main" if is_cpu else args.model_revision,
-        task_id="arithmetic" if is_cpu else "math",
+        task_id="arithmetic",
         seed=args.seed,
         steps=1,
         prompts_per_step=args.prompt_groups,
@@ -384,13 +414,14 @@ def run_diagnostic(args) -> dict:
     )
 
     # Save exact canonical BF16 parameters, FP32 master parameters, and optimizer state
-    saved_model_state = {k: v.detach().cpu().clone() for k, v in learner.model.state_dict().items()}
+    saved_params = [p.detach().cpu().clone() for p in learner.parameters]
     saved_masters = [m.detach().cpu().clone() for m in learner.master_parameters]
     saved_opt_state = copy.deepcopy(learner.optimizer.state_dict())
     was_training = learner.model.training
     learner.model.eval()
 
     try:
+        print("[Diag] Starting Phase 0: BF16 self-replay determinism & norm alignment...", flush=True)
         # ---------------- Phase 0: BF16 Self-Replay Determinism & Norm Alignment ----------------
         captured_activations: dict[str, torch.Tensor] = {}
         with torch.no_grad():
@@ -416,6 +447,11 @@ def run_diagnostic(args) -> dict:
             "low_precision_calls": sum(c_bf16_1["low_precision"].values()),
         }
 
+        del bf16_logits_2, native_ref_logits
+        if not is_cpu:
+            torch.cuda.empty_cache()
+
+        print("[Diag] Starting Phase 1: 4-way matched-weight NVFP4 interventions...", flush=True)
         # ---------------- Phase 1: 4-Way Matched-Weight Precision Intervention (R-10) ----------------
         arms_spec = {
             "fc1_only_nvfp4": {"gate_up_proj"},
@@ -429,6 +465,7 @@ def run_diagnostic(args) -> dict:
                     arm_logits = learner.logits(ids).detach()
                 kl_val = _tensor_kl(arm_logits, bf16_logits_1, logit_mask)
                 l2_cos = _relative_l2_and_cosine(arm_logits[logit_mask], bf16_logits_1[logit_mask])
+                del arm_logits
                 phase1_arms[arm_name] = {
                     "kl_vs_bf16": kl_val,
                     "relative_l2_vs_bf16": l2_cos["relative_l2"],
@@ -436,6 +473,9 @@ def run_diagnostic(args) -> dict:
                     "low_precision_total_calls": sum(call_log["low_precision"].values()),
                     "bf16_bypass_target_count": len(call_log["bf16_bypass"]),
                 }
+        del bf16_logits_1
+        if not is_cpu:
+            torch.cuda.empty_cache()
         k1 = phase1_arms["fc1_only_nvfp4"]["kl_vs_bf16"]
         k2 = phase1_arms["fc2_only_nvfp4"]["kl_vs_bf16"]
         k12 = phase1_arms["full_mlp_nvfp4"]["kl_vs_bf16"]
@@ -447,10 +487,12 @@ def run_diagnostic(args) -> dict:
             "interaction_k12_minus_k1_minus_k2": float(k12 - k1 - k2),
         }
 
+        print("[Diag] Starting Phase 2: GPU activation/16x16 tile anatomy & SmoothQuant...", flush=True)
         # ---------------- Phase 2: Activation / 16x16 Tile Anatomy & Sparse SQ Gate ----------------
         anatomy_by_family: dict[str, list[dict]] = {"gate_up_proj": [], "down_proj": []}
         for t_name in sorted(captured_activations):
-            act = captured_activations[t_name]
+            act = captured_activations[t_name].to(learner.device)
+            rows_n = int(act.shape[0])
             fam = "gate_up_proj" if t_name.endswith(".mlp.gate_up_proj.weight") else "down_proj"
             amax_v = channel_activation_stat(act, None)
             p95_v = channel_activation_stat(act, args.activation_quantile)
@@ -460,10 +502,11 @@ def run_diagnostic(args) -> dict:
             persistent_mask = (p95_blk_ratio >= args.sparse_channel_ratio) & (
                 occ_v >= args.min_channel_occupancy
             )
+            del act
             anatomy_by_family[fam].append(
                 {
                     "target": t_name,
-                    "rows_captured": int(act.shape[0]),
+                    "rows_captured": rows_n,
                     "global_amax_over_mean": float((amax_v.max() / amax_v.mean().clamp_min(1e-12)).item()),
                     "max_p95_block16_ratio": float(p95_blk_ratio.max().item()),
                     "max_block16_occupancy": float(occ_v.max().item()),
@@ -510,8 +553,8 @@ def run_diagnostic(args) -> dict:
                 if item["persistent_outlier_channels"] <= 0:
                     continue
                 t_name = item["target"]
-                act = captured_activations[t_name]
-                w_t = learner.recipe_installation.weights[t_name].detach().cpu()
+                act = captured_activations[t_name].to(learner.device)
+                w_t = learner.recipe_installation.weights[t_name].detach()
                 p95_v = channel_activation_stat(act, args.activation_quantile)
                 occ_v = channel_block_occupancy(act, block_sz, args.sparse_channel_ratio)
                 s_shadow = _fit_smoothing_factor(
@@ -527,17 +570,22 @@ def run_diagnostic(args) -> dict:
                     weight_2d_tiles=(not is_cpu),
                     is_fused_gate_up=True,
                 )
+                del act
                 if not (s_shadow == 1.0).all().item():
                     eval_factors[t_name] = s_shadow
 
         tile_comparison = {}
         for t_name, s_vec in list(eval_factors.items())[:8]:
-            w_cpu = learner.recipe_installation.weights[t_name].detach().cpu()
+            w_dev = learner.recipe_installation.weights[t_name].detach()
             is_fc1 = t_name.endswith(".mlp.gate_up_proj.weight")
             tile_comparison[t_name] = {
-                "s_identity": _analyze_weight_tiles_16x16(w_cpu, None, is_fc1=is_fc1),
-                "s_evaluated": _analyze_weight_tiles_16x16(w_cpu, s_vec, is_fc1=is_fc1),
+                "s_identity": _analyze_weight_tiles_16x16(w_dev, None, is_fc1=is_fc1),
+                "s_evaluated": _analyze_weight_tiles_16x16(
+                    w_dev, s_vec.to(w_dev.device), is_fc1=is_fc1
+                ),
             }
+        if not is_cpu:
+            torch.cuda.empty_cache()
 
         phase2 = {
             "calibration_status": comp.get("status"),
@@ -573,19 +621,41 @@ def run_diagnostic(args) -> dict:
             "tile_16x16_reconstruction": tile_comparison,
         }
 
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(
+                    {
+                        "schema": 1,
+                        "backend": args.backend,
+                        "model": cfg.model,
+                        "seed": args.seed,
+                        "phase0_determinism": phase0,
+                        "phase1_precision_interventions": phase1,
+                        "phase2_anatomy_and_smoothquant": phase2,
+                        "phase3_backward_and_update_fidelity": None,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+        print("[Diag] Starting Phase 3: Grad-enabled Dgrad/Wgrad & 1-step delta-W...", flush=True)
         # ---------------- Phase 3: Grad-Enabled Dgrad/Wgrad & 1-Step Update Fidelity (R-12) ----------------
         def _restore_exact_learner_state():
             with torch.no_grad():
-                learner.model.load_state_dict(
-                    {k: v.to(learner.device) for k, v in saved_model_state.items()}
-                )
-                for m_live, m_saved in zip(learner.master_parameters, saved_masters, strict=True):
-                    m_live.data.copy_(m_saved.to(m_live.device))
-                    m_live.grad = None
-                for p_live in learner.parameters:
+                for p_live, p_saved in zip(learner.parameters, saved_params, strict=True):
+                    p_live.data.copy_(p_saved)
                     p_live.grad = None
+                for m_live, m_saved in zip(learner.master_parameters, saved_masters, strict=True):
+                    m_live.data.copy_(m_saved)
+                    m_live.grad = None
             learner.optimizer.load_state_dict(copy.deepcopy(saved_opt_state))
             learner.optimizer.zero_grad(set_to_none=True)
+            if not is_cpu:
+                torch.cuda.empty_cache()
 
         def _chunked_masked_ce(logits_t: torch.Tensor, target_ids: torch.Tensor, mask_t: torch.Tensor):
             valid_logits = logits_t[mask_t]
@@ -602,7 +672,14 @@ def run_diagnostic(args) -> dict:
                 )
             return torch.stack(parts).sum() / max(total_toks, 1)
 
-        def _run_grad_and_one_step(active_projs: set[str], s_override: dict[str, torch.Tensor] | None):
+        stream_dev = torch.device("cpu") if is_cpu else learner.device
+
+        def _run_grad_and_one_step(
+            active_projs: set[str],
+            s_override: dict[str, torch.Tensor] | None,
+            *,
+            ref_tensors: dict | None = None,
+        ):
             _restore_exact_learner_state()
             base_factors = {
                 k: torch.ones_like(v) for k, v in learner.recipe_state.smoothing_factors.items()
@@ -641,41 +718,70 @@ def run_diagnostic(args) -> dict:
                 if use_recompute_train:
                     learner.model.eval()
 
-            flat_grad = torch.cat(
-                [
+            loss_val = float(loss.detach().cpu().item())
+            del logits, targets, loss
+            if not is_cpu:
+                torch.cuda.empty_cache()
+
+            if ref_tensors is None:
+                ref_grads = [
                     (
-                        m.grad.detach().cpu().double()
+                        m.grad.detach().cpu().float()
                         if m.grad is not None
-                        else torch.zeros_like(m, device="cpu", dtype=torch.float64)
-                    ).reshape(-1)
+                        else torch.zeros_like(m, device="cpu", dtype=torch.float32)
+                    )
                     for m in learner.master_parameters
                 ]
+                learner.optimizer.step()
+                with torch.no_grad():
+                    for param, master in zip(learner.parameters, learner.master_parameters, strict=True):
+                        param.copy_(master)
+                ref_deltas = [
+                    (m.detach().cpu().float() - m_saved.float())
+                    for m, m_saved in zip(learner.master_parameters, saved_masters, strict=True)
+                ]
+                return {
+                    "loss": loss_val,
+                    "ref_grads": ref_grads,
+                    "ref_deltas": ref_deltas,
+                    "low_precision_calls": sum(call_log["low_precision"].values()),
+                }
+
+            grad_metrics = _relative_l2_and_cosine_stream(
+                (
+                    m.grad if m.grad is not None else torch.zeros_like(m, dtype=torch.float32)
+                    for m in learner.master_parameters
+                ),
+                ref_tensors["ref_grads"],
+                compute_device=stream_dev,
             )
-            pre_masters = [m.detach().cpu().double().clone() for m in learner.master_parameters]
             learner.optimizer.step()
             with torch.no_grad():
                 for param, master in zip(learner.parameters, learner.master_parameters, strict=True):
                     param.copy_(master)
-            flat_delta = torch.cat(
-                [
-                    (m.detach().cpu().double() - pre_m).reshape(-1)
-                    for m, pre_m in zip(learner.master_parameters, pre_masters, strict=True)
-                ]
+            delta_metrics = _relative_l2_and_cosine_stream(
+                (
+                    m.detach() - m_saved.to(device=m.device, dtype=m.dtype)
+                    for m, m_saved in zip(learner.master_parameters, saved_masters, strict=True)
+                ),
+                ref_tensors["ref_deltas"],
+                compute_device=stream_dev,
             )
             return {
-                "loss": float(loss.detach().cpu().item()),
-                "flat_grad": flat_grad,
-                "flat_delta": flat_delta,
+                "loss": loss_val,
+                "canonical_grad": grad_metrics,
+                "one_step_delta_w": delta_metrics,
                 "low_precision_calls": sum(call_log["low_precision"].values()),
             }
 
-        ref_step = _run_grad_and_one_step(set(), None)
-        nvfp4_s1_step = _run_grad_and_one_step({"gate_up_proj", "down_proj"}, None)
+        ref_step = _run_grad_and_one_step(set(), None, ref_tensors=None)
+        nvfp4_s1_step = _run_grad_and_one_step({"gate_up_proj", "down_proj"}, None, ref_tensors=ref_step)
         nvfp4_sq_step = (
-            _run_grad_and_one_step({"gate_up_proj", "down_proj"}, eval_factors)
+            _run_grad_and_one_step({"gate_up_proj", "down_proj"}, eval_factors, ref_tensors=ref_step)
             if eval_factors
             else None
         )
+        del ref_step["ref_grads"], ref_step["ref_deltas"]
 
         # Local single-projection (dX, dW) check under fixed upstream dY
         local_bwd = {}
@@ -716,21 +822,15 @@ def run_diagnostic(args) -> dict:
             "nvfp4_s1_vs_bf16": {
                 "loss": nvfp4_s1_step["loss"],
                 "low_precision_calls": nvfp4_s1_step["low_precision_calls"],
-                "canonical_grad": _relative_l2_and_cosine(nvfp4_s1_step["flat_grad"], ref_step["flat_grad"]),
-                "one_step_delta_w": _relative_l2_and_cosine(
-                    nvfp4_s1_step["flat_delta"], ref_step["flat_delta"]
-                ),
+                "canonical_grad": nvfp4_s1_step["canonical_grad"],
+                "one_step_delta_w": nvfp4_s1_step["one_step_delta_w"],
             },
             "nvfp4_sq_vs_bf16": (
                 {
                     "loss": nvfp4_sq_step["loss"],
                     "low_precision_calls": nvfp4_sq_step["low_precision_calls"],
-                    "canonical_grad": _relative_l2_and_cosine(
-                        nvfp4_sq_step["flat_grad"], ref_step["flat_grad"]
-                    ),
-                    "one_step_delta_w": _relative_l2_and_cosine(
-                        nvfp4_sq_step["flat_delta"], ref_step["flat_delta"]
-                    ),
+                    "canonical_grad": nvfp4_sq_step["canonical_grad"],
+                    "one_step_delta_w": nvfp4_sq_step["one_step_delta_w"],
                 }
                 if nvfp4_sq_step is not None
                 else None
@@ -756,14 +856,12 @@ def run_diagnostic(args) -> dict:
     finally:
         # Unconditionally restore canonical BF16 weights, FP32 masters, identity S=1, and optimizer
         with torch.no_grad():
-            learner.model.load_state_dict(
-                {k: v.to(learner.device) for k, v in saved_model_state.items()}
-            )
-            for m_live, m_saved in zip(learner.master_parameters, saved_masters, strict=True):
-                m_live.data.copy_(m_saved.to(m_live.device))
-                m_live.grad = None
-            for p_live in learner.parameters:
+            for p_live, p_saved in zip(learner.parameters, saved_params, strict=True):
+                p_live.data.copy_(p_saved)
                 p_live.grad = None
+            for m_live, m_saved in zip(learner.master_parameters, saved_masters, strict=True):
+                m_live.data.copy_(m_saved)
+                m_live.grad = None
         learner.optimizer.load_state_dict(saved_opt_state)
         learner.optimizer.zero_grad(set_to_none=True)
         learner.recipe_state.install_smoothing_factors(

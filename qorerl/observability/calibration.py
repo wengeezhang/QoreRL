@@ -393,9 +393,19 @@ def _comparison(value):
         result["factor_mode"] = value["factor_mode"]
     if "max_singleton_layers" in value:
         max_single = value["max_singleton_layers"]
-        if max_single is not None and (not _number(max_single, integer=True) or max_single < 1):
+        if max_single is not None and not _number(max_single, integer=True):
             raise ValueError("invalid max_singleton_layers")
         result["max_singleton_layers"] = max_single
+    if "candidate_projections" in value and value["candidate_projections"] is not None:
+        raw_projs = value["candidate_projections"]
+        if (
+            not isinstance(raw_projs, list)
+            or not raw_projs
+            or any(p not in ("gate_up_proj", "down_proj") for p in raw_projs)
+            or len(set(raw_projs)) != len(raw_projs)
+        ):
+            raise ValueError("invalid comparison candidate_projections")
+        result["candidate_projections"] = list(raw_projs)
     if "alpha_candidates" in value:
         raw_alphas = value["alpha_candidates"]
         if (
