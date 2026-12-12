@@ -448,7 +448,8 @@ class SingleRankGRPOLearner:
         if not samples:
             return CandidatePreparation(None, [])
         if config.discovery_only:
-            return CandidatePreparation(None, outlier_report(samples, config))
+            precision = getattr(self.cfg.recipe, "precision", None)
+            return CandidatePreparation(None, outlier_report(samples, config, precision=precision))
         candidate, evidence = handler.prepare_candidate(
             self.cfg, self.recipe_state, self.recipe_installation, samples
         )

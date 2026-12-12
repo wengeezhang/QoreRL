@@ -1,0 +1,751 @@
+"""Single-checkpoint, fixed-batch native NVFP4 forward + backward diagnostic tool.
+
+Executes four low-cost pre-RL validation checks on one frozen checkpoint and a
+locked trajectory batch (without mutating model weights or running multi-step RL):
+
+1. Phase 0 (Determinism & Norm Alignment):
+   Verifies BF16 self-replay determinism and isolates any fused-RMSNorm vs
+   explicit F.rms_norm + F.linear delta before precision comparisons.
+2. Phase 1 (4-Way Matched-Weight Precision Intervention — R-10):
+   Evaluates BF16, fc1-only NVFP4, fc2-only NVFP4, and full-MLP NVFP4 under
+   matched RMSNorm inputs (S = 1), verifying per-projection call counts and
+   reporting K1, K2, K12, and signed interaction (K12 - K1 - K2).
+3. Phase 2 (Activation / 16x16 Tile Anatomy & Sparse SmoothQuant Gate — R-02/04/05):
+   Measures amax, P95, block-16 dominance occupancy, energy, and 16x16 weight-tile
+   scale inflation / reconstruction relative-L2 / zero-rate separately for gate,
+   up, and down rows; runs selective calibration (preserving 0.6 group consistency
+   and untouched held-out gate) and cross-checks serialized S against evidence.
+4. Phase 3 (Grad-Enabled Dgrad/Wgrad & 1-Step Update Fidelity — R-12):
+   Outside CalibrationReplay's no_grad context, measures both local (dX, dW) under
+   fixed upstream dY and full end-to-end canonical parameter gradients + 1-step
+   optimizer delta-W (relative L2, cosine similarity, nonfinite count) vs BF16.
+
+Supports `--backend megatron` (real Blackwell native TE 2.18 NVFP4) and
+`--backend torch_test` (local CPU dry-run with emulated 2D-16x16 / 1D-1x16 E2M1).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import json
+import math
+from pathlib import Path
+from types import MethodType
+
+import torch
+from torch.nn import functional as F
+
+from qorerl.engines.factory import make_learner_engine
+from qorerl.recipes.calibration import (
+    block_medians,
+    channel_activation_stat,
+    channel_block_occupancy,
+)
+from qorerl.recipes.smoothquant import apply_smoothquant_candidate
+from qorerl.recipes.state import smooth_input, smooth_weight
+from qorerl.training.config import TrainConfig
+from qorerl.training.contracts import TrainingBatch, Trajectory
+
+_E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _emulate_nvfp4_quantize(tensor: torch.Tensor, *, tile_2d: bool) -> tuple[torch.Tensor, dict]:
+    """Reference NVFP4 (FP32 per-tensor scale + E4M3 micro-block scale + E2M1 levels) simulator."""
+    with torch.no_grad():
+        x = tensor.detach().float()
+        orig_shape = x.shape
+        if tile_2d:
+            rows, cols = orig_shape
+            assert rows % 16 == 0 and cols % 16 == 0
+            blocks = x.reshape(rows // 16, 16, cols // 16, 16).permute(0, 2, 1, 3).reshape(-1, 256)
+        else:
+            assert orig_shape[-1] % 16 == 0
+            blocks = x.reshape(-1, 16)
+        global_amax = blocks.abs().amax()
+        if global_amax.item() == 0.0:
+            return tensor.clone(), {"zero_fraction": 1.0, "relative_l2": 0.0, "mean_block_scale": 0.0}
+        # Two-level NVFP4 scaling: global FP32 maps tensor max to 448 * 6, E4M3 encodes per-block max / 6
+        global_encode = 448.0 * 6.0 / global_amax
+        block_amax = blocks.abs().amax(dim=-1, keepdim=True)
+        raw_e4m3 = (block_amax * (global_encode / 6.0)).clamp(0.0, 448.0)
+        q_e4m3 = raw_e4m3.to(torch.float8_e4m3fn).float()
+        eff_scale = (q_e4m3 / global_encode).clamp_min(1e-30)
+        scaled = (blocks.abs() / eff_scale).clamp(0.0, 6.0)
+        levels = torch.tensor(_E2M1_LEVELS, device=x.device, dtype=torch.float32)
+        idx = (scaled.unsqueeze(-1) - levels).abs().argmin(dim=-1)
+        q_mag = levels[idx]
+        q_blocks = torch.copysign(q_mag, blocks) * torch.where(
+            q_e4m3 > 0, eff_scale, torch.zeros_like(eff_scale)
+        )
+        zero_frac = float((q_mag == 0.0).float().mean().item())
+        if tile_2d:
+            rows, cols = orig_shape
+            q_x = (
+                q_blocks.reshape(rows // 16, cols // 16, 16, 16)
+                .permute(0, 2, 1, 3)
+                .reshape(orig_shape)
+            )
+        else:
+            q_x = q_blocks.reshape(orig_shape)
+        denom = torch.linalg.vector_norm(x.double()).item()
+        rel_l2 = (
+            torch.linalg.vector_norm((q_x - x).double()).item() / denom if denom > 0 else 0.0
+        )
+        dequant = q_x.to(tensor.dtype)
+    return dequant + (tensor - tensor.detach()), {
+        "zero_fraction": zero_frac,
+        "relative_l2": float(rel_l2),
+        "mean_block_scale": float(eff_scale.mean().item()),
+    }
+
+
+class _EmulatedNVFP4Autograd(torch.autograd.Function):
+    """CPU dry-run autograd kernel quantizing Fprop, Dgrad, and Wgrad with 2D/1D block-16 E2M1."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        qx, _ = _emulate_nvfp4_quantize(x.reshape(-1, x.shape[-1]), tile_2d=False)
+        qx = qx.reshape_as(x)
+        qw, _ = _emulate_nvfp4_quantize(weight, tile_2d=True)
+        ctx.save_for_backward(x, weight)
+        return F.linear(qx, qw)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight = ctx.saved_tensors
+        g2d = grad_out.reshape(-1, grad_out.shape[-1])
+        qg, _ = _emulate_nvfp4_quantize(g2d, tile_2d=False)
+        qw_t, _ = _emulate_nvfp4_quantize(weight, tile_2d=True)
+        qx, _ = _emulate_nvfp4_quantize(x.reshape(-1, x.shape[-1]), tile_2d=False)
+        grad_x = (qg @ qw_t).reshape_as(x)
+        grad_w = qg.T @ qx
+        return grad_x, grad_w
+
+
+def emulated_nvfp4_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    return _EmulatedNVFP4Autograd.apply(x, weight)
+
+
+def _tensor_kl(cand_logits: torch.Tensor, ref_logits: torch.Tensor, mask: torch.Tensor) -> float:
+    ref_flat = ref_logits[mask].double()
+    cand_flat = cand_logits[mask].double()
+    ref_logp = torch.log_softmax(ref_flat, dim=-1)
+    cand_logp = torch.log_softmax(cand_flat, dim=-1)
+    return float((ref_logp.exp() * (ref_logp - cand_logp)).sum(dim=-1).mean().clamp_min(0.0).item())
+
+
+def _relative_l2_and_cosine(cand: torch.Tensor, ref: torch.Tensor) -> dict:
+    c = cand.detach().double().reshape(-1)
+    r = ref.detach().double().reshape(-1)
+    finite = bool(torch.isfinite(c).all().item() and torch.isfinite(r).all().item())
+    if not finite:
+        return {"finite": False, "relative_l2": None, "cosine": None}
+    r_norm = torch.linalg.vector_norm(r).item()
+    c_norm = torch.linalg.vector_norm(c).item()
+    diff_norm = torch.linalg.vector_norm(c - r).item()
+    rel_l2 = diff_norm / r_norm if r_norm > 0 else (0.0 if diff_norm == 0 else None)
+    cosine = float(torch.dot(c, r).item() / (c_norm * r_norm)) if (c_norm > 0 and r_norm > 0) else 1.0
+    return {"finite": True, "relative_l2": float(rel_l2), "cosine": cosine}
+
+
+@contextlib.contextmanager
+def _projection_intervention(learner, active_projections: set[str], *, capture_dict: dict | None = None):
+    """Route only `active_projections` through low-precision linear while keeping matched RMSNorm."""
+    inst = learner.recipe_installation
+    orig_linear = inst.linear
+    call_counts = {"low_precision": {}, "bf16_bypass": {}}
+
+    if hasattr(inst, "layernorms"):
+        # MegatronRecipeInstallation: hook inst.forward so F.rms_norm is identical across all arms
+        orig_inst_forward = inst.forward
+
+        def hooked_megatron_forward(self_inst, module, x, name):
+            proj = "gate_up_proj" if name.endswith(".mlp.gate_up_proj.weight") else "down_proj"
+            x_norm = self_inst._post_norm_input(module, x, name)
+            if capture_dict is not None and name not in capture_dict:
+                capture_dict[name] = x_norm.detach().reshape(-1, x_norm.shape[-1]).cpu()
+            if proj in active_projections:
+                call_counts["low_precision"][name] = call_counts["low_precision"].get(name, 0) + 1
+                tx = self_inst.state.transform_input(x_norm, name)
+                tw = self_inst.state.transform_weight(module.weight, name)
+                out = orig_linear(tx, tw)
+            else:
+                call_counts["bf16_bypass"][name] = call_counts["bf16_bypass"].get(name, 0) + 1
+                out = F.linear(x_norm, module.weight)
+            return out, None
+
+        inst.forward = MethodType(hooked_megatron_forward, inst)
+        try:
+            yield call_counts
+        finally:
+            inst.forward = orig_inst_forward
+    else:
+        # CPU TestLM fixture: hook layer.mlp._run_proj per layer
+        layers = list(learner.model.model.layers)
+        orig_runs = [layer.mlp._run_proj for layer in layers]
+
+        def make_hook():
+            def hooked_run_proj(self_mlp, module, x, name, installation):
+                proj = "gate_up_proj" if name.endswith(".mlp.gate_up_proj.weight") else "down_proj"
+                if capture_dict is not None and name not in capture_dict:
+                    capture_dict[name] = x.detach().reshape(-1, x.shape[-1]).cpu()
+                if proj in active_projections and name in installation.state.targets:
+                    call_counts["low_precision"][name] = call_counts["low_precision"].get(name, 0) + 1
+                    tx = installation.state.transform_input(x, name)
+                    tw = installation.state.transform_weight(module.weight, name)
+                    return orig_linear(tx, tw)
+                call_counts["bf16_bypass"][name] = call_counts["bf16_bypass"].get(name, 0) + 1
+                return F.linear(x, module.weight)
+
+            return hooked_run_proj
+
+        for layer in layers:
+            layer.mlp._run_proj = MethodType(make_hook(), layer.mlp)
+        try:
+            yield call_counts
+        finally:
+            for layer, orig_fn in zip(layers, orig_runs):
+                layer.mlp._run_proj = orig_fn
+
+
+def _load_or_make_trajectories(
+    learner, trajectories_jsonl: str | None, max_groups: int, vocab_cap: int = 14
+) -> list[Trajectory]:
+    """Load real Long-CoT trajectories from trajectories.jsonl or build deterministic CPU fixture rows."""
+    pv = learner.policy_version
+    if trajectories_jsonl:
+        rows = []
+        with Path(trajectories_jsonl).open(encoding="utf-8") as handle:
+            for line in handle:
+                step_obj = json.loads(line)
+                for item in step_obj.get("trajectories", ()):
+                    p_ids = tuple(int(t) for t in item["prompt_ids"])
+                    r_ids = tuple(int(t) for t in item["response_ids"])
+                    if not r_ids:
+                        continue
+                    rows.append(
+                        Trajectory(
+                            group_id=int(item["group_id"]),
+                            sample_id=int(item["sample_id"]),
+                            prompt_ids=p_ids,
+                            response_ids=r_ids,
+                            behavior_log_probs=tuple(-0.5 for _ in r_ids),
+                            text=str(item.get("text", "")),
+                            finish_reason=str(item.get("finish_reason", "stop")),
+                            policy_version=pv,
+                        )
+                    )
+                if len({r.group_id for r in rows}) >= max_groups:
+                    break
+        keep_gids = sorted({r.group_id for r in rows})[:max_groups]
+        keep_set = set(keep_gids)
+        return [r for r in rows if r.group_id in keep_set]
+
+    # Deterministic 8-group synthetic trajectories for local CPU dry-run
+    out = []
+    for g in range(max_groups):
+        for s in range(2):
+            p_ids = (1, 3 + (g % (vocab_cap - 4)), 4 + ((g + s) % (vocab_cap - 5)))
+            r_ids = tuple(3 + ((g + s + k) % (vocab_cap - 4)) for k in range(20)) + (2,)
+            out.append(
+                Trajectory(
+                    group_id=g,
+                    sample_id=s,
+                    prompt_ids=p_ids,
+                    response_ids=r_ids,
+                    behavior_log_probs=tuple(-0.5 for _ in r_ids),
+                    text="synthetic",
+                    finish_reason="stop",
+                    policy_version=pv,
+                )
+            )
+    return out
+
+
+def _build_padded_tensor_batch(trajectories: list[Trajectory], pad_id: int, device, max_seqs: int = 8):
+    chosen = trajectories[:max_seqs]
+    seqs = [list(t.prompt_ids) + list(t.response_ids) for t in chosen]
+    p_lens = [len(t.prompt_ids) for t in chosen]
+    width = max(len(s) for s in seqs)
+    # Pad sequence length to multiple of 32 for Megatron TE native alignment
+    width = ((width + 31) // 32) * 32
+    ids = torch.full((len(seqs), width), pad_id, dtype=torch.long, device=device)
+    loss_mask = torch.zeros((len(seqs), width), dtype=torch.bool, device=device)
+    logit_mask = torch.zeros((len(seqs), width), dtype=torch.bool, device=device)
+    for row_idx, (seq, plen) in enumerate(zip(seqs, p_lens)):
+        ids[row_idx, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+        # Response prediction positions are [plen - 1, len(seq) - 2] predicting seq[plen : len(seq)]
+        start = max(plen - 1, 0)
+        end = max(len(seq) - 1, start + 1)
+        loss_mask[row_idx, start:end] = True
+        logit_mask[row_idx, : len(seq)] = True
+    return ids, logit_mask, loss_mask
+
+
+def _analyze_weight_tiles_16x16(
+    weight_cpu: torch.Tensor, s_vec: torch.Tensor | None, *, is_fc1: bool
+) -> dict:
+    """Measure 16x16 NVFP4 tile reconstruction relative-L2, zero-rate, and block scale separately."""
+    w_base = weight_cpu.detach().to(torch.bfloat16)
+    w_eval = w_base if s_vec is None else smooth_weight(w_base, s_vec)
+    segments = (
+        {"gate": w_eval[: w_eval.shape[0] // 2], "up": w_eval[w_eval.shape[0] // 2 :]}
+        if is_fc1 and w_eval.shape[0] >= 32 and (w_eval.shape[0] // 2) % 16 == 0
+        else {"full": w_eval}
+    )
+    report = {}
+    for seg_name, seg_w in segments.items():
+        _, stats = _emulate_nvfp4_quantize(seg_w, tile_2d=True)
+        report[seg_name] = stats
+    return report
+
+
+def run_diagnostic(args) -> dict:
+    torch.manual_seed(args.seed)
+    is_cpu = args.backend == "torch_test"
+    block_sz = 32 if is_cpu else 16
+    recipe_opts = (
+        {"allow_layer_expansion": True}
+        if is_cpu
+        else {"precision": "nvfp4", "allow_layer_expansion": True}
+    )
+    cfg = TrainConfig(
+        learner_backend=args.backend,
+        rollout_backend="torch_test",
+        model="cpu-fixture" if is_cpu else args.model,
+        model_revision="main" if is_cpu else args.model_revision,
+        task_id="arithmetic" if is_cpu else "math",
+        seed=args.seed,
+        steps=1,
+        prompts_per_step=args.prompt_groups,
+        group_size=2,
+        learning_rate=1e-5,
+        recipe_id="smoothquant-mlp-v1",
+        recipe_options=recipe_opts,
+        recipe_calibration={
+            "evaluation_scope": "model_logits",
+            "logits_metric": "kl",
+            "sampling_strategy": "balanced",
+            "position_sampling": "strided",
+            "candidate_strategy": "selective",
+            "factor_mode": "both",
+            "alpha": 0.5,
+            "alpha_candidates": [0.25, 0.5],
+            "activation_quantile": args.activation_quantile,
+            "sparse_channel_ratio": args.sparse_channel_ratio,
+            "min_channel_occupancy": args.min_channel_occupancy,
+            "quant_block_size": None,
+            "include_all_fitted": False,
+            "include_fc1_fitted": True,
+            "max_singleton_layers": args.max_singleton_layers,
+            "two_stage_refine_top_layers": args.two_stage_refine_top_layers,
+            "min_factor_log2_drift": 0.25,
+            "min_select_group_improve_fraction": 0.6,
+            "min_relative_improvement": 0.01,
+            "max_rows": args.max_rows,
+            "max_rows_per_group": args.max_rows_per_group,
+        },
+    )
+    learner = make_learner_engine(cfg)
+    if is_cpu:
+        # Install realistic 2D-16x16 / 1D-1x16 NVFP4 emulator on the CPU fixture
+        learner.recipe_installation.linear = emulated_nvfp4_linear
+
+    trajs = _load_or_make_trajectories(
+        learner, args.trajectories_jsonl, max_groups=args.prompt_groups
+    )
+    batch = TrainingBatch(
+        trajectories=list(trajs),
+        rewards=torch.ones(len(trajs), dtype=torch.float32),
+        advantages=torch.zeros(len(trajs), dtype=torch.float32),
+        policy_version=learner.policy_version,
+    )
+    ids, logit_mask, loss_mask = _build_padded_tensor_batch(
+        trajs, learner.pad_id, learner.device, max_seqs=min(len(trajs), args.eval_sequences)
+    )
+
+    # Save exact canonical parameter & optimizer state so Phase 3 leaves checkpoint untouched
+    saved_model_state = {k: v.detach().cpu().clone() for k, v in learner.model.state_dict().items()}
+    saved_opt_state = copy.deepcopy(learner.optimizer.state_dict())
+    was_training = learner.model.training
+    learner.model.eval()
+
+    try:
+        # ---------------- Phase 0: BF16 Self-Replay Determinism & Norm Alignment ----------------
+        captured_activations: dict[str, torch.Tensor] = {}
+        with torch.no_grad():
+            with _projection_intervention(learner, set(), capture_dict=captured_activations) as c_bf16_1:
+                bf16_logits_1 = learner.logits(ids).detach()
+            with _projection_intervention(learner, set()):
+                bf16_logits_2 = learner.logits(ids).detach()
+            learner.recipe_installation.reference_mode = True
+            try:
+                native_ref_logits = learner.logits(ids).detach()
+            finally:
+                learner.recipe_installation.reference_mode = False
+
+        phase0 = {
+            "self_replay_kl": _tensor_kl(bf16_logits_2, bf16_logits_1, logit_mask),
+            "self_replay_l2": _relative_l2_and_cosine(
+                bf16_logits_2[logit_mask], bf16_logits_1[logit_mask]
+            )["relative_l2"],
+            "fused_ref_vs_explicit_rmsnorm_kl": _tensor_kl(
+                native_ref_logits, bf16_logits_1, logit_mask
+            ),
+            "bf16_bypass_calls": sum(c_bf16_1["bf16_bypass"].values()),
+            "low_precision_calls": sum(c_bf16_1["low_precision"].values()),
+        }
+
+        # ---------------- Phase 1: 4-Way Matched-Weight Precision Intervention (R-10) ----------------
+        arms_spec = {
+            "fc1_only_nvfp4": {"gate_up_proj"},
+            "fc2_only_nvfp4": {"down_proj"},
+            "full_mlp_nvfp4": {"gate_up_proj", "down_proj"},
+        }
+        phase1_arms = {}
+        with torch.no_grad():
+            for arm_name, active_set in arms_spec.items():
+                with _projection_intervention(learner, active_set) as call_log:
+                    arm_logits = learner.logits(ids).detach()
+                kl_val = _tensor_kl(arm_logits, bf16_logits_1, logit_mask)
+                l2_cos = _relative_l2_and_cosine(arm_logits[logit_mask], bf16_logits_1[logit_mask])
+                phase1_arms[arm_name] = {
+                    "kl_vs_bf16": kl_val,
+                    "relative_l2_vs_bf16": l2_cos["relative_l2"],
+                    "low_precision_target_count": len(call_log["low_precision"]),
+                    "low_precision_total_calls": sum(call_log["low_precision"].values()),
+                    "bf16_bypass_target_count": len(call_log["bf16_bypass"]),
+                }
+        k1 = phase1_arms["fc1_only_nvfp4"]["kl_vs_bf16"]
+        k2 = phase1_arms["fc2_only_nvfp4"]["kl_vs_bf16"]
+        k12 = phase1_arms["full_mlp_nvfp4"]["kl_vs_bf16"]
+        phase1 = {
+            "arms": phase1_arms,
+            "k1_fc1_only": k1,
+            "k2_fc2_only": k2,
+            "k12_full_mlp": k12,
+            "interaction_k12_minus_k1_minus_k2": float(k12 - k1 - k2),
+        }
+
+        # ---------------- Phase 2: Activation / 16x16 Tile Anatomy & Sparse SQ Gate ----------------
+        anatomy_by_family: dict[str, list[dict]] = {"gate_up_proj": [], "down_proj": []}
+        for t_name in sorted(captured_activations):
+            act = captured_activations[t_name]
+            fam = "gate_up_proj" if t_name.endswith(".mlp.gate_up_proj.weight") else "down_proj"
+            amax_v = channel_activation_stat(act, None)
+            p95_v = channel_activation_stat(act, args.activation_quantile)
+            p95_blk_ratio = p95_v / block_medians(p95_v, block_sz).clamp_min(1e-12)
+            occ_v = channel_block_occupancy(act, block_sz, args.sparse_channel_ratio)
+            rms_energy = float(act.double().square().mean().sqrt().item())
+            persistent_mask = (p95_blk_ratio >= args.sparse_channel_ratio) & (
+                occ_v >= args.min_channel_occupancy
+            )
+            anatomy_by_family[fam].append(
+                {
+                    "target": t_name,
+                    "rows_captured": int(act.shape[0]),
+                    "global_amax_over_mean": float((amax_v.max() / amax_v.mean().clamp_min(1e-12)).item()),
+                    "max_p95_block16_ratio": float(p95_blk_ratio.max().item()),
+                    "max_block16_occupancy": float(occ_v.max().item()),
+                    "persistent_outlier_channels": int(persistent_mask.sum().item()),
+                    "rms_energy": rms_energy,
+                }
+            )
+
+        prep = learner.prepare_candidate(batch, force_refresh=True)
+        comp = prep.comparison or {}
+        ev_by_target = {r["target"]: r for r in prep.evidence}
+
+        # Independently recompute drift & non-identity count from serialized S vs installed S (R-04 check)
+        payload_audit = {}
+        eval_factors: dict[str, torch.Tensor] = {}
+        if prep.candidate is not None:
+            for t_name, raw_vec in prep.candidate["scales"].items():
+                s_cand = torch.tensor(raw_vec, dtype=torch.float32)
+                s_cur = learner.recipe_state.smoothing_factors.get(t_name, torch.ones_like(s_cand))
+                recomp_drift = float(torch.log2(s_cand.double() / s_cur.double()).abs().max().item())
+                recomp_non_id = int((s_cand != 1.0).sum().item())
+                ev_row = ev_by_target.get(t_name, {})
+                payload_audit[t_name] = {
+                    "recomputed_log2_drift": recomp_drift,
+                    "evidence_log2_drift": ev_row.get("max_factor_log2_drift"),
+                    "recomputed_non_identity_channels": recomp_non_id,
+                    "evidence_non_identity_channels": ev_row.get("non_identity_channels"),
+                    "matches_evidence": (
+                        math.isclose(
+                            recomp_drift,
+                            float(ev_row.get("max_factor_log2_drift", -1.0)),
+                            rel_tol=1e-5,
+                            abs_tol=1e-6,
+                        )
+                        and recomp_non_id == ev_row.get("non_identity_channels")
+                    ),
+                }
+                eval_factors[t_name] = s_cand
+        else:
+            # If gate rejected all candidates, synthesize one non-identity fc1 factor from captured
+            # persistent channels (shadow-only) so Phase 2 tile & Phase 3 gradient sensitivity still run
+            for item in anatomy_by_family["gate_up_proj"]:
+                t_name = item["target"]
+                act = captured_activations[t_name]
+                p95_v = channel_activation_stat(act, args.activation_quantile)
+                p95_ratio = p95_v / block_medians(p95_v, block_sz).clamp_min(1e-12)
+                if p95_ratio.max().item() > 1.05:
+                    s_shadow = torch.ones(act.shape[1], dtype=torch.float32)
+                    top_c = int(p95_ratio.argmax().item())
+                    s_shadow[top_c] = float(max(p95_ratio[top_c].item() ** 0.25, 1.25))
+                    eval_factors[t_name] = s_shadow
+                    break
+
+        tile_comparison = {}
+        for t_name, s_vec in list(eval_factors.items())[:4]:
+            w_cpu = learner.recipe_installation.weights[t_name].detach().cpu()
+            is_fc1 = t_name.endswith(".mlp.gate_up_proj.weight")
+            tile_comparison[t_name] = {
+                "s_identity": _analyze_weight_tiles_16x16(w_cpu, None, is_fc1=is_fc1),
+                "s_evaluated": _analyze_weight_tiles_16x16(w_cpu, s_vec, is_fc1=is_fc1),
+            }
+
+        phase2 = {
+            "calibration_status": comp.get("status"),
+            "calibration_reason": comp.get("reason"),
+            "selected_candidate": comp.get("selected_candidate"),
+            "select_current_kl": comp.get("select_current_kl"),
+            "select_candidate_kl": comp.get("select_candidate_kl"),
+            "heldout_current_kl": comp.get("current_kl"),
+            "heldout_candidate_kl": comp.get("candidate_kl"),
+            "heldout_kl_relative_improvement": comp.get("kl_relative_improvement"),
+            "candidate_count": len(comp.get("candidates", ())),
+            "payload_evidence_audit": payload_audit,
+            "evaluation_factors_source": (
+                "proposed_candidate" if prep.candidate is not None else "shadow_probe"
+            ),
+            "anatomy_summary": {
+                fam: {
+                    "target_count": len(items),
+                    "targets_with_persistent_channels": sum(
+                        1 for it in items if it["persistent_outlier_channels"] > 0
+                    ),
+                    "total_persistent_channels": sum(it["persistent_outlier_channels"] for it in items),
+                    "max_p95_block16_ratio": max(
+                        (it["max_p95_block16_ratio"] for it in items), default=0.0
+                    ),
+                }
+                for fam, items in anatomy_by_family.items()
+            },
+            "tile_16x16_reconstruction": tile_comparison,
+        }
+
+        # ---------------- Phase 3: Grad-Enabled Dgrad/Wgrad & 1-Step Update Fidelity (R-12) ----------------
+        def _run_grad_and_one_step(active_projs: set[str], s_override: dict[str, torch.Tensor] | None):
+            learner.model.load_state_dict(
+                {k: v.to(learner.device) for k, v in saved_model_state.items()}
+            )
+            learner.optimizer.load_state_dict(copy.deepcopy(saved_opt_state))
+            base_factors = {
+                k: torch.ones_like(v) for k, v in learner.recipe_state.smoothing_factors.items()
+            }
+            learner.recipe_state.install_smoothing_factors(base_factors)
+            if s_override:
+                apply_smoothquant_candidate(learner.recipe_state, s_override)
+
+            learner.optimizer.zero_grad(set_to_none=True)
+            with torch.enable_grad():
+                with _projection_intervention(learner, active_projs) as call_log:
+                    logits = learner.logits(ids)
+                    targets = torch.roll(ids, shifts=-1, dims=1)
+                    per_tok = F.cross_entropy(
+                        logits.float().reshape(-1, logits.shape[-1]),
+                        targets.reshape(-1),
+                        reduction="none",
+                    ).reshape_as(ids)
+                    loss = per_tok[loss_mask].mean()
+                    loss.backward()
+
+            grads = {}
+            pre_weights = {}
+            for p_name, param in learner.model.named_parameters():
+                if param.grad is not None:
+                    grads[p_name] = param.grad.detach().cpu().clone()
+                    pre_weights[p_name] = param.detach().cpu().clone()
+            # Note: Megatron SingleRankLearner may accumulate into master FP32 grads via hook
+            if not grads and hasattr(learner, "_main_params"):
+                for idx_p, m_param in enumerate(getattr(learner, "_main_params", ())):
+                    if getattr(m_param, "grad", None) is not None:
+                        grads[f"master_param_{idx_p}"] = m_param.grad.detach().cpu().clone()
+                for p_name, param in learner.model.named_parameters():
+                    pre_weights[p_name] = param.detach().cpu().clone()
+
+            learner.optimizer.step()
+            deltas = {}
+            for p_name, param in learner.model.named_parameters():
+                if p_name in pre_weights:
+                    deltas[p_name] = (param.detach().cpu() - pre_weights[p_name]).double()
+            flat_grad = (
+                torch.cat([g.double().reshape(-1) for _, g in sorted(grads.items())])
+                if grads
+                else torch.zeros(1, dtype=torch.float64)
+            )
+            flat_delta = (
+                torch.cat([d.reshape(-1) for _, d in sorted(deltas.items())])
+                if deltas
+                else torch.zeros(1, dtype=torch.float64)
+            )
+            return {
+                "loss": float(loss.detach().cpu().item()),
+                "flat_grad": flat_grad,
+                "flat_delta": flat_delta,
+                "low_precision_calls": sum(call_log["low_precision"].values()),
+            }
+
+        ref_step = _run_grad_and_one_step(set(), None)
+        nvfp4_s1_step = _run_grad_and_one_step({"gate_up_proj", "down_proj"}, None)
+        nvfp4_sq_step = (
+            _run_grad_and_one_step({"gate_up_proj", "down_proj"}, eval_factors)
+            if eval_factors
+            else None
+        )
+
+        # Local single-projection (dX, dW) check under fixed upstream dY
+        local_bwd = {}
+        if eval_factors:
+            probe_target, probe_s = next(iter(eval_factors.items()))
+            w_orig = learner.recipe_installation.weights[probe_target].detach()
+            x_orig = captured_activations[probe_target][:32].to(w_orig.device, dtype=torch.bfloat16)
+            torch.manual_seed(args.seed + 99)
+            dy = torch.randn((x_orig.shape[0], w_orig.shape[0]), device=w_orig.device, dtype=torch.bfloat16)
+
+            def _local_grads(use_quant: bool, s_vec: torch.Tensor | None):
+                x_leaf = x_orig.clone().requires_grad_(True)
+                w_leaf = w_orig.clone().requires_grad_(True)
+                with torch.enable_grad():
+                    tx = x_leaf if s_vec is None else smooth_input(x_leaf, s_vec.to(x_leaf.device))
+                    tw = w_leaf if s_vec is None else smooth_weight(w_leaf, s_vec.to(w_leaf.device))
+                    y = learner.recipe_installation.linear(tx, tw) if use_quant else F.linear(tx, tw)
+                    y.backward(dy)
+                return x_leaf.grad.detach().cpu(), w_leaf.grad.detach().cpu()
+
+            dx_bf16, dw_bf16 = _local_grads(False, None)
+            dx_s1, dw_s1 = _local_grads(True, None)
+            dx_sq, dw_sq = _local_grads(True, probe_s)
+            local_bwd = {
+                "target": probe_target,
+                "nvfp4_s1_vs_bf16": {
+                    "dX": _relative_l2_and_cosine(dx_s1, dx_bf16),
+                    "dW": _relative_l2_and_cosine(dw_s1, dw_bf16),
+                },
+                "nvfp4_sq_vs_bf16": {
+                    "dX": _relative_l2_and_cosine(dx_sq, dx_bf16),
+                    "dW": _relative_l2_and_cosine(dw_sq, dw_bf16),
+                },
+            }
+
+        phase3 = {
+            "bf16_loss": ref_step["loss"],
+            "nvfp4_s1_vs_bf16": {
+                "loss": nvfp4_s1_step["loss"],
+                "low_precision_calls": nvfp4_s1_step["low_precision_calls"],
+                "canonical_grad": _relative_l2_and_cosine(nvfp4_s1_step["flat_grad"], ref_step["flat_grad"]),
+                "one_step_delta_w": _relative_l2_and_cosine(
+                    nvfp4_s1_step["flat_delta"], ref_step["flat_delta"]
+                ),
+            },
+            "nvfp4_sq_vs_bf16": (
+                {
+                    "loss": nvfp4_sq_step["loss"],
+                    "low_precision_calls": nvfp4_sq_step["low_precision_calls"],
+                    "canonical_grad": _relative_l2_and_cosine(
+                        nvfp4_sq_step["flat_grad"], ref_step["flat_grad"]
+                    ),
+                    "one_step_delta_w": _relative_l2_and_cosine(
+                        nvfp4_sq_step["flat_delta"], ref_step["flat_delta"]
+                    ),
+                }
+                if nvfp4_sq_step is not None
+                else None
+            ),
+            "local_projection_backward": local_bwd,
+        }
+
+        report = {
+            "schema": 1,
+            "backend": args.backend,
+            "model": cfg.model,
+            "seed": args.seed,
+            "phase0_determinism": phase0,
+            "phase1_precision_interventions": phase1,
+            "phase2_anatomy_and_smoothquant": phase2,
+            "phase3_backward_and_update_fidelity": phase3,
+        }
+        if args.output:
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        return report
+    finally:
+        # Unconditionally restore canonical weights, identity S=1, optimizer state, and mode
+        learner.model.load_state_dict(
+            {k: v.to(learner.device) for k, v in saved_model_state.items()}
+        )
+        learner.optimizer.load_state_dict(saved_opt_state)
+        learner.optimizer.zero_grad(set_to_none=True)
+        learner.recipe_state.install_smoothing_factors(
+            {k: torch.ones_like(v) for k, v in learner.recipe_state.smoothing_factors.items()}
+        )
+        learner.model.train(was_training)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--backend", choices=("megatron", "torch_test"), default="megatron")
+    p.add_argument("--model", default="Qwen/Qwen3-8B")
+    p.add_argument("--model-revision", default="b968826d9c46dd6066d109eabc6255188de91218")
+    p.add_argument("--trajectories-jsonl", default=None)
+    p.add_argument("--output", default=None)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--prompt-groups", type=int, default=8)
+    p.add_argument("--eval-sequences", type=int, default=8)
+    p.add_argument("--max-rows", type=int, default=1024)
+    p.add_argument("--max-rows-per-group", type=int, default=128)
+    p.add_argument("--activation-quantile", type=float, default=0.95)
+    p.add_argument("--sparse-channel-ratio", type=float, default=4.0)
+    p.add_argument("--min-channel-occupancy", type=float, default=0.5)
+    p.add_argument("--max-singleton-layers", type=int, default=12)
+    p.add_argument("--two-stage-refine-top-layers", type=int, default=4)
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    report = run_diagnostic(args)
+    p1 = report["phase1_precision_interventions"]
+    p2 = report["phase2_anatomy_and_smoothquant"]
+    p3 = report["phase3_backward_and_update_fidelity"]
+    print(
+        json.dumps(
+            {
+                "backend": report["backend"],
+                "self_replay_kl": report["phase0_determinism"]["self_replay_kl"],
+                "k1_fc1_only": p1["k1_fc1_only"],
+                "k2_fc2_only": p1["k2_fc2_only"],
+                "k12_full_mlp": p1["k12_full_mlp"],
+                "interaction_k12_minus_k1_minus_k2": p1["interaction_k12_minus_k1_minus_k2"],
+                "calibration_status": p2["calibration_status"],
+                "selected_candidate": p2["selected_candidate"],
+                "heldout_kl_gain": p2["heldout_kl_relative_improvement"],
+                "nvfp4_s1_grad_cosine": p3["nvfp4_s1_vs_bf16"]["canonical_grad"]["cosine"],
+                "nvfp4_sq_grad_cosine": (
+                    p3["nvfp4_sq_vs_bf16"]["canonical_grad"]["cosine"]
+                    if p3["nvfp4_sq_vs_bf16"] is not None
+                    else None
+                ),
+            },
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

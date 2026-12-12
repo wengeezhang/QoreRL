@@ -271,7 +271,7 @@ def prepare_smoothquant_candidate(
     gain. First activation also requires an outlier in the authorized base scope.
     """
     if config.discovery_only:
-        return {}, outlier_report(samples, config)
+        return {}, outlier_report(samples, config, precision=precision)
     if (
         not isinstance(weights, Mapping)
         or not weights

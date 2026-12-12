@@ -425,20 +425,20 @@ def activation_windows(
 
 
 @torch.no_grad()
-def outlier_report(samples, config):
+def outlier_report(samples, config, *, precision: str | None = None):
     """Score named BF16 [token, channel] activations without requiring model weights or a recipe.
 
     Discovery-only windows use all bounded rows. When a caller also plans to
     evaluate a candidate, the scorer reserves a disjoint held-out suffix.
     """
-    return [event for _, _, _, event in activation_windows(samples, config)]
+    return [event for _, _, _, event in activation_windows(samples, config, precision=precision)]
 
 
-def discover(samples, config):
+def discover(samples, config, *, precision: str | None = None):
     """Return the selected module names and scores for an activation window."""
     return {
         event["target"]: event["outlier_score"]
-        for event in outlier_report(samples, config)
+        for event in outlier_report(samples, config, precision=precision)
         if event["status"] == "discovered"
     }
 

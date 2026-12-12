@@ -1428,6 +1428,7 @@ def test_recipe_state_identity_smoothing_bypass_avoids_noop_transforms():
 
     assert torch.equal(x1.grad, x2.grad)
     assert torch.equal(w1.grad, w2.grad)
+    assert torch.equal(w1.detach(), w_snapshot)
     assert torch.equal(w_fc1, w_snapshot)
 
 
@@ -1833,3 +1834,184 @@ def test_codex_m0023_counterexamples_16x16_occupancy_deadzone_and_refinement(mon
         "only_L0_fc1:power_of_two@a0.5",
     ):
         assert expected_label in labels_all, f"Missing Stage-2 winner {expected_label} in {labels_all}"
+
+
+def test_codex_m0025_winner_evidence_discovery_precision_isolation_and_greedy_pair():
+    """Verify M0025 fixes: winner evidence backfill, MXFP8 discovery precision, isolation, greedy pair."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import patch
+
+    from qorerl.observability.calibration import _evidence
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.smoothquant import prepare_smoothquant_candidate
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    bf = torch.bfloat16
+    # 1) R-02: discovery_only respects precision='mxfp8' (block 32, rejecting explicit block 16)
+    rows = torch.ones((20, 32), dtype=bf)
+    rows[:, 1:16] = 0.01
+    t_down = "model.layers.1.mlp.down_proj.weight"
+    cfg_auto = CalibrationConfig(discovery_only=True, sparse_channel_ratio=4.0, quant_block_size=None)
+    _, rep_auto = prepare_smoothquant_candidate({}, {t_down: rows}, {}, cfg_auto, precision="mxfp8")
+    assert rep_auto[0]["status"] == "not_selected"
+    cfg_bad = CalibrationConfig(discovery_only=True, sparse_channel_ratio=4.0, quant_block_size=16)
+    with pytest.raises(ValueError, match="MXFP8 block size 32"):
+        prepare_smoothquant_candidate({}, {t_down: rows}, {}, cfg_bad, precision="mxfp8")
+
+    class SyntheticReplay:
+        fit_indices = list(range(20))
+        heldout_indices = [22, 23]
+        select_group_ids = [13, 14]
+        fit_rows, select_rows, heldout_rows = 20, 2, 2
+        reference_execution = "cpu_fixture"
+
+        def __init__(self, samples, distance):
+            self.samples, self.distance = samples, distance
+            self.boundaries, self.holds = set(), 0
+
+        def run_splits(self, **_kw):
+            raise AssertionError("expected selective replay")
+
+        def run_selective(
+            self,
+            *,
+            reference,
+            state,
+            collect_inputs,
+            need_select,
+            need_heldout,
+            record_prefix_layers,
+            start_layer,
+        ):
+            self.boundaries.update(record_prefix_layers)
+            if state is not None and need_heldout:
+                self.holds += 1
+            if state is not None:
+                assert start_layer in self.boundaries
+            d = 0.0 if reference else (1.0 if state is None else self.distance(state.smoothing_factors))
+            logits = torch.tensor([[1.0, d], [1.0, d]])
+            return (
+                self.samples if collect_inputs else {},
+                logits if need_select else torch.empty(0, 0),
+                logits if need_heldout else torch.empty(0, 0),
+            )
+
+    def mk_cfg(**kw):
+        cal = dict(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            factor_mode="both",
+            alpha=0.5,
+            alpha_candidates=(0.25, 0.5),
+            sparse_channel_ratio=4.0,
+            activation_quantile=0.95,
+            min_channel_occupancy=0.5,
+            min_factor_log2_drift=0.25,
+            min_select_group_improve_fraction=0.6,
+            max_singleton_layers=12,
+            two_stage_refine_top_layers=4,
+            include_all_fitted=False,
+            include_fc1_fitted=True,
+            sampling_strategy="balanced",
+        )
+        return NS(calibration=CalibrationConfig(**(cal | kw)), model="synthetic", model_revision="v1")
+
+    # 2) R-04: Winner evidence backfill matches winning payload (drift 0.75, non-identity count 1)
+    st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w = torch.ones((64, 32), dtype=bf)
+    name = st.add_target(0, w, projection="gate_up_proj")
+    x = torch.ones((24, 32), dtype=bf)
+    x[:, 0] = 8.0
+    x[:2, 1] = 100.0
+    x[20:, 2] = 100.0
+    rp1 = SyntheticReplay({name: x}, lambda f: abs(f[name][0].item() - 8.0**0.25))
+    res1 = sm.prepare_candidate(mk_cfg(), st, NS(weights={name: w}), rp1)
+    ev1 = _evidence(res1.evidence[0])
+    s1 = torch.tensor(res1.candidate["scales"][name])
+    assert ev1["alpha"] == pytest.approx(0.25)
+    assert ev1["max_factor_log2_drift"] == pytest.approx(float(s1.log2().abs().max()))
+
+    x2 = x.clone()
+    w2 = w.clone()
+    x2[:, 0] = 4.0
+    w2[:, 0] = 2.5
+    x2[:, 1] = 16.0
+    rp2 = SyntheticReplay({name: x2}, lambda f: abs(f[name][0].item() - 1.0) + abs(f[name][1].item() - 4.0))
+    res2 = sm.prepare_candidate(mk_cfg(), st, NS(weights={name: w2}), rp2)
+    ev2 = _evidence(res2.evidence[0])
+    s2 = torch.tensor(res2.candidate["scales"][name])
+    assert int((s2 != 1).sum()) == 1
+    assert ev2["non_identity_channels"] == 1 and ev2["masked_channels"] == 2
+
+    # 3) R-07: Invalid sibling isolation keeps valid Stage-1 winner across secondary spec
+    st3 = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w3 = torch.ones((64, 32), dtype=bf)
+    winner = st3.add_target(0, w3, projection="gate_up_proj")
+    sibling = st3.add_target(1, w3, projection="gate_up_proj")
+    x3 = torch.ones((24, 32), dtype=bf)
+    x3[:, 0] = 8.0
+    orig_fit = sm._fit_joint_factors
+
+    def injected_fit(*a, **kw):
+        factors, ev = orig_fit(*a, **kw)
+        if kw["power_of_two"] and kw["alpha"] == 0.25:
+            del factors[sibling]
+            next(row for row in ev if row["target"] == sibling).update(status="invalid_candidate")
+        return factors, ev
+
+    def eval_winner_specs():
+        rp_s = SyntheticReplay({winner: x3, sibling: x3}, lambda f: 0.01 if f[winner][0] > 1 else 1.1)
+        out = sm.prepare_candidate(mk_cfg(), st3, NS(weights={winner: w3, sibling: w3}), rp_s)
+        return {c["label"] for c in out.comparison["candidates"] if c["targets"] == [winner]}
+
+    base_specs = eval_winner_specs()
+    with patch.object(sm, "_fit_joint_factors", injected_fit):
+        isolated_specs = eval_winner_specs()
+    assert base_specs == isolated_specs and "only_L0_fc1:power_of_two@a0.25" in isolated_specs
+
+    # 4) R-09: Bounded greedy stepwise subset finds optimal 2-layer pair when 3-layer union degrades
+    st4 = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    names4 = [st4.add_target(i, w3, projection="gate_up_proj") for i in range(3)]
+
+    def pair_delta(f):
+        subset = tuple(i for i, n in enumerate(names4) if f[n][0] > 1)
+        return {(0,): 0.4, (1,): 0.5, (2,): 0.6, (0, 1): 0.0}.get(subset, 1.2)
+
+    rp4 = SyntheticReplay(dict.fromkeys(names4, x3), pair_delta)
+    out4 = sm.prepare_candidate(mk_cfg(), st4, NS(weights=dict.fromkeys(names4, w3)), rp4)
+    sizes4 = sorted({len(rec["targets"]) for rec in out4.comparison["candidates"]})
+    assert sizes4 == [1, 2, 3] and rp4.holds == 1
+    assert out4.comparison["targets"] == names4[:2]
+
+
+def test_single_checkpoint_nvfp4_diagnostic_dryrun_covers_all_four_phases(tmp_path):
+    """End-to-end CPU dry-run of scripts/b200/diagnose_nvfp4_checkpoint.py covering Phases 0..3."""
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts/b200/diagnose_nvfp4_checkpoint.py"
+    spec = importlib.util.spec_from_file_location("diagnose_nvfp4_checkpoint", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_json = tmp_path / "diag_report.json"
+    args = mod.build_parser().parse_args(["--backend", "torch_test", "--output", str(out_json)])
+    report = mod.run_diagnostic(args)
+
+    assert out_json.exists()
+    assert report["phase0_determinism"]["self_replay_kl"] == 0.0
+    p1 = report["phase1_precision_interventions"]
+    assert p1["arms"]["fc1_only_nvfp4"]["low_precision_target_count"] == 3
+    assert p1["arms"]["fc2_only_nvfp4"]["low_precision_target_count"] == 3
+    assert p1["arms"]["full_mlp_nvfp4"]["low_precision_target_count"] == 6
+    assert p1["interaction_k12_minus_k1_minus_k2"] == pytest.approx(
+        p1["k12_full_mlp"] - p1["k1_fc1_only"] - p1["k2_fc2_only"]
+    )
+    p2 = report["phase2_anatomy_and_smoothquant"]
+    for audit_row in p2["payload_evidence_audit"].values():
+        assert audit_row["matches_evidence"] is True
+    p3 = report["phase3_backward_and_update_fidelity"]
+    assert p3["nvfp4_s1_vs_bf16"]["canonical_grad"]["finite"] is True
+    assert p3["nvfp4_s1_vs_bf16"]["one_step_delta_w"]["finite"] is True
+    assert p3["local_projection_backward"]["nvfp4_s1_vs_bf16"]["dW"]["finite"] is True

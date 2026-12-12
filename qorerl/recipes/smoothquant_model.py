@@ -175,19 +175,19 @@ def _build_two_stage_pool(
     primary_spec,
     live_outliers=None,
 ):
-    """Build the mixed Stage-1 singleton pool across fc1_primary_spec and primary_spec."""
+    """Build the mixed Stage-1 singleton pool, isolating any per-target invalid fits."""
     combined_factors = {}
     combined_ev_by_target = {}
     for spec_key, is_fc1_spec in ((fc1_primary_spec, True), (primary_spec, False)):
         s_factors, s_ev = mode_fits.get(spec_key, ({}, []))
-        if any(r["status"] == "invalid_candidate" for r in s_ev):
-            continue
+        invalid_targets = {r["target"] for r in s_ev if r["status"] == "invalid_candidate"}
         for n, f in s_factors.items():
-            if n.endswith(".mlp.gate_up_proj.weight") == is_fc1_spec:
+            if n not in invalid_targets and n.endswith(".mlp.gate_up_proj.weight") == is_fc1_spec:
                 combined_factors[n] = f
         for r in s_ev:
-            if r["target"].endswith(".mlp.gate_up_proj.weight") == is_fc1_spec:
-                combined_ev_by_target[r["target"]] = r
+            t = r["target"]
+            if t not in invalid_targets and t.endswith(".mlp.gate_up_proj.weight") == is_fc1_spec:
+                combined_ev_by_target[t] = r
     if not combined_factors:
         return []
     combined_ordered = sorted(combined_factors, key=lambda n: (_layer_index(n), n))
@@ -1060,12 +1060,17 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
 
         # Selective mode: screen candidates on select_logits only (unless evaluate_all_heldout=True),
         # then evaluate the single select winner once on the locked held-out split.
-        all_invalid = all(any(r["status"] == "invalid_candidate" for r in ev) for _, ev in mode_fits.values())
-        any_factors = any(bool(fitted) for fitted, _ in mode_fits.values())
-        if all_invalid or not any_factors:
+        any_invalid_fit = any(
+            any(r["status"] == "invalid_candidate" for r in ev) for _, ev in mode_fits.values()
+        )
+        any_factors = any(
+            any(n not in {r["target"] for r in ev if r["status"] == "invalid_candidate"} for n in fitted)
+            for fitted, ev in mode_fits.values()
+        )
+        if not any_factors:
             comparison.update(
-                status="invalid_candidate" if all_invalid else "no_candidate",
-                reason="invalid_fitted_factor" if all_invalid else "no_changed_factors",
+                status="invalid_candidate" if any_invalid_fit else "no_candidate",
+                reason="invalid_fitted_factor" if any_invalid_fit else "no_changed_factors",
             )
             for row in evidence:
                 if row["status"] == "fitted":
@@ -1080,9 +1085,13 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
         candidate_records = []
         candidate_payloads = {}
         candidate_alphas = {}
+        candidate_specs = {}
+        evaluated_singletons = set()
         eval_all_heldout = bool(config.evaluate_all_heldout)
 
         def _score_candidate(label, kind, mode, alpha_val, subset_factors):
+            if kind == "single_layer":
+                evaluated_singletons.update(subset_factors)
             merged = state.smoothing_factors | subset_factors
             digest = smoothing_factor_digest(merged)
             if digest not in evaluated_by_digest:
@@ -1141,6 +1150,7 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
             candidate_records.append(record)
             candidate_payloads[label] = subset_factors
             candidate_alphas[label] = alpha_val
+            candidate_specs[label] = (mode, alpha_val)
             return record
 
         select_key = "select_kl" if use_kl else "select_relative_l2"
@@ -1152,6 +1162,7 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
 
         stage1_targets_by_spec = {}
         stage1_improving_by_spec = {}
+        stage1_scores_by_spec = {}
         refine_targets = None
         if two_stage and stage1_pool:
             stage1_scored = []
@@ -1174,6 +1185,7 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                 )
                 if rec["status"] == "evaluated":
                     stage1_scored.append((rec[select_key], _layer_index(name), name))
+                    stage1_scores_by_spec.setdefault(t_spec, {})[name] = rec[select_key]
                     if rec[select_key] < select_baseline:
                         stage1_improving_by_spec.setdefault(t_spec, []).append(name)
             if stage1_scored:
@@ -1184,13 +1196,18 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
 
         for mode, alpha_val in ordered_specs:
             spec_key = (mode, alpha_val)
-            mode_factors, mode_ev = mode_fits[spec_key]
-            if any(r["status"] == "invalid_candidate" for r in mode_ev) or not mode_factors:
+            raw_mode_factors, mode_ev = mode_fits[spec_key]
+            spec_invalid = {r["target"] for r in mode_ev if r["status"] == "invalid_candidate"}
+            mode_factors = {n: f for n, f in raw_mode_factors.items() if n not in spec_invalid}
+            if not mode_factors:
                 continue
             ordered = sorted(mode_factors, key=lambda n: (_layer_index(n), n))
+            singleton_scores = dict(stage1_scores_by_spec.get(spec_key, {}))
             if two_stage:
                 already = set(stage1_targets_by_spec.get(spec_key, ()))
-                improving = list(stage1_improving_by_spec.get(spec_key, ()))
+                improving = [
+                    n for n in stage1_improving_by_spec.get(spec_key, ()) if n in mode_factors
+                ]
                 if refine_targets is not None:
                     singleton_targets = [
                         name
@@ -1207,10 +1224,10 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     singleton_targets = [
                         name
                         for name in mode_singletons[spec_key][: config.two_stage_refine_top_layers]
-                        if name not in already
+                        if name not in already and name in mode_factors
                     ]
             else:
-                singleton_targets = mode_singletons[spec_key]
+                singleton_targets = [n for n in mode_singletons[spec_key] if n in mode_factors]
                 improving = []
             for name in singleton_targets:
                 rec = _score_candidate(
@@ -1226,26 +1243,61 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     alpha_val,
                     {name: mode_factors[name]},
                 )
-                if rec["status"] == "evaluated" and rec[select_key] < select_baseline:
-                    improving.append(name)
+                if rec["status"] == "evaluated":
+                    singleton_scores[name] = rec[select_key]
+                    if rec[select_key] < select_baseline:
+                        improving.append(name)
             improving = sorted(set(improving), key=lambda n: (_layer_index(n), n))
             if 2 <= len(improving) < len(ordered) or (
                 not config.include_all_fitted and len(improving) >= 2
             ):
-                _score_candidate(
-                    _candidate_label(
+                # Bounded greedy stepwise subset evaluation on select (max 4 intermediate additions)
+                # so non-additive degradation from weaker members cannot hide a strong pair/triple.
+                ranked_imp = sorted(
+                    improving,
+                    key=lambda n: (singleton_scores.get(n, select_baseline), _layer_index(n), n),
+                )
+                greedy = [ranked_imp[0]]
+                best_greedy_score = singleton_scores.get(ranked_imp[0], select_baseline)
+                evaluated_full_improving = False
+                for step_idx, nxt in enumerate(ranked_imp[1:5], start=1):
+                    trial = sorted(greedy + [nxt], key=lambda n: (_layer_index(n), n))
+                    is_full_imp = len(trial) == len(improving)
+                    base_lbl = "positive_subset" if is_full_imp else f"positive_step{step_idx}"
+                    if is_full_imp:
+                        evaluated_full_improving = True
+                    trial_rec = _score_candidate(
+                        _candidate_label(
+                            base_lbl,
+                            mode,
+                            config.factor_mode,
+                            alpha=alpha_val,
+                            multi_alpha=multi_alpha,
+                        ),
                         "positive_subset",
                         mode,
-                        config.factor_mode,
-                        alpha=alpha_val,
-                        multi_alpha=multi_alpha,
-                    ),
-                    "positive_subset",
-                    mode,
-                    alpha_val,
-                    {name: mode_factors[name] for name in improving},
-                )
-            if config.include_fc1_fitted and uses_full_mlp:
+                        alpha_val,
+                        {name: mode_factors[name] for name in trial},
+                    )
+                    if trial_rec["status"] == "evaluated" and trial_rec[select_key] < best_greedy_score:
+                        greedy.append(nxt)
+                        best_greedy_score = trial_rec[select_key]
+                if not evaluated_full_improving:
+                    _score_candidate(
+                        _candidate_label(
+                            "positive_subset",
+                            mode,
+                            config.factor_mode,
+                            alpha=alpha_val,
+                            multi_alpha=multi_alpha,
+                        ),
+                        "positive_subset",
+                        mode,
+                        alpha_val,
+                        {name: mode_factors[name] for name in improving},
+                    )
+            fc1_has_invalid = any(t.endswith(".mlp.gate_up_proj.weight") for t in spec_invalid)
+            if config.include_fc1_fitted and uses_full_mlp and not fc1_has_invalid:
                 fc1_factors = {
                     name: mode_factors[name]
                     for name in ordered
@@ -1265,7 +1317,7 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                         alpha_val,
                         fc1_factors,
                     )
-            if config.include_all_fitted and len(ordered) > 1:
+            if config.include_all_fitted and len(ordered) > 1 and not spec_invalid:
                 _score_candidate(
                     _candidate_label(
                         "all_fitted",
@@ -1426,16 +1478,73 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
         chosen_targets = set(comparison["targets"]) if accepted else set()
         selected_factors = candidate_payloads[winner["label"]] if accepted else None
         selected_alpha = candidate_alphas[winner["label"]] if accepted else None
+        winner_spec = candidate_specs.get(winner["label"])
+        winner_payload = candidate_payloads.get(winner["label"], {})
+        winner_ev_by_target = (
+            {r["target"]: r for r in mode_fits[winner_spec][1]}
+            if winner_spec in mode_fits
+            else {}
+        )
+        min_drift = float(config.min_factor_log2_drift or 0.0)
         for row in evidence:
             target = row["target"]
+            spec_row = winner_ev_by_target.get(target)
             if accepted and target in chosen_targets:
+                if spec_row is not None:
+                    for dkey in (
+                        "masked_channels",
+                        "non_identity_channels",
+                        "max_factor_log2_drift",
+                        "block_outlier_score",
+                        "max_channel_occupancy",
+                    ):
+                        if dkey in spec_row:
+                            row[dkey] = spec_row[dkey]
+                cand_s = selected_factors.get(target)
+                if cand_s is not None:
+                    cur_s = state.smoothing_factors.get(target, torch.ones_like(cand_s))
+                    row["non_identity_channels"] = int((cand_s != 1.0).sum().item())
+                    row["max_factor_log2_drift"] = float(
+                        torch.log2(cand_s.double() / cur_s.double()).abs().max().item()
+                    )
                 row.update(
                     status="proposed",
                     reason="selective_logits_kl_gate_passed" if use_kl else "selective_logits_gate_passed",
                     **({"alpha": selected_alpha} if selected_alpha is not None else {}),
                 )
+            elif winner.get("selected") and target in winner_payload and not accepted:
+                if spec_row is not None:
+                    for dkey in (
+                        "alpha",
+                        "masked_channels",
+                        "non_identity_channels",
+                        "max_factor_log2_drift",
+                        "block_outlier_score",
+                        "max_channel_occupancy",
+                    ):
+                        if dkey in spec_row:
+                            row[dkey] = spec_row[dkey]
+                cand_s = winner_payload[target]
+                cur_s = state.smoothing_factors.get(target, torch.ones_like(cand_s))
+                row["non_identity_channels"] = int((cand_s != 1.0).sum().item())
+                row["max_factor_log2_drift"] = float(
+                    torch.log2(cand_s.double() / cur_s.double()).abs().max().item()
+                )
+                row.update(status="model_rejected", reason=comparison["reason"])
             elif accepted and row["status"] in ("fitted", "unchanged"):
-                row.update(status="not_selected", reason="excluded_by_selective_model_search")
+                if row["status"] == "unchanged":
+                    pruned_reason = "unchanged_smoothing_factor"
+                elif target not in evaluated_singletons:
+                    any_drifted = any(
+                        _is_eligible_for_refinement(target, mf, state.smoothing_factors, min_drift)
+                        for mf, _ in mode_fits.values()
+                    )
+                    pruned_reason = (
+                        "outside_singleton_top_k" if any_drifted else "below_min_factor_log2_drift"
+                    )
+                else:
+                    pruned_reason = "excluded_by_selective_model_search"
+                row.update(status="not_selected", reason=pruned_reason)
             elif not accepted and row["status"] == "fitted":
                 row.update(status="model_rejected", reason=comparison["reason"])
 

@@ -171,11 +171,12 @@ def prepare(args):
         float(raw_sparse_r) if raw_sparse_r is not None and float(raw_sparse_r) >= 1.0 else None
     )
     raw_min_occ = getattr(args, "min_channel_occupancy", 0.5)
-    min_channel_occupancy = (
-        float(raw_min_occ)
-        if raw_min_occ is not None and 0.0 < float(raw_min_occ) <= 1.0
-        else None
-    )
+    if raw_min_occ is None or float(raw_min_occ) == 0.0:
+        min_channel_occupancy = None
+    elif 0.0 < float(raw_min_occ) <= 1.0:
+        min_channel_occupancy = float(raw_min_occ)
+    else:
+        raise ValueError(f"--min-channel-occupancy must be 0 (disabled) or in (0, 1], got {raw_min_occ!r}")
     quant_block_size = int(getattr(args, "quant_block_size", 16))
     raw_fc1_fit = getattr(args, "allow_fc1_fitted", None)
     include_fc1_fitted = bool(full_mlp if raw_fc1_fit is None else raw_fc1_fit)
