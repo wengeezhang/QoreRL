@@ -2107,3 +2107,240 @@ def test_candidate_projections_and_zero_singletons_emit_only_all_fc1():
     parsed = _comparison(out.comparison)
     assert parsed["max_singleton_layers"] == 0
     assert parsed["candidate_projections"] == ["gate_up_proj"]
+
+
+def test_paired_frozen_probe_triggers_refresh_and_allows_rollback_to_identity():
+    """Step-5 blindspot regression: active S worse than S=1 on same W must not skip and can roll back."""
+    from types import SimpleNamespace as NS
+
+    from qorerl.observability.calibration import _comparison
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import CalibrationConfig
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    bf = torch.bfloat16
+    st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w = torch.ones((64, 32), dtype=bf)
+    fc1_names = [st.add_target(i, w, projection="gate_up_proj") for i in range(2)]
+    stale_s = torch.ones(32, dtype=torch.float32)
+    stale_s[0] = 2.0
+    st.install_smoothing_factors({n: stale_s.clone() for n in fc1_names})
+
+    # Activations are calm (no outlier > 4), so no new smoothing factor beats S=1,
+    # while stale_s hurts logits compared to S=1.
+    x = torch.ones((24, 32), dtype=bf)
+    samples = {n: x for n in fc1_names}
+    weights = {n: w for n in fc1_names}
+    base = torch.arange(16, dtype=torch.float32).repeat(12, 1)
+
+    class Replay:
+        reference_execution = "cpu_fixture"
+        fit_rows, select_rows, heldout_rows = 12, 6, 6
+        fit_indices = list(range(12))
+        heldout_indices = list(range(18, 24))
+        select_group_ids = [0, 0, 0, 1, 1, 1]
+        precision = "nvfp4"
+        sequences = _initial_sequences = (1,)
+        frozen_probe = {
+            "plan": [("dummy",)],
+            "rows": 8,
+            "sequences": 2,
+            "digest": "fbb4d4304842fe03",
+            "last_kl": 0.03458,
+        }
+
+        def run_splits(self, **_kw):
+            raise AssertionError("expected selective replay")
+
+        def run_frozen_probe(self, *, state=None, reference=False):
+            active = st if state is None else state
+            has_stale = any(bool((active.smoothing_factors[n] != 1.0).any()) for n in fc1_names)
+            out = base[:8].clone()
+            if not reference:
+                # Stale S gives KL ~0.03723 (< 1.15 * 0.03458 = 0.03977), while S=1 gives lower KL!
+                out[:, 0] += 0.55 if has_stale else 0.15
+            return out
+
+        def run_selective(self, *, state=None, reference=False, collect_inputs=False, **kw):
+            active = st if state is None else state
+            has_stale = any(bool((active.smoothing_factors[n] != 1.0).any()) for n in fc1_names)
+            out = base.clone()
+            if not reference:
+                out[:, 0] += 0.8 if has_stale else 0.1
+            s = {k: v.clone() for k, v in samples.items()} if collect_inputs else {}
+            return (
+                s,
+                out[:6] if kw.get("need_select") else None,
+                out[6:] if kw.get("need_heldout") else None,
+            )
+
+    cfg = NS(
+        calibration=CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            factor_mode="continuous",
+            alpha=0.25,
+            alpha_candidates=(0.25,),
+            min_select_group_improve_fraction=1.0,
+            max_singleton_layers=0,
+            include_all_fitted=False,
+            include_fc1_fitted=True,
+            candidate_projections=("gate_up_proj",),
+            sampling_strategy="balanced",
+            frozen_probe_max_rows=8,
+            drift_trigger_kl_ratio=1.15,
+        ),
+        model="synthetic",
+        model_revision="v1",
+    )
+    replay = Replay()
+    # Set last_kl high enough that cur_kl / last_kl < 1.15 (mimicking Step-5 1.077x < 1.15x).
+    probe0 = sm._evaluate_frozen_probe(st, replay)
+    assert probe0["current_kl"] > probe0["uncalibrated_kl"]
+    assert probe0["paired_kl_delta"] > 0
+    assert probe0["paired_kl_ratio"] > 1.0
+    replay.frozen_probe["last_kl"] = probe0["current_kl"] / 1.08
+
+    out = sm.prepare_candidate(cfg, st, NS(weights=weights), replay)
+    assert out.comparison["reason"] != "drift_below_trigger_threshold"
+    assert out.comparison["status"] == "proposed"
+    assert out.comparison["selected_candidate"] == "reset_to_identity"
+    assert out.candidate is not None
+    for vec in out.candidate["scales"].values():
+        assert all(v == 1.0 for v in vec)
+    parsed = _comparison(out.comparison)
+    assert parsed["status"] == "proposed"
+    assert parsed["frozen_probe"]["paired_kl_delta"] > 0
+    assert parsed["frozen_probe"]["paired_kl_ratio"] > 1.0
+
+
+def test_gate_safety_codex_p0_boundaries_and_l2_regression_cap():
+    """Verify fail-closed group checks, unified aggregate drift, config validation, and L2 cap."""
+    from copy import deepcopy
+    from types import SimpleNamespace as NS
+
+    from qorerl.observability.calibration import _comparison
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import CalibrationConfig
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    # Config validation checks.
+    with pytest.raises(ValueError, match="candidate_projections"):
+        CalibrationConfig(evaluation_scope="local", candidate_projections=("gate_up_proj",))
+    with pytest.raises(ValueError, match="include_fc1_fitted"):
+        CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            include_fc1_fitted=True,
+            candidate_projections=("down_proj",),
+        )
+    with pytest.raises(ValueError, match="max_logits_relative_l2_regression"):
+        CalibrationConfig(evaluation_scope="local", max_logits_relative_l2_regression=0.05)
+
+    def _run(
+        *,
+        n=2,
+        groups=2,
+        min_drift=0.25,
+        all_fitted=False,
+        mixed=False,
+        improve=True,
+        l2_reg_cap=None,
+        l2_worsen=False,
+    ):
+        st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+        w = torch.ones((64, 32), dtype=torch.bfloat16)
+        names = [
+            st.add_target(i, w, projection=p) for p in ("gate_up_proj", "down_proj") for i in range(n)
+        ]
+        X = {k: torch.ones((24, 32), dtype=torch.bfloat16) for k in names}
+        for i, k in enumerate(names):
+            X[k][:, 0] = 6.0 if (mixed and i == 1) else 16.0
+        cfg = NS(
+            model="synthetic",
+            model_revision="v1",
+            calibration=CalibrationConfig(
+                evaluation_scope="model_logits",
+                candidate_strategy="selective",
+                alpha=0.25,
+                alpha_candidates=(0.25,),
+                activation_quantile=0.95,
+                sparse_channel_ratio=4.0,
+                min_channel_occupancy=0.5,
+                min_factor_log2_drift=min_drift,
+                min_select_group_improve_fraction=1.0,
+                max_singleton_layers=0,
+                include_all_fitted=all_fitted,
+                include_fc1_fitted=True,
+                candidate_projections=("gate_up_proj",),
+                sampling_strategy="balanced",
+                max_logits_relative_l2_regression=l2_reg_cap,
+            ),
+        )
+
+        class Replay:
+            reference_execution = "cpu_fixture"
+            fit_rows, select_rows, heldout_rows = 12, 6, 6
+            fit_indices = list(range(12))
+            heldout_indices = list(range(18, 24))
+            select_group_ids = [i % groups for i in range(6)] if groups else []
+            precision = "nvfp4"
+            sequences = _initial_sequences = (1,)
+
+            def run_splits(self, **_kw):
+                raise AssertionError("expected selective replay")
+
+            def run_selective(self, *, state=None, reference=False, collect_inputs=False, **kw):
+                smoothed = state and any(bool((state.smoothing_factors[k] != 1.0).any()) for k in names)
+                logits = torch.arange(16, dtype=torch.float32).repeat(12, 1)
+                if not reference:
+                    if not smoothed:
+                        logits[:, 0] += 1.0
+                    elif improve:
+                        logits[:, 0] += 0.1
+                        if l2_worsen:
+                            # Constant shift leaves softmax/KL unchanged while increasing logits L2!
+                            logits += 2.0
+                    else:
+                        logits[:, 0] += 2.0
+                return (
+                    deepcopy(X) if collect_inputs else {},
+                    logits[:6] if kw.get("need_select") else None,
+                    logits[6:] if kw.get("need_heldout") else None,
+                )
+
+        return sm.prepare_candidate(cfg, st, NS(weights={k: w for k in names}), Replay())
+
+    # 1) Missing or single select group must fail closed, never auto-propose.
+    assert _run(groups=1).comparison["reason"] == "insufficient_select_groups"
+    assert _run(groups=0).comparison["reason"] == "insufficient_select_groups"
+    # 2) Overall non-improvement must not be masked by group-consistency reason.
+    assert _run(improve=False).comparison["reason"] == "no_candidate_improved_kl_on_select"
+    # 3) Single eligible layer with max_singleton_layers=0 reports insufficient targets, not low drift.
+    assert _run(n=1).comparison["reason"] == "insufficient_targets_for_aggregate_candidate"
+    # 4) Unified drift enforcement blocks both all_fc1 and all_fitted when below threshold or mixed.
+    assert (
+        _run(min_drift=10.0, all_fitted=True).comparison["reason"]
+        == "all_candidates_below_min_factor_drift"
+    )
+    assert _run(min_drift=0.85, mixed=True).comparison["reason"] == "all_candidates_below_min_factor_drift"
+    # 5) Identical all_fc1 & all_fitted target sets are deduplicated to one candidate.
+    same = _run(all_fitted=True)
+    assert same.comparison["status"] == "proposed"
+    assert [c["label"] for c in same.comparison["candidates"]] == ["all_fc1"]
+    # 6) Held-out L2 regression guard blocks KL-improving candidates that inflate logits L2.
+    blocked = _run(l2_reg_cap=0.05, l2_worsen=True)
+    assert blocked.comparison["status"] == "error_cap_exceeded"
+    assert blocked.comparison["reason"] == "above_max_logits_relative_l2_regression"
+    assert blocked.candidate is None
+    # 7) Observability parser rejects projection conflicts and single_layer under max_singleton_layers=0.
+    bad_proj = deepcopy(same.comparison)
+    bad_proj["candidate_projections"] = ["down_proj"]
+    with pytest.raises(ValueError, match="candidate_projections"):
+        _comparison(bad_proj)
+    bad_single = deepcopy(same.comparison)
+    bad_single["candidates"][0]["kind"] = "single_layer"
+    with pytest.raises(ValueError, match="max_singleton_layers=0"):
+        _comparison(bad_single)

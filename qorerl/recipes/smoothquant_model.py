@@ -553,6 +553,8 @@ def _evaluate_frozen_probe(state, replay, selected_factors=None):
         "uncalibrated_kl": None,
         "current_relative_l2": None,
         "current_kl": None,
+        "paired_kl_delta": None,
+        "paired_kl_ratio": None,
         "candidate_relative_l2": None,
         "candidate_kl": None,
         "kl_relative_improvement": None,
@@ -589,6 +591,9 @@ def _evaluate_frozen_probe(state, replay, selected_factors=None):
         else:
             result["uncalibrated_relative_l2"] = cur_l2
             result["uncalibrated_kl"] = cur_kl
+        uncal_kl = result["uncalibrated_kl"]
+        result["paired_kl_delta"] = float(cur_kl - uncal_kl)
+        result["paired_kl_ratio"] = float(cur_kl / uncal_kl) if uncal_kl > 0 else None
 
         if selected_factors:
             cand_state = deepcopy(state)
@@ -614,6 +619,11 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
     )
     use_select = config.candidate_strategy == "selective"
     use_kl = config.logits_metric == "kl"
+    non_unit_targets = {
+        name: torch.ones_like(factor)
+        for name, factor in state.smoothing_factors.items()
+        if not torch.equal(factor, torch.ones_like(factor))
+    }
     select_rows = getattr(replay, "select_rows", 0)
     comparison = {
         "scope": "model_logits",
@@ -664,6 +674,10 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
         comparison["two_stage_refine_top_layers"] = config.two_stage_refine_top_layers
     if config.drift_trigger_kl_ratio is not None:
         comparison["drift_trigger_kl_ratio"] = float(config.drift_trigger_kl_ratio)
+    if config.max_logits_relative_l2_regression is not None:
+        comparison["max_logits_relative_l2_regression"] = float(
+            config.max_logits_relative_l2_regression
+        )
     if use_select:
         comparison.update(
             select_rows=select_rows,
@@ -696,8 +710,18 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
             if probe is not None:
                 precomputed_frozen_probe = probe
                 cur_probe_kl = probe.get("current_kl")
+                uncal_probe_kl = probe.get("uncalibrated_kl")
+                paired_regressed = bool(
+                    non_unit_targets
+                    and isinstance(uncal_probe_kl, (int, float))
+                    and math.isfinite(uncal_probe_kl)
+                    and isinstance(cur_probe_kl, (int, float))
+                    and math.isfinite(cur_probe_kl)
+                    and cur_probe_kl > uncal_probe_kl
+                )
                 if (
-                    isinstance(cur_probe_kl, (int, float))
+                    not paired_regressed
+                    and isinstance(cur_probe_kl, (int, float))
                     and math.isfinite(cur_probe_kl)
                     and cur_probe_kl < last_kl * config.drift_trigger_kl_ratio
                 ):
@@ -1032,6 +1056,16 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                         comparison.update(
                             status="error_cap_exceeded", reason="above_max_logits_relative_l2"
                         )
+                    elif (
+                        config.max_logits_relative_l2_regression is not None
+                        and current_relative_l2 > 0
+                        and ((candidate_relative_l2 - current_relative_l2) / current_relative_l2)
+                        > config.max_logits_relative_l2_regression
+                    ):
+                        comparison.update(
+                            status="error_cap_exceeded",
+                            reason="above_max_logits_relative_l2_regression",
+                        )
                     else:
                         comparison["status"] = "proposed"
 
@@ -1077,7 +1111,7 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
             any(n not in {r["target"] for r in ev if r["status"] == "invalid_candidate"} for n in fitted)
             for fitted, ev in mode_fits.values()
         )
-        if not any_factors:
+        if not any_factors and not non_unit_targets:
             comparison.update(
                 status="invalid_candidate" if any_invalid_fit else "no_candidate",
                 reason="invalid_fitted_factor" if any_invalid_fit else "no_changed_factors",
@@ -1204,6 +1238,8 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     name for _, _, name in stage1_scored[: config.two_stage_refine_top_layers]
                 ]
 
+        skipped_below_drift = False
+        skipped_insufficient_aggregate = False
         for mode, alpha_val in ordered_specs:
             spec_key = (mode, alpha_val)
             raw_mode_factors, mode_ev = mode_fits[spec_key]
@@ -1239,6 +1275,13 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
             else:
                 singleton_targets = [n for n in mode_singletons[spec_key] if n in mode_factors]
                 improving = []
+            if (
+                config.min_factor_log2_drift > 0
+                and config.max_singleton_layers != 0
+                and ordered
+                and not singleton_targets
+            ):
+                skipped_below_drift = True
             for name in singleton_targets:
                 rec = _score_candidate(
                     _candidate_label(
@@ -1307,55 +1350,96 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                         {name: mode_factors[name] for name in improving},
                     )
             fc1_has_invalid = any(t.endswith(".mlp.gate_up_proj.weight") for t in spec_invalid)
+            fc1_scored_targets = None
             if config.include_fc1_fitted and uses_full_mlp and not fc1_has_invalid:
-                fc1_factors = {
+                fc1_all = {
                     name: mode_factors[name]
                     for name in ordered
                     if name.endswith(".mlp.gate_up_proj.weight")
                 }
-                fc1_drifted = any(
-                    _is_eligible_for_refinement(
-                        name,
-                        fc1_factors,
-                        state.smoothing_factors,
-                        config.min_factor_log2_drift,
-                    )
-                    for name in fc1_factors
-                )
-                if len(fc1_factors) >= 2 and fc1_drifted:
-                    _score_candidate(
-                        _candidate_label(
-                            "all_fc1",
+                if len(fc1_all) < 2:
+                    if fc1_all:
+                        skipped_insufficient_aggregate = True
+                else:
+                    fc1_eligible = {
+                        name: factor
+                        for name, factor in fc1_all.items()
+                        if _is_eligible_for_refinement(
+                            name,
+                            fc1_all,
+                            state.smoothing_factors,
+                            config.min_factor_log2_drift,
+                        )
+                    }
+                    if len(fc1_eligible) >= 2:
+                        fc1_scored_targets = set(fc1_eligible)
+                        _score_candidate(
+                            _candidate_label(
+                                "all_fc1",
+                                mode,
+                                config.factor_mode,
+                                alpha=alpha_val,
+                                multi_alpha=multi_alpha,
+                            ),
+                            "projection_subset",
                             mode,
-                            config.factor_mode,
-                            alpha=alpha_val,
-                            multi_alpha=multi_alpha,
-                        ),
-                        "projection_subset",
-                        mode,
-                        alpha_val,
-                        fc1_factors,
-                    )
-            if config.include_all_fitted and len(ordered) > 1 and not spec_invalid:
-                _score_candidate(
-                    _candidate_label(
-                        "all_fitted",
-                        mode,
-                        config.factor_mode,
-                        alpha=alpha_val,
-                        multi_alpha=multi_alpha,
-                    ),
-                    "all_layers",
-                    mode,
-                    alpha_val,
-                    dict(mode_factors),
-                )
+                            alpha_val,
+                            fc1_eligible,
+                        )
+                    else:
+                        skipped_below_drift = True
+            if config.include_all_fitted and not spec_invalid:
+                if len(ordered) < 2:
+                    if ordered:
+                        skipped_insufficient_aggregate = True
+                else:
+                    all_eligible = {
+                        name: mode_factors[name]
+                        for name in ordered
+                        if _is_eligible_for_refinement(
+                            name,
+                            mode_factors,
+                            state.smoothing_factors,
+                            config.min_factor_log2_drift,
+                        )
+                    }
+                    if len(all_eligible) < 2:
+                        skipped_below_drift = True
+                    elif fc1_scored_targets != set(all_eligible):
+                        _score_candidate(
+                            _candidate_label(
+                                "all_fitted",
+                                mode,
+                                config.factor_mode,
+                                alpha=alpha_val,
+                                multi_alpha=multi_alpha,
+                            ),
+                            "all_layers",
+                            mode,
+                            alpha_val,
+                            all_eligible,
+                        )
+
+        if non_unit_targets:
+            _score_candidate(
+                "reset_to_identity",
+                "reset_identity",
+                ordered_specs[0][0],
+                None,
+                non_unit_targets,
+            )
 
         comparison["candidates"] = candidate_records
         if not candidate_records:
+            if skipped_below_drift and not skipped_insufficient_aggregate:
+                empty_reason = "all_candidates_below_min_factor_drift"
+            elif skipped_insufficient_aggregate:
+                empty_reason = "insufficient_targets_for_aggregate_candidate"
+            else:
+                empty_reason = "no_eligible_candidates"
             comparison.update(
                 status="no_gain",
-                reason="all_candidates_below_min_factor_drift",
+                reason=empty_reason,
                 targets=[],
             )
             for row in evidence:
@@ -1377,38 +1461,60 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
 
         # Strict selection rule: rank exclusively on the configured select-split metric, never on held-out.
         min_grp_frac = float(config.min_select_group_improve_fraction)
-        if min_grp_frac > 0 and current_select_group_scores:
-            consistent_records = [
-                r
-                for r in valid_records
-                if r[select_key] < select_baseline
-                and r.get("select_group_improve_fraction", 0.0) >= min_grp_frac
-            ]
-        else:
-            consistent_records = valid_records
-
-        if not consistent_records:
-            winner = min(valid_records, key=lambda r: (r[select_key], len(r["targets"])))
+        best_overall = min(valid_records, key=lambda r: (r[select_key], len(r["targets"])))
+        overall_improving = [r for r in valid_records if r[select_key] < select_baseline]
+        if not overall_improving:
+            winner = best_overall
             comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
             comparison["select_candidate_kl"] = winner["select_kl"]
             comparison.update(
                 status="no_gain",
-                reason="no_candidate_passed_select_group_consistency",
+                reason=(
+                    "no_candidate_improved_kl_on_select"
+                    if use_kl
+                    else "no_candidate_improved_on_select"
+                ),
+                targets=[],
+            )
+        elif min_grp_frac > 0 and not current_select_group_scores:
+            winner = best_overall
+            comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
+            comparison["select_candidate_kl"] = winner["select_kl"]
+            comparison.update(
+                status="no_gain",
+                reason="insufficient_select_groups",
                 targets=[],
             )
         else:
-            winner = min(consistent_records, key=lambda r: (r[select_key], len(r["targets"])))
-            comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
-            comparison["select_candidate_kl"] = winner["select_kl"]
+            if min_grp_frac > 0:
+                consistent_records = [
+                    r
+                    for r in overall_improving
+                    if (r.get("select_group_improve_fraction") or 0.0) >= min_grp_frac
+                ]
+            else:
+                consistent_records = overall_improving
+            if not consistent_records:
+                winner = best_overall
+                comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
+                comparison["select_candidate_kl"] = winner["select_kl"]
+                comparison.update(
+                    status="no_gain",
+                    reason="no_candidate_passed_select_group_consistency",
+                    targets=[],
+                )
+            else:
+                winner = min(consistent_records, key=lambda r: (r[select_key], len(r["targets"])))
+                comparison["select_candidate_relative_l2"] = winner["select_relative_l2"]
+                comparison["select_candidate_kl"] = winner["select_kl"]
 
-        if comparison["reason"] == "no_candidate_passed_select_group_consistency":
+        if comparison["reason"] in (
+            "no_candidate_improved_kl_on_select",
+            "no_candidate_improved_on_select",
+            "insufficient_select_groups",
+            "no_candidate_passed_select_group_consistency",
+        ):
             pass
-        elif winner[select_key] >= select_baseline:
-            comparison.update(
-                status="no_gain",
-                reason="no_candidate_improved_kl_on_select" if use_kl else "no_candidate_improved_on_select",
-                targets=[],
-            )
         else:
             winner_factors = candidate_payloads[winner["label"]]
             if winner["heldout_relative_l2"] is None:
@@ -1490,6 +1596,16 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                 and candidate_relative_l2 > config.max_logits_relative_l2
             ):
                 comparison.update(status="error_cap_exceeded", reason="above_max_logits_relative_l2")
+            elif (
+                config.max_logits_relative_l2_regression is not None
+                and current_relative_l2 > 0
+                and ((candidate_relative_l2 - current_relative_l2) / current_relative_l2)
+                > config.max_logits_relative_l2_regression
+            ):
+                comparison.update(
+                    status="error_cap_exceeded",
+                    reason="above_max_logits_relative_l2_regression",
+                )
             else:
                 comparison["status"] = "proposed"
 
@@ -1528,7 +1644,15 @@ def prepare_candidate(cfg, state, installation, replay, *, force_refresh=False):
                     )
                 row.update(
                     status="proposed",
-                    reason="selective_logits_kl_gate_passed" if use_kl else "selective_logits_gate_passed",
+                    reason=(
+                        "rollback_to_identity_gate_passed"
+                        if winner.get("kind") == "reset_identity"
+                        else (
+                            "selective_logits_kl_gate_passed"
+                            if use_kl
+                            else "selective_logits_gate_passed"
+                        )
+                    ),
                     **({"alpha": selected_alpha} if selected_alpha is not None else {}),
                 )
             elif winner.get("selected") and target in winner_payload and not accepted:

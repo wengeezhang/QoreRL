@@ -40,6 +40,7 @@ class CalibrationConfig:
     logits_metric: str = "kl"
     max_logits_relative_l2: float | None = None
     max_logits_kl: float | None = None
+    max_logits_relative_l2_regression: float | None = None
     sampling_strategy: str = "prefix"
     position_sampling: str = "contiguous"
     candidate_strategy: str = "all"
@@ -140,6 +141,10 @@ class CalibrationConfig:
                     "candidate_projections must be a nonempty sequence of distinct projections in "
                     "('gate_up_proj', 'down_proj')"
                 )
+            if self.include_fc1_fitted and "gate_up_proj" not in self.candidate_projections:
+                raise ValueError(
+                    "include_fc1_fitted=True requires 'gate_up_proj' in candidate_projections"
+                )
         if self.max_rows_per_group is not None and (
             type(self.max_rows_per_group) is not int or self.max_rows_per_group < 1
         ):
@@ -217,6 +222,8 @@ class CalibrationConfig:
                 raise ValueError("two_stage_refine_top_layers requires selective model_logits evaluation")
             if self.drift_trigger_kl_ratio is not None:
                 raise ValueError("drift_trigger_kl_ratio requires model_logits evaluation")
+            if self.candidate_projections is not None:
+                raise ValueError("candidate_projections requires model_logits evaluation")
         if self.drift_trigger_kl_ratio is not None and self.frozen_probe_max_rows == 0:
             raise ValueError("drift_trigger_kl_ratio requires frozen_probe_max_rows > 0")
         if self.factor_mode == "both" and self.candidate_strategy != "selective":
@@ -245,6 +252,8 @@ class CalibrationConfig:
             raise ValueError("max_logits_relative_l2 requires model_logits evaluation")
         if self.evaluation_scope == "local" and self.max_logits_kl is not None:
             raise ValueError("max_logits_kl requires model_logits evaluation")
+        if self.evaluation_scope == "local" and self.max_logits_relative_l2_regression is not None:
+            raise ValueError("max_logits_relative_l2_regression requires model_logits evaluation")
         if type(self.refresh_every_optimizer_steps) is not int or self.refresh_every_optimizer_steps < 0:
             raise ValueError("refresh_every_optimizer_steps must be a nonnegative integer")
         if self.first_refresh_optimizer_steps is not None:
@@ -295,6 +304,9 @@ class CalibrationConfig:
         bound = self.max_logits_kl
         if bound is not None and (type(bound) not in (int, float) or not math.isfinite(bound) or bound < 0):
             raise ValueError("max_logits_kl must be a finite nonnegative number or None")
+        bound = self.max_logits_relative_l2_regression
+        if bound is not None and (type(bound) not in (int, float) or not math.isfinite(bound) or bound < 0):
+            raise ValueError("max_logits_relative_l2_regression must be a finite nonnegative number or None")
 
     @classmethod
     def from_dict(cls, options):

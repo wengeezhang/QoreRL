@@ -1179,3 +1179,67 @@ def test_learner_sleep_guards_reject_ops_while_sleeping():
         )
     learner.wake_up()
     assert learner.export_weights().policy_version == pv
+
+
+def test_balanced_strided_sampling_distributes_quota_across_group_branches():
+    """Balanced strided sampling shares a group's quota evenly across multiple branches."""
+    prompt = tuple(range(10, 40))
+
+    # Case A: 4 completed + 4 truncated branches -> all 4 completed branches share 64 rows (16 each).
+    mixed_group = []
+    for k in range(4):
+        mixed_group.append(
+            SimpleNamespace(
+                group_id=0,
+                prompt_ids=prompt,
+                response_ids=tuple(range(1000 + k * 2000, 1000 + k * 2000 + 800)),
+                finish_reason="length",
+                text="<think>long truncated",
+            )
+        )
+        mixed_group.append(
+            SimpleNamespace(
+                group_id=0,
+                prompt_ids=prompt,
+                response_ids=tuple(range(20_000 + k * 2000, 20_000 + k * 2000 + 600)),
+                finish_reason="stop",
+                text="<think>done</think>\\boxed{1}",
+            )
+        )
+    entries_a = list(
+        calibration_entries(
+            mixed_group,
+            64,
+            strategy="balanced",
+            position_sampling="strided",
+            max_rows_per_group=64,
+        )
+    )
+    assert len(entries_a) == 4
+    assert [len(pos) for _, _, pos, _, _ in entries_a] == [16, 16, 16, 16]
+    # All 4 sampled entries come from the completed branches (token ids >= 20_000).
+    assert all(tokens[30] >= 20_000 for tokens, _, _, _, _ in entries_a)
+
+    # Case B: 0 completed + 4 truncated branches -> all 4 branches share 64 rows (16 each).
+    trunc_only = [
+        SimpleNamespace(
+            group_id=0,
+            prompt_ids=prompt,
+            response_ids=tuple(range(1000 + k * 2000, 1000 + k * 2000 + 800)),
+            finish_reason="length",
+            text="<think>truncated",
+        )
+        for k in range(4)
+    ]
+    entries_b = list(
+        calibration_entries(
+            trunc_only,
+            64,
+            strategy="balanced",
+            position_sampling="strided",
+            max_rows_per_group=64,
+        )
+    )
+    assert len(entries_b) == 4
+    assert [len(pos) for _, _, pos, _, _ in entries_b] == [16, 16, 16, 16]
+    assert len({tokens[30] for tokens, _, _, _, _ in entries_b}) == 4
