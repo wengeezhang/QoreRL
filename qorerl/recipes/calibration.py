@@ -359,6 +359,25 @@ def channel_activation_stat(rows: torch.Tensor, quantile: float | None = None) -
     return torch.quantile(abs_rows, float(quantile), dim=0)
 
 
+def channel_block_ratios(
+    rows: torch.Tensor, block_size: int, quantile: float | None = None
+) -> torch.Tensor:
+    """Compute per-token 1D micro-block ratios first, then aggregate across tokens (amax or quantile)."""
+    width = rows.shape[1]
+    if type(block_size) is not int or block_size < 2 or width < block_size or width % block_size != 0:
+        raise ValueError(
+            f"Channel width {width} is not divisible by quantization block_size {block_size}"
+        )
+    if len(rows) == 0:
+        return torch.zeros(width, dtype=torch.float64, device=rows.device)
+    abs_rows = rows.abs().double().reshape(len(rows), width // block_size, block_size)
+    med = abs_rows.median(dim=-1, keepdim=True).values.clamp_min(1e-12)
+    token_ratios = (abs_rows / med).reshape(len(rows), width)
+    if quantile is None or quantile >= 1.0 or len(token_ratios) < 2:
+        return token_ratios.amax(0)
+    return torch.quantile(token_ratios, float(quantile), dim=0)
+
+
 def channel_block_occupancy(
     rows: torch.Tensor, block_size: int, ratio_threshold: float
 ) -> torch.Tensor:
@@ -424,14 +443,23 @@ def activation_windows(
         elif maxima.max().item() == 0:
             status, reason = "insufficient_signal", "all_zero_fit_window"
         else:
-            global_score = (maxima.max() / maxima.mean()).item()
-            score = global_score
             if sparse_ratio is not None:
-                x_base = block_medians(maxima, block_size).clamp_min(1e-12)
-                block_score = (maxima / x_base).max().item()
-                score = max(global_score, block_score)
+                x_ratio = channel_block_ratios(
+                    fit, block_size, getattr(config, "activation_quantile", None)
+                )
                 occ = channel_block_occupancy(fit, block_size, sparse_ratio)
                 max_occ = occ.max().item()
+                min_occ = getattr(config, "min_channel_occupancy", None)
+                if min_occ is not None:
+                    eligible = (maxima > 0) & (occ >= float(min_occ))
+                    block_score = (
+                        float(x_ratio[eligible].max().item()) if eligible.any().item() else 0.0
+                    )
+                else:
+                    block_score = float(x_ratio.max().item())
+                score = block_score
+            else:
+                score = (maxima.max() / maxima.mean()).item()
             selected = not require_outlier or score >= config.outlier_threshold
             status = "discovered" if selected else "not_selected"
         event = {

@@ -2344,3 +2344,80 @@ def test_gate_safety_codex_p0_boundaries_and_l2_regression_cap():
     bad_single["candidates"][0]["kind"] = "single_layer"
     with pytest.raises(ValueError, match="max_singleton_layers=0"):
         _comparison(bad_single)
+
+
+def test_pure_intra_block_layer_score_and_per_token_x_ratio_symmetry():
+    """Sparse discovery uses occupancy-filtered intra-block ratios; x_ratio computes token ratios first."""
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import (
+        CalibrationConfig,
+        activation_windows,
+        block_medians,
+        channel_activation_stat,
+        channel_block_ratios,
+    )
+    from qorerl.recipes.state import gate_up_proj_name
+
+    name = gate_up_proj_name(0)
+
+    # 1a) Uniform blocks with different inter-block amplitude: block 0 is all 20.0, blocks 1..7 are all 1.0.
+    # Global max/mean = 20 / 3.375 = 5.93 >= 4.0, yet every 16-channel block is completely uniform (1.0x)!
+    uniform_blocks = torch.ones((32, 128), dtype=torch.bfloat16)
+    uniform_blocks[:, :16] = 20.0
+    cfg = CalibrationConfig(
+        discovery_only=True,
+        outlier_threshold=4.0,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        min_channel_occupancy=0.5,
+        quant_block_size=16,
+    )
+    ((_, _, _, ev_uniform),) = list(activation_windows({name: uniform_blocks}, cfg))
+    assert ev_uniform["status"] == "not_selected"
+    assert ev_uniform["outlier_score"] == pytest.approx(0.0)
+
+    # 1b) 10% burst impostor (P95 = 100.0, occ = 0.10 < 0.5) must NOT trigger layer discovery.
+    burst = torch.ones((100, 32), dtype=torch.bfloat16)
+    burst[:10, 0] = 100.0
+    ((_, _, _, ev_burst),) = list(activation_windows({name: burst}, cfg))
+    assert ev_burst["status"] == "not_selected"
+    assert ev_burst["outlier_score"] == pytest.approx(0.0)
+    assert sm._live_outlier_scores({name: burst}, cfg, fit_indices=list(range(100)))[name] == pytest.approx(
+        0.0
+    )
+
+    # 2) Per-token intra-block ratio BEFORE cross-token P95:
+    # 18 quiet tokens have [1.0 x 15, 16.0] (16x intra-block), 2 loud tokens have [16.0 x 15, 64.0] (4x).
+    # Old P95(X)/median(P95(X)) gave 64 / 16 = 4.0x; true per-token P95(ratio) recovers 16.0x (S = 4.0).
+    varying_norm = torch.ones((20, 32), dtype=torch.bfloat16)
+    varying_norm[:18, 15] = 16.0
+    varying_norm[18:, :15] = 16.0
+    varying_norm[18:, 15] = 64.0
+    old_p95 = channel_activation_stat(varying_norm, 0.95)
+    old_ratio = (old_p95 / block_medians(old_p95, 16))[15].item()
+    new_ratio = channel_block_ratios(varying_norm, 16, 0.95)[15].item()
+    assert old_ratio == pytest.approx(4.0)
+    assert new_ratio == pytest.approx(16.0)
+
+    fit_cfg = CalibrationConfig(
+        evaluation_scope="model_logits",
+        candidate_strategy="selective",
+        alpha=0.5,
+        outlier_threshold=4.0,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        min_channel_occupancy=0.5,
+        quant_block_size=16,
+        max_rows=40,
+    )
+    w = torch.ones((32, 32), dtype=torch.bfloat16)
+    factors, _ = sm._fit_joint_factors(
+        {name: torch.cat([varying_norm, varying_norm], dim=0)},
+        {name: w},
+        {},
+        fit_cfg,
+        fit_indices=list(range(20)),
+        eval_indices=list(range(20, 40)),
+        precision="nvfp4",
+    )
+    assert factors[name][15].item() == pytest.approx(4.0)

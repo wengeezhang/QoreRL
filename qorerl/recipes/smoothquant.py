@@ -17,6 +17,7 @@ from qorerl.recipes.calibration import (
     activation_windows,
     block_medians,
     channel_block_occupancy,
+    channel_block_ratios,
     outlier_report,
     resolve_quant_block_size,
 )
@@ -169,6 +170,7 @@ def _fit_smoothing_factor(
     weight_2d_tiles=True,
     is_fused_gate_up=False,
     return_diagnostics=False,
+    x_ratios=None,
 ):
     if sparse_channel_ratio is not None:
         w_ratio, col_peak = _weight_tile_ratios(
@@ -183,8 +185,14 @@ def _fit_smoothing_factor(
         factor = torch.ones_like(current_factor, device=weight.device, dtype=torch.float32)
         masked_count = 0
         if active.any().item():
-            x_base = _block_medians(maxima, quant_block_size).clamp_min(1e-12)
-            x_ratio = maxima / x_base
+            if x_ratios is not None:
+                if x_ratios.numel() != maxima.numel():
+                    raise ValueError("x_ratios width must match maxima")
+                _block_medians(maxima, quant_block_size)
+                x_ratio = x_ratios.to(device=weight.device, dtype=torch.float64)
+            else:
+                x_base = _block_medians(maxima, quant_block_size).clamp_min(1e-12)
+                x_ratio = maxima / x_base
             outlier_mask = active & (x_ratio >= float(sparse_channel_ratio))
             if min_channel_occupancy is not None and occupancy is not None:
                 occ = occupancy.to(device=weight.device, dtype=torch.float64)
@@ -356,14 +364,19 @@ def prepare_smoothquant_candidate(
                 )
             event["current_relative_l2"] = current_relative_l2
             occ_vec = None
-            if sparse_ratio is not None and min_occ is not None:
+            x_ratio_vec = None
+            if sparse_ratio is not None:
                 raw_rows = samples[name][: config.max_rows].detach()
                 fit_slice = (
                     raw_rows[fit_indices]
                     if fit_indices is not None
                     else raw_rows[: len(raw_rows) // 2]
                 )
-                occ_vec = channel_block_occupancy(fit_slice, block_size, sparse_ratio)
+                x_ratio_vec = channel_block_ratios(
+                    fit_slice, block_size, getattr(config, "activation_quantile", None)
+                )
+                if min_occ is not None:
+                    occ_vec = channel_block_occupancy(fit_slice, block_size, sparse_ratio)
             fit_out = _fit_smoothing_factor(
                 maxima,
                 weight,
@@ -377,6 +390,7 @@ def prepare_smoothquant_candidate(
                 weight_2d_tiles=weight_2d_tiles,
                 is_fused_gate_up=name.endswith(".mlp.gate_up_proj.weight"),
                 return_diagnostics=(sparse_ratio is not None),
+                x_ratios=x_ratio_vec,
             )
             if sparse_ratio is not None:
                 candidate_factor, fit_diag = fit_out

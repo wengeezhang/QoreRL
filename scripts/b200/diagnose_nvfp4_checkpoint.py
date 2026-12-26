@@ -40,9 +40,9 @@ from torch.nn import functional as F
 
 from qorerl.engines.factory import make_learner_engine
 from qorerl.recipes.calibration import (
-    block_medians,
     channel_activation_stat,
     channel_block_occupancy,
+    channel_block_ratios,
 )
 from qorerl.recipes.smoothquant import apply_smoothquant_candidate
 from qorerl.recipes.state import smooth_input, smooth_weight
@@ -495,12 +495,15 @@ def run_diagnostic(args) -> dict:
             rows_n = int(act.shape[0])
             fam = "gate_up_proj" if t_name.endswith(".mlp.gate_up_proj.weight") else "down_proj"
             amax_v = channel_activation_stat(act, None)
-            p95_v = channel_activation_stat(act, args.activation_quantile)
-            p95_blk_ratio = p95_v / block_medians(p95_v, block_sz).clamp_min(1e-12)
+            p95_blk_ratio = channel_block_ratios(act, block_sz, args.activation_quantile)
             occ_v = channel_block_occupancy(act, block_sz, args.sparse_channel_ratio)
             rms_energy = float(act.double().square().mean().sqrt().item())
             persistent_mask = (p95_blk_ratio >= args.sparse_channel_ratio) & (
                 occ_v >= args.min_channel_occupancy
+            )
+            eligible_ratios = p95_blk_ratio[occ_v >= args.min_channel_occupancy]
+            max_eligible_ratio = (
+                float(eligible_ratios.max().item()) if eligible_ratios.numel() > 0 else 0.0
             )
             del act
             anatomy_by_family[fam].append(
@@ -508,7 +511,7 @@ def run_diagnostic(args) -> dict:
                     "target": t_name,
                     "rows_captured": rows_n,
                     "global_amax_over_mean": float((amax_v.max() / amax_v.mean().clamp_min(1e-12)).item()),
-                    "max_p95_block16_ratio": float(p95_blk_ratio.max().item()),
+                    "max_p95_block16_ratio": max_eligible_ratio,
                     "max_block16_occupancy": float(occ_v.max().item()),
                     "persistent_outlier_channels": int(persistent_mask.sum().item()),
                     "rms_energy": rms_energy,
@@ -556,6 +559,7 @@ def run_diagnostic(args) -> dict:
                 act = captured_activations[t_name].to(learner.device)
                 w_t = learner.recipe_installation.weights[t_name].detach()
                 p95_v = channel_activation_stat(act, args.activation_quantile)
+                x_ratio_v = channel_block_ratios(act, block_sz, args.activation_quantile)
                 occ_v = channel_block_occupancy(act, block_sz, args.sparse_channel_ratio)
                 s_shadow = _fit_smoothing_factor(
                     p95_v,
@@ -568,6 +572,7 @@ def run_diagnostic(args) -> dict:
                     occupancy=occ_v,
                     min_channel_occupancy=args.min_channel_occupancy,
                     weight_2d_tiles=(not is_cpu),
+                    x_ratios=x_ratio_v,
                     is_fused_gate_up=True,
                 )
                 del act

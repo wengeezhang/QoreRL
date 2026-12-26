@@ -11,9 +11,9 @@ from qorerl.recipes.calibration import (
     CandidatePreparation,
     NonfiniteLogits,
     activation_windows,
-    block_medians,
     channel_activation_stat,
     channel_block_occupancy,
+    channel_block_ratios,
     resolve_quant_block_size,
 )
 from qorerl.recipes.smoothquant import (
@@ -58,11 +58,12 @@ def _candidate_label(base, mode, configured_mode, *, alpha=None, multi_alpha=Fal
 
 
 def _live_outlier_scores(live_samples, config, *, fit_indices=None, precision=None):
-    """Compute per-target channel outlier scores (including micro-block ratios) on live fit rows."""
+    """Compute per-target channel outlier scores (strictly intra-block + occupancy when sparse)."""
     scores = {}
     if not live_samples:
         return scores
     sparse_ratio = getattr(config, "sparse_channel_ratio", None)
+    min_occ = getattr(config, "min_channel_occupancy", None)
     block_size = resolve_quant_block_size(config, precision) if sparse_ratio is not None else None
     for name, x in live_samples.items():
         if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[1] == 0:
@@ -74,10 +75,18 @@ def _live_outlier_scores(live_samples, config, *, fit_indices=None, precision=No
         maxima = channel_activation_stat(fit, getattr(config, "activation_quantile", None))
         peak = maxima.max().item()
         if peak > 0:
-            score = peak / maxima.mean().item()
             if sparse_ratio is not None:
-                x_base = block_medians(maxima, block_size).clamp_min(1e-12)
-                score = max(score, (maxima / x_base).max().item())
+                x_ratio = channel_block_ratios(
+                    fit, block_size, getattr(config, "activation_quantile", None)
+                )
+                if min_occ is not None:
+                    occ = channel_block_occupancy(fit, block_size, sparse_ratio)
+                    eligible = (maxima > 0) & (occ >= float(min_occ))
+                    score = float(x_ratio[eligible].max().item()) if eligible.any().item() else 0.0
+                else:
+                    score = float(x_ratio.max().item())
+            else:
+                score = peak / maxima.mean().item()
             if math.isfinite(score):
                 scores[name] = float(score)
     return scores
@@ -268,14 +277,19 @@ def _fit_joint_factors(
             raise ValueError(f"Expected matching finite canonical BF16 weights for {name}")
         current_factor = current_factors.get(name, torch.ones(weight.shape[1], dtype=torch.float32))
         occ_vec = None
-        if sparse_ratio is not None and min_occ is not None:
+        x_ratio_vec = None
+        if sparse_ratio is not None:
             raw_rows = samples[name][: config.max_rows].detach()
             fit_slice = (
                 raw_rows[fit_indices]
                 if fit_indices is not None
                 else raw_rows[: len(raw_rows) // 2]
             )
-            occ_vec = channel_block_occupancy(fit_slice, block_size, sparse_ratio)
+            x_ratio_vec = channel_block_ratios(
+                fit_slice, block_size, getattr(config, "activation_quantile", None)
+            )
+            if min_occ is not None:
+                occ_vec = channel_block_occupancy(fit_slice, block_size, sparse_ratio)
         fit_out = _fit_smoothing_factor(
             maxima,
             weight,
@@ -289,6 +303,7 @@ def _fit_joint_factors(
             weight_2d_tiles=weight_2d_tiles,
             is_fused_gate_up=name.endswith(".mlp.gate_up_proj.weight"),
             return_diagnostics=(sparse_ratio is not None),
+            x_ratios=x_ratio_vec,
         )
         if sparse_ratio is not None:
             factor, fit_diag = fit_out
