@@ -87,7 +87,7 @@ class TestLM(nn.Module):
                 layer.mlp = TestProjection(index, full_mlp=recipe.uses_full_mlp)
                 self.model.layers.append(layer)
                 if index in selected:
-                    for proj in recipe.target_projections:
+                    for proj in recipe.projections_for_layer(index):
                         mod = layer.mlp.gate_up_proj if proj == "gate_up_proj" else layer.mlp.down_proj
                         weights[state.add_target(index, mod.weight, projection=proj)] = mod.weight
             self.installation = SimpleNamespace(

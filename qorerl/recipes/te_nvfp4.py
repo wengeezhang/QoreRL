@@ -17,12 +17,18 @@ from qorerl.recipes.te_block_linear import (
 )
 
 
-def validate_native_nvfp4(device=None):
-    return validate_native_format("nvfp4", device)
+def validate_native_nvfp4(device=None, *, stochastic_rounding=True):
+    return validate_native_format("nvfp4", device, stochastic_rounding=stochastic_rounding)
 
 
-def native_nvfp4_linear(input, weight, bias=None):
-    return native_block_linear(input, weight, bias, "nvfp4")
+def native_nvfp4_linear(input, weight, bias=None, *, backward_stochastic_rounding=True):
+    return native_block_linear(
+        input,
+        weight,
+        bias,
+        "nvfp4",
+        backward_stochastic_rounding=backward_stochastic_rounding,
+    )
 
 
 @torch.no_grad()

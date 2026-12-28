@@ -117,6 +117,8 @@ class RecipeState:
         if projection not in self.spec.target_projections:
             raise ValueError(f"Projection {projection!r} outside recipe scope {self.spec.target_projections}")
         name = mlp_projection_name(index, projection)
+        if self.spec.is_bf16_shielded(index, projection):
+            raise ValueError(f"Target is shielded in BF16 by recipe: {name}")
         if name in self.targets:
             raise ValueError(f"Duplicate recipe target: {name}")
         if self.spec.layers is not None and index not in self.spec.layers:
@@ -286,4 +288,8 @@ class RecipeState:
             )
         if self.spec.allow_layer_expansion:
             report["eligible_targets"] = sorted(self.targets)
+        if self.spec.bf16_fc1_layers is not None:
+            report["bf16_shielded_targets"] = [
+                gate_up_proj_name(index) for index in self.spec.bf16_fc1_layers
+            ]
         return report

@@ -415,6 +415,37 @@ def test_nvfp4_dispatch_and_calibration_share_the_selected_kernel(megatron_stubs
     torch.testing.assert_close(calls[1][1], (smooth_layer.weight * factor).bfloat16(), rtol=0, atol=0)
     assert installed.report()["fprop"] == installed.report()["wgrad"] == "nvfp4_e2m1"
 
+    # Explicit stochastic_rounding=False passes backward_stochastic_rounding=False to native_nvfp4_linear.
+    sr_flags = []
+    monkeypatch.setattr(
+        te_nvfp4,
+        "validate_native_nvfp4",
+        lambda *, stochastic_rounding=True: {
+            "backend": "te_nvfp4_stub",
+            "stochastic_rounding": stochastic_rounding,
+        },
+    )
+
+    def nvfp4_linear_kw(x, weight, *, backward_stochastic_rounding=True):
+        sr_flags.append(backward_stochastic_rounding)
+        return F.linear(x, weight)
+
+    monkeypatch.setattr(te_nvfp4, "native_nvfp4_linear", nvfp4_linear_kw)
+    cfg_no_sr = TrainConfig(
+        recipe_id="mlp-down-v1",
+        recipe_options={"precision": "nvfp4", "layers": [0], "stochastic_rounding": False},
+    )
+    inst_no_sr = adapter.install(GPTModel(), cfg_no_sr.recipe, num_layers=2)
+    assert inst_no_sr.report()["stochastic_rounding"] is False
+    inst_no_sr.weights[down_proj_name(0)]
+    x_probe = torch.randn(2, 64, dtype=torch.bfloat16)
+    inst_no_sr.forward(
+        SimpleNamespace(weight=torch.randn(32, 64, dtype=torch.bfloat16)),
+        x_probe,
+        down_proj_name(0),
+    )
+    assert sr_flags == [False]
+
 
 @pytest.mark.parametrize(
     "recipe,options",
@@ -470,3 +501,73 @@ def test_native_discovery_observes_existing_operator_and_removes_capture(megatro
         assert not hasattr(learner, "recipe_state")
     else:
         assert learner.recipe_installation.calibrator is None
+
+
+def test_megatron_bf16_fc1_shielding_leaves_shielded_fc1_native_bf16(megatron_stubs, monkeypatch):
+    from qorerl.recipes import te_nvfp4
+    from qorerl.recipes.state import gate_up_proj_name
+
+    class TELayerNormColumnParallelLinear(torch.nn.Linear):
+        def __init__(self, dtype=torch.bfloat16):
+            super().__init__(64, 64, bias=False, dtype=dtype)
+            self.layer_norm_weight = torch.nn.Parameter(torch.ones(64, dtype=dtype))
+            self.normalization = "RMSNorm"
+            self.eps = 1e-6
+            self.zero_centered_gamma = False
+            self.return_layernorm_output = False
+            self.return_layernorm_output_gathered = False
+
+        def forward(self, x):
+            normed = F.rms_norm(x, (x.shape[-1],), self.layer_norm_weight, self.eps)
+            return F.linear(normed, self.weight), None
+
+    te_mod = sys.modules["megatron.core.extensions.transformer_engine"]
+    monkeypatch.setattr(
+        te_mod, "TELayerNormColumnParallelLinear", TELayerNormColumnParallelLinear, raising=False
+    )
+    monkeypatch.setattr(
+        te_nvfp4,
+        "validate_native_nvfp4",
+        lambda *, stochastic_rounding=True: {
+            "backend": "te_nvfp4_stub",
+            "stochastic_rounding": stochastic_rounding,
+        },
+    )
+    nvfp4_calls = []
+
+    def nvfp4_linear(x, weight):
+        nvfp4_calls.append(tuple(weight.shape))
+        return F.linear(x, weight)
+
+    monkeypatch.setattr(te_nvfp4, "native_nvfp4_linear", nvfp4_linear)
+
+    model = GPTModel()
+    for layer in model.decoder.layers:
+        fc1 = TELayerNormColumnParallelLinear()
+        layer.mlp.linear_fc1 = fc1
+        layer.mlp.forward = lambda x, _m=layer.mlp: _m.linear_fc2(_m.linear_fc1(x)[0])[0]
+
+    recipe = resolve_recipe("mlp-v1", {"precision": "nvfp4", "bf16_fc1_layers": [1]})
+    installed = adapter.install(model, recipe, num_layers=2)
+
+    assert set(installed.state.targets) == {
+        gate_up_proj_name(0),
+        down_proj_name(0),
+        down_proj_name(1),
+    }
+    assert model.decoder.layers[1].mlp.linear_fc1.forward.__func__ is TELayerNormColumnParallelLinear.forward
+    assert "_qorerl_recipe" not in vars(model.decoder.layers[1].mlp.linear_fc1)
+    assert model.decoder.layers[0].mlp.linear_fc1._qorerl_recipe == recipe.identity
+    assert model.decoder.layers[1].mlp.linear_fc2._qorerl_recipe == recipe.identity
+
+    x = torch.randn(2, 64, dtype=torch.bfloat16, requires_grad=True)
+    out = model(x)
+    out.sum().backward()
+    # 3 low-precision GEMMs ran (L0 fc1, L0 fc2, L1 fc2); L1 fc1 executed native BF16.
+    assert len(nvfp4_calls) == 3
+    assert installed.report()["calls"] == {
+        gate_up_proj_name(0): 1,
+        down_proj_name(0): 1,
+        down_proj_name(1): 1,
+    }
+    assert model.decoder.layers[1].mlp.linear_fc1.weight.grad is not None

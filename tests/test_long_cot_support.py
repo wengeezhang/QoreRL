@@ -1243,3 +1243,147 @@ def test_balanced_strided_sampling_distributes_quota_across_group_branches():
     assert len(entries_b) == 4
     assert [len(pos) for _, _, pos, _, _ in entries_b] == [16, 16, 16, 16]
     assert len({tokens[30] for tokens, _, _, _, _ in entries_b}) == 4
+
+
+def test_recipe2_bf16_fc1_shield_suite_and_diagnostic_arms(tmp_path):
+    """Verify Recipe #2 benchmark arms in compare_8b_longcot_nvfp4 and Phase 1/3 diagnostic arms."""
+    import importlib.util
+    from pathlib import Path
+
+    def _load_script(rel_path: str, mod_name: str):
+        path = Path(__file__).resolve().parents[1] / rel_path
+        spec = importlib.util.spec_from_file_location(mod_name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    runner = _load_script("scripts/b200/compare_8b_longcot_nvfp4.py", "compare_r2_mod")
+    diag_mod = _load_script("scripts/b200/diagnose_nvfp4_checkpoint.py", "diag_r2_mod")
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    train_file = data_dir / "train.jsonl"
+    test_file = data_dir / "test.jsonl"
+    train_line = json.dumps({"question": "1+1?", "answer": "2"}) + "\n"
+    test_line = json.dumps({"question": "2+2?", "answer": "4"}) + "\n"
+    train_file.write_text(train_line, encoding="utf-8")
+    test_file.write_text(test_line, encoding="utf-8")
+    import hashlib
+
+    train_digest = hashlib.sha256(train_line.encode("utf-8")).hexdigest()
+    test_digest = hashlib.sha256(test_line.encode("utf-8")).hexdigest()
+    (data_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "splits": {
+                    "train": {"data_path": "train.jsonl", "sha256": train_digest},
+                    "test": {"data_path": "test.jsonl", "sha256": test_digest},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    suite_dir = tmp_path / "suite_r2"
+    parser = runner.argparse.ArgumentParser()
+    # Invoke via main CLI parser to exercise real flag parsing
+    prep_args = argparse.Namespace(
+        suite=str(suite_dir),
+        env_root="/opt/qorerl/envs",
+        hf_home="",
+        data_dir=str(data_dir),
+        task_id="math",
+        eval_split="test",
+        enable_thinking=True,
+        worker_placement="separate",
+        collocate_offload=None,
+        rollout_workers=1,
+        gpu_memory_utilization=None,
+        recompute_granularity="full",
+        loss_chunk_tokens=512,
+        seed=42,
+        steps=20,
+        prompts_per_step=8,
+        group_size=8,
+        max_new_tokens=6144,
+        max_model_len=7168,
+        learning_rate=1e-6,
+        loss_reduction="token_mean",
+        clip_epsilon=0.2,
+        clip_epsilon_high=0.28,
+        overlong_buffer_tokens=1024,
+        overlong_penalty=0.5,
+        rpc_timeout=3600.0,
+        keep_pt_blobs=False,
+        eval_every=20,
+        calibration_every=10,
+        first_calibration_step=1,
+        scope="mlp_full_36",
+        factor_mode="both",
+        candidate_projections="",
+        alpha_candidates="0.25,0.5",
+        allow_all_fitted=False,
+        allow_fc1_fitted=None,
+        activation_quantile=0.95,
+        outlier_threshold=4.0,
+        sparse_channel_ratio=4.0,
+        min_channel_occupancy=0.5,
+        quant_block_size=16,
+        min_select_group_improve_fraction=0.6,
+        min_factor_log2_drift=0.25,
+        two_stage_refine_top_layers=4,
+        drift_trigger_kl_ratio=1.15,
+        drift_trigger_metric_ratio=1.25,
+        compare_local=False,
+        frozen_probe_rows=64,
+        hadamard_block_size=128,
+        position_sampling="strided",
+        max_rows=1024,
+        max_rows_per_group=128,
+        max_seq_len=0,
+        max_singleton_layers=12,
+        arms="bf16,direct_nvfp4,nvfp4_bf16_shield,nvfp4_bf16_shield_sq",
+        bf16_fc1_layers="",
+        disable_stochastic_rounding=False,
+    )
+    del parser
+    runner.prepare(prep_args)
+
+    manifest = json.loads((suite_dir / "suite_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["arms"] == [
+        "bf16",
+        "direct_nvfp4",
+        "nvfp4_bf16_shield",
+        "nvfp4_bf16_shield_sq",
+    ]
+    assert manifest["bf16_fc1_layers"] == [1, 2, 3, 4, 5, 6, 7, 35]
+
+    shield_cfg = TrainConfig.load(suite_dir / "nvfp4_bf16_shield.json")
+    assert shield_cfg.recipe.name == "nvfp4-mlp-v1"
+    assert shield_cfg.recipe.bf16_fc1_layers == (1, 2, 3, 4, 5, 6, 7, 35)
+    assert shield_cfg.recipe.uses_backward_stochastic_rounding is True
+
+    shield_sq_cfg = TrainConfig.load(suite_dir / "nvfp4_bf16_shield_sq.json")
+    assert shield_sq_cfg.recipe.name == "nvfp4-smoothquant-mlp-v1"
+    assert shield_sq_cfg.recipe.bf16_fc1_layers == (1, 2, 3, 4, 5, 6, 7, 35)
+    assert shield_sq_cfg.active_calibration.candidate_projections == ("gate_up_proj",)
+    assert shield_sq_cfg.active_calibration.include_fc1_fitted is True
+    assert shield_sq_cfg.active_calibration.include_all_fitted is False
+
+    # Diagnostic CPU dry-run exercises automatic Recipe #2 discovery (L0 & L1 have 65536x/2048x gains)
+    diag_args = diag_mod.build_parser().parse_args(
+        ["--backend", "torch_test", "--prompt-groups", "4", "--group-size", "2", "--max-rows", "32"]
+    )
+    report = diag_mod.run_diagnostic(diag_args)
+    p1 = report["phase1_precision_interventions"]
+    p2 = report["phase2_anatomy_and_smoothquant"]
+    p3 = report["phase3_backward_and_update_fidelity"]
+    assert p1["bf16_fc1_shield_layers"] == [0, 1]
+    assert p2["recipe2_bf16_fc1_discovery"]["selected_layers"] == [0, 1]
+    # 3 layers x 2 projections = 6 total MLP projections; shielding 2 fc1 leaves 4 low-precision targets!
+    r2_arm = p1["arms"]["recipe2_bf16_fc1_shield_nvfp4"]
+    assert r2_arm["low_precision_target_count"] == 4
+    assert r2_arm["bf16_bypass_target_count"] == 2
+    assert p1["k_recipe2_bf16_fc1_shield"] < p1["k12_full_mlp"]
+    assert p3["nvfp4_bf16_shield_vs_bf16"]["bf16_fc1_layers"] == [0, 1]
+    assert p3["nvfp4_bf16_shield_vs_bf16"]["canonical_grad"]["finite"] is True

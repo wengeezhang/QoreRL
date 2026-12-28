@@ -26,7 +26,10 @@ MODEL = "Qwen/Qwen3-8B"
 REVISION = "b968826d9c46dd6066d109eabc6255188de91218"
 SCOPED_LAYERS = [3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 34]
 INITIAL_SQ_LAYERS = [6, 12, 18, 24, 30]
+DEFAULT_BF16_FC1_LAYERS = [1, 2, 3, 4, 5, 6, 7, 35]
 ARMS = ("bf16", "direct_nvfp4", "nvfp4_hadamard", "nvfp4_selective_sq")
+OPTIONAL_ARMS = ("nvfp4_bf16_shield", "nvfp4_bf16_shield_sq")
+ALL_ARMS = (*ARMS, *OPTIONAL_ARMS)
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -42,8 +45,40 @@ def source_revision():
     return os.environ.get("QORERL_SOURCE_REVISION", "unknown")
 
 
-def arm_dir(suite: Path, arm: str) -> Path:
-    return suite / f"{ARMS.index(arm) + 1:02d}-{arm.replace('_', '-')}"
+def _suite_arms(suite: Path) -> tuple[str, ...]:
+    manifest_path = Path(suite) / "suite_manifest.json"
+    if manifest_path.is_file():
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        arms = data.get("arms")
+        if isinstance(arms, list) and arms:
+            return tuple(arms)
+    return ARMS
+
+
+def arm_dir(suite: Path, arm: str, arms: tuple[str, ...] | list[str] | None = None) -> Path:
+    ordered = tuple(arms) if arms is not None else _suite_arms(suite)
+    return suite / f"{ordered.index(arm) + 1:02d}-{arm.replace('_', '-')}"
+
+
+def parse_arms(raw: str | None) -> list[str]:
+    if raw is None or not str(raw).strip():
+        return list(ARMS)
+    items = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not items or len(set(items)) != len(items):
+        raise ValueError("--arms must contain distinct nonempty arm names")
+    unknown = [arm for arm in items if arm not in ALL_ARMS]
+    if unknown:
+        raise ValueError(f"Unsupported --arms {unknown!r}; choose from {list(ALL_ARMS)}")
+    return items
+
+
+def parse_layer_list(raw: str | None) -> list[int] | None:
+    if raw is None or not str(raw).strip():
+        return None
+    values = [int(part.strip()) for part in str(raw).split(",") if part.strip()]
+    if not values or any(v < 0 for v in values) or len(set(values)) != len(values):
+        raise ValueError("--bf16-fc1-layers must contain distinct nonnegative layer indices")
+    return sorted(values)
 
 
 def parse_alphas(raw: str) -> list[float]:
@@ -195,15 +230,82 @@ def prepare(args):
         if raw_cand_projs and raw_cand_projs.strip()
         else None
     )
+    selected_arms = parse_arms(getattr(args, "arms", ""))
+    explicit_bf16_fc1 = parse_layer_list(getattr(args, "bf16_fc1_layers", ""))
+    uses_shield_arm = any(
+        arm in ("nvfp4_bf16_shield", "nvfp4_bf16_shield_sq") for arm in selected_arms
+    )
+    if (uses_shield_arm or explicit_bf16_fc1 is not None) and not full_mlp:
+        raise ValueError("Recipe #2 BF16 fc1 shielding requires --scope mlp_full_36")
+    bf16_fc1_layers = (
+        explicit_bf16_fc1
+        if explicit_bf16_fc1 is not None
+        else (list(DEFAULT_BF16_FC1_LAYERS) if uses_shield_arm else None)
+    )
+    disable_sr = bool(getattr(args, "disable_stochastic_rounding", False))
+    sr_opts = {"stochastic_rounding": False} if disable_sr else {}
+
+    def _make_sq_cal_cfg(*, default_fc1_only: bool = False) -> dict:
+        cand_projs = (
+            ["gate_up_proj"]
+            if (default_fc1_only and candidate_projections is None)
+            else candidate_projections
+        )
+        all_fitted = False if (default_fc1_only and candidate_projections is None) else args.allow_all_fitted
+        fc1_fitted = True if (default_fc1_only and candidate_projections is None) else include_fc1_fitted
+        return {
+            "refresh_every_optimizer_steps": args.calibration_every,
+            "first_refresh_optimizer_steps": args.first_calibration_step or None,
+            "discover_outliers": True,
+            "outlier_threshold": float(getattr(args, "outlier_threshold", 4.0)),
+            "approval": "auto",
+            "evaluation_scope": "model_logits",
+            "logits_metric": "kl",
+            "sampling_strategy": "balanced",
+            "position_sampling": args.position_sampling,
+            "candidate_strategy": "selective",
+            "factor_mode": factor_mode,
+            "alpha": alpha_candidates[-1],
+            "alpha_candidates": alpha_candidates,
+            "include_all_fitted": all_fitted,
+            "include_fc1_fitted": fc1_fitted,
+            "candidate_projections": cand_projs,
+            "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
+            "min_factor_log2_drift": args.min_factor_log2_drift,
+            "two_stage_refine_top_layers": (
+                two_stage_refine_top_layers if two_stage_refine_top_layers > 0 else None
+            ),
+            "drift_trigger_kl_ratio": (
+                args.drift_trigger_kl_ratio
+                if args.drift_trigger_kl_ratio > 0 and args.frozen_probe_rows > 0
+                else None
+            ),
+            "drift_trigger_metric_ratio": (
+                args.drift_trigger_metric_ratio if args.drift_trigger_metric_ratio > 0 else None
+            ),
+            "activation_quantile": activation_quantile,
+            "sparse_channel_ratio": sparse_channel_ratio,
+            "min_channel_occupancy": min_channel_occupancy,
+            "quant_block_size": quant_block_size,
+            "compare_local": args.compare_local,
+            "max_singleton_layers": max_singleton_layers,
+            "evaluate_all_heldout": False,
+            "cache_prefix_activations": True,
+            "frozen_probe_max_rows": args.frozen_probe_rows,
+            "max_rows": args.max_rows,
+            "max_rows_per_group": max_rows_per_group,
+            "max_seq_len": max_seq_len,
+            "min_relative_improvement": 0.01,
+        }
 
     configs = {}
-    for arm in ARMS:
+    for arm in selected_arms:
         cfg = dict(shared)
         if arm == "bf16":
             cfg["recipe_id"] = "bf16-baseline-v1"
         elif arm == "direct_nvfp4":
             cfg["recipe_id"] = "mlp-v1" if full_mlp else "mlp-down-v1"
-            opts = {"precision": "nvfp4"}
+            opts = {"precision": "nvfp4", **sr_opts}
             if target_layers is not None:
                 opts["layers"] = target_layers
             cfg["recipe_options"] = opts
@@ -213,6 +315,7 @@ def prepare(args):
                 "precision": "nvfp4",
                 "block_size": args.hadamard_block_size,
                 "seed": args.seed,
+                **sr_opts,
             }
             if target_layers is not None:
                 opts["layers"] = target_layers
@@ -222,57 +325,30 @@ def prepare(args):
             opts = {
                 "precision": "nvfp4",
                 "allow_layer_expansion": True,
+                **sr_opts,
             }
             if target_layers is not None:
                 opts["layers"] = target_layers
             if initial_sq_layers is not None:
                 opts["smoothquant_layers"] = initial_sq_layers
             cfg["recipe_options"] = opts
-            cal_cfg = {
-                "refresh_every_optimizer_steps": args.calibration_every,
-                "first_refresh_optimizer_steps": args.first_calibration_step or None,
-                "discover_outliers": True,
-                "outlier_threshold": float(getattr(args, "outlier_threshold", 4.0)),
-                "approval": "auto",
-                "evaluation_scope": "model_logits",
-                "logits_metric": "kl",
-                "sampling_strategy": "balanced",
-                "position_sampling": args.position_sampling,
-                "candidate_strategy": "selective",
-                "factor_mode": factor_mode,
-                "alpha": alpha_candidates[-1],
-                "alpha_candidates": alpha_candidates,
-                "include_all_fitted": args.allow_all_fitted,
-                "include_fc1_fitted": include_fc1_fitted,
-                "candidate_projections": candidate_projections,
-                "min_select_group_improve_fraction": args.min_select_group_improve_fraction,
-                "min_factor_log2_drift": args.min_factor_log2_drift,
-                "two_stage_refine_top_layers": (
-                    two_stage_refine_top_layers if two_stage_refine_top_layers > 0 else None
-                ),
-                "drift_trigger_kl_ratio": (
-                    args.drift_trigger_kl_ratio
-                    if args.drift_trigger_kl_ratio > 0 and args.frozen_probe_rows > 0
-                    else None
-                ),
-                "drift_trigger_metric_ratio": (
-                    args.drift_trigger_metric_ratio if args.drift_trigger_metric_ratio > 0 else None
-                ),
-                "activation_quantile": activation_quantile,
-                "sparse_channel_ratio": sparse_channel_ratio,
-                "min_channel_occupancy": min_channel_occupancy,
-                "quant_block_size": quant_block_size,
-                "compare_local": args.compare_local,
-                "max_singleton_layers": max_singleton_layers,
-                "evaluate_all_heldout": False,
-                "cache_prefix_activations": True,
-                "frozen_probe_max_rows": args.frozen_probe_rows,
-                "max_rows": args.max_rows,
-                "max_rows_per_group": max_rows_per_group,
-                "max_seq_len": max_seq_len,
-                "min_relative_improvement": 0.01,
+            cfg["recipe_calibration"] = _make_sq_cal_cfg(default_fc1_only=False)
+        elif arm == "nvfp4_bf16_shield":
+            cfg["recipe_id"] = "mlp-v1"
+            cfg["recipe_options"] = {
+                "precision": "nvfp4",
+                "bf16_fc1_layers": list(bf16_fc1_layers),
+                **sr_opts,
             }
-            cfg["recipe_calibration"] = cal_cfg
+        elif arm == "nvfp4_bf16_shield_sq":
+            cfg["recipe_id"] = "smoothquant-mlp-v1"
+            cfg["recipe_options"] = {
+                "precision": "nvfp4",
+                "allow_layer_expansion": True,
+                "bf16_fc1_layers": list(bf16_fc1_layers),
+                **sr_opts,
+            }
+            cfg["recipe_calibration"] = _make_sq_cal_cfg(default_fc1_only=True)
         configs[arm] = TrainConfig(**cfg).to_dict()
 
     suite.mkdir(parents=True, exist_ok=False)
@@ -300,7 +376,9 @@ def prepare(args):
             "clip_epsilon_high": clip_high,
             "overlong_buffer_tokens": args.overlong_buffer_tokens,
             "overlong_penalty": args.overlong_penalty,
-            "arms": list(ARMS),
+            "arms": list(selected_arms),
+            **({"bf16_fc1_layers": list(bf16_fc1_layers)} if bf16_fc1_layers is not None else {}),
+            **({"stochastic_rounding": False} if disable_sr else {}),
             "scoped_layers": target_layers,
             "initial_smoothquant_layers": initial_sq_layers,
             "hadamard_block_size": args.hadamard_block_size,
@@ -347,11 +425,12 @@ def prepare(args):
             "data_manifest": manifest,
             "source_revision": source_revision(),
             "config_sha256": {
-                arm: hashlib.sha256((suite / f"{arm}.json").read_bytes()).hexdigest() for arm in ARMS
+                arm: hashlib.sha256((suite / f"{arm}.json").read_bytes()).hexdigest()
+                for arm in selected_arms
             },
         },
     )
-    print(f"Prepared 4-arm Qwen3-8B Long-CoT NVFP4 suite at {suite}")
+    print(f"Prepared {len(selected_arms)}-arm Qwen3-8B Long-CoT NVFP4 suite at {suite}")
 
 
 def _run_cmd(argv, log_path, env):
@@ -474,11 +553,26 @@ def run_arms(args):
             }
         )
 
+    suite_arms = tuple(manifest.get("arms", ARMS))
     preflight_dir = suite / "preflight"
     if not preflight_dir.exists():
         preflight_dir.mkdir(parents=True)
         preflight_env = {**env, "CUDA_VISIBLE_DEVICES": visible_devices[0]}
-        preflight_cfg = suite / "nvfp4_selective_sq.json"
+        preflight_arm = next(
+            (
+                a
+                for a in (
+                    "nvfp4_selective_sq",
+                    "nvfp4_bf16_shield_sq",
+                    "nvfp4_bf16_shield",
+                    "direct_nvfp4",
+                    "nvfp4_hadamard",
+                )
+                if a in suite_arms
+            ),
+            suite_arms[0],
+        )
+        preflight_cfg = suite / f"{preflight_arm}.json"
         for role, py_bin in (("learner", learner_py), ("rollout", rollout_py)):
             _run_cmd(
                 [
@@ -497,9 +591,9 @@ def run_arms(args):
                 preflight_env,
             )
 
-    targets = list(ARMS) if args.arm == "all" else [args.arm]
+    targets = list(suite_arms) if args.arm == "all" else [args.arm]
     for arm in targets:
-        target = arm_dir(suite, arm)
+        target = arm_dir(suite, arm, suite_arms)
         run_out = target / "run"
         if (run_out / "summary.json").exists():
             print(f"Skipping completed arm {arm} at {run_out}", flush=True)
@@ -525,7 +619,7 @@ def run_arms(args):
         if args.max_logprob_gap > 0:
             audit_cmd.extend(["--max-logprob-gap", str(args.max_logprob_gap)])
         subprocess.run(list(map(str, audit_cmd)), env=env, check=False)
-        if arm == "nvfp4_selective_sq":
+        if arm in ("nvfp4_selective_sq", "nvfp4_bf16_shield_sq"):
             _run_cmd(
                 [
                     learner_py,
@@ -556,10 +650,11 @@ def _read_jsonl(path: Path):
 
 def summarize(suite: Path):
     suite = Path(suite).resolve()
+    suite_arms = _suite_arms(suite)
     rows = {}
     frozen_trajectories = {}
-    for arm in ARMS:
-        target = arm_dir(suite, arm)
+    for arm in suite_arms:
+        target = arm_dir(suite, arm, suite_arms)
         run_out = target / "run"
         if not (run_out / "metrics.jsonl").is_file():
             continue
@@ -797,10 +892,31 @@ def main():
     prep.add_argument("--max-rows-per-group", type=int, default=128)
     prep.add_argument("--max-seq-len", type=int, default=0)
     prep.add_argument("--max-singleton-layers", type=int, default=None)
+    prep.add_argument(
+        "--arms",
+        default="",
+        help=(
+            "Optional comma-separated arms to prepare "
+            f"(default: {','.join(ARMS)}; optional Recipe #2 arms: {','.join(OPTIONAL_ARMS)})."
+        ),
+    )
+    prep.add_argument(
+        "--bf16-fc1-layers",
+        default="",
+        help=(
+            "Optional comma-separated fc1 layer indices shielded in BF16 for Recipe #2 "
+            f"(default when Recipe #2 arms are selected: {','.join(map(str, DEFAULT_BF16_FC1_LAYERS))})."
+        ),
+    )
+    prep.add_argument(
+        "--disable-stochastic-rounding",
+        action="store_true",
+        help="Disable NVFP4 backward gradient stochastic rounding for ablation.",
+    )
 
     run = sub.add_parser("run")
     run.add_argument("--suite", required=True)
-    run.add_argument("--arm", choices=(*ARMS, "all"), default="all")
+    run.add_argument("--arm", choices=(*ALL_ARMS, "all"), default="all")
     run.add_argument("--max-logprob-gap", type=float, default=50.0)
     run.add_argument("--keep-pt-blobs", action="store_true")
 

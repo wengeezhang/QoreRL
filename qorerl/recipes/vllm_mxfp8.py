@@ -105,6 +105,8 @@ def _load_nvfp4_backend():
 
     metadata = {
         **validate_native_nvfp4(),
+        "stochastic_rounding": False,
+        "stochastic_rounding_scope": "none",
         "backend": "vllm_transformer_engine_native_nvfp4",
         "vllm_version": vllm_version,
         "train_rollout_numerical_agreement": "unvalidated",
@@ -304,7 +306,7 @@ def install(model, recipe):
     installation = VLLMRecipeInstallation(state, backend, [])
     modules = dict(model.named_modules())
     for index in selected:
-        for proj in recipe.target_projections:
+        for proj in recipe.projections_for_layer(index):
             runtime_name = f"model.layers.{index}.mlp.{proj}"
             layer = modules.get(runtime_name)
             expected_cls = backend.column_linear if proj == "gate_up_proj" else backend.linear

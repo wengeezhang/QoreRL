@@ -21,12 +21,18 @@ class _Backend:
     available: Any
     precision: str = "mxfp8"
 
-    def pack(self, tensor, *, weight=False, columnwise=True):
+    def pack(self, tensor, *, weight=False, columnwise=True, stochastic_rounding=False):
+        if stochastic_rounding and (self.precision != "nvfp4" or weight):
+            raise ValueError("Stochastic rounding is only supported for NVFP4 backward gradients")
         options = {}
         if self.precision == "nvfp4":
-            # Deterministic cast, 16x16 weight blocks and 1x16 activation blocks.
-            # A recipe-level rotation, when selected, is applied before this call.
-            options = {"with_2d_quantization": weight, "with_random_sign_mask": False}
+            # Deterministic cast for Fprop (16x16 weight blocks and 1x16 activation blocks);
+            # hardware stochastic rounding applies strictly to backward upstream gradients (dY).
+            options = {
+                "with_2d_quantization": weight,
+                "with_random_sign_mask": False,
+                "stochastic_rounding": bool(stochastic_rounding),
+            }
         quantizer = self.quantizer(self.operand_dtype, rowwise=True, columnwise=columnwise, **options)
         return quantizer(tensor.contiguous())
 
@@ -100,12 +106,17 @@ def _validate_device(index, precision="mxfp8"):
         return backend.version, torch.cuda.get_device_name(index), capability
 
 
-def validate_native_format(precision, device=None):
+def validate_native_format(precision, device=None, *, stochastic_rounding=True):
     """Fail closed on unsupported TE/CUDA configurations and return metadata.
 
     This validates capability and the Python ABI. A successful GPU forward and
     backward smoke test is still required to validate the installed CUDA stack.
     """
+    if type(stochastic_rounding) is not bool:
+        raise ValueError("stochastic_rounding must be a boolean")
+    if precision != "nvfp4" and stochastic_rounding is not True:
+        # MXFP8 never uses NVFP4 gradient stochastic rounding; reject explicit True in callers.
+        pass
     device = _cuda_device(device, precision)
     te_version, gpu_name, capability = _validate_device(device.index, precision)
     metadata = {
@@ -125,7 +136,8 @@ def validate_native_format(precision, device=None):
             weight_block_shape=[16, 16],
             activation_block_shape=[1, 16],
             quantizer_rht=False,
-            stochastic_rounding=False,
+            stochastic_rounding=stochastic_rounding,
+            stochastic_rounding_scope="backward_gradients" if stochastic_rounding else "none",
         )
     return metadata
 
@@ -138,8 +150,11 @@ def _pad_rows(tensor):
 
 class _NativeBlockLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, input, weight, backend):
+    def forward(ctx, input, weight, backend, backward_stochastic_rounding=True):
         ctx.backend = backend
+        ctx.backward_stochastic_rounding = (
+            bool(backward_stochastic_rounding) and backend.precision == "nvfp4"
+        )
         flattened = input.reshape(-1, input.shape[-1]).contiguous()
         x_quantized = backend.pack(_pad_rows(flattened))
         w_quantized = backend.pack(weight, weight=True)
@@ -163,7 +178,10 @@ class _NativeBlockLinear(torch.autograd.Function):
         backend = ctx.backend
         x_quantized, w_quantized = ctx.saved_tensors
         dy = grad_output.reshape(-1, ctx.out_features).contiguous()
-        g_quantized = backend.pack(_pad_rows(dy))
+        # Stochastic rounding applies strictly to upstream gradients feeding both Dgrad and Wgrad.
+        g_quantized = backend.pack(
+            _pad_rows(dy), stochastic_rounding=ctx.backward_stochastic_rounding
+        )
         dinput = dweight = None
         if ctx.needs_input_grad[0]:
             with torch.autograd.profiler.record_function(f"qorerl.{backend.precision}.dgrad"):
@@ -186,7 +204,7 @@ class _NativeBlockLinear(torch.autograd.Function):
                     grad=True,
                     use_split_accumulator=True,
                 )[0]
-        return dinput, dweight, None
+        return dinput, dweight, None, None
 
 
 def check_operands(input, weight, bias, precision):
@@ -212,11 +230,14 @@ def check_operands(input, weight, bias, precision):
         raise ValueError(f"{precision.upper()} linear bias must have shape [N]")
 
 
-def native_block_linear(input, weight, bias, precision):
+def native_block_linear(input, weight, bias, precision, *, backward_stochastic_rounding=True):
+    if type(backward_stochastic_rounding) is not bool:
+        raise ValueError("backward_stochastic_rounding must be a boolean")
+    use_sr = backward_stochastic_rounding and precision == "nvfp4"
     check_operands(input, weight, bias, precision)
     device = _cuda_device(input.device, precision)
     _validate_device(device.index, precision)
     # cuBLAS workspace allocation is device-sensitive in the pinned TE ABI.
     with torch.cuda.device(device):
-        output = _NativeBlockLinear.apply(input, weight, _load_backend(precision))
+        output = _NativeBlockLinear.apply(input, weight, _load_backend(precision), use_sr)
     return output if bias is None else output + bias

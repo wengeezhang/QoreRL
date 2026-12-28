@@ -312,3 +312,59 @@ def test_format_selection_and_invalid_bounds_are_checked_before_execution():
             recipe_id="smoothquant-mlp-down-v1",
             recipe_options={"precision": "nvfp4"},
         )
+    # NVFP4 enables backward gradient stochastic rounding by default, allows disabling for ablation,
+    # and rejects stochastic_rounding on MXFP8.
+    nv_default = resolve_recipe("mlp-v1", {"precision": "nvfp4"})
+    nv_explicit_true = resolve_recipe("mlp-v1", {"precision": "nvfp4", "stochastic_rounding": True})
+    nv_disabled = resolve_recipe("mlp-v1", {"precision": "nvfp4", "stochastic_rounding": False})
+    mx_default = resolve_recipe("mlp-v1", {"precision": "mxfp8"})
+    assert nv_default.uses_backward_stochastic_rounding is True
+    assert nv_explicit_true.uses_backward_stochastic_rounding is True
+    assert nv_default.identity == nv_explicit_true.identity
+    assert nv_disabled.uses_backward_stochastic_rounding is False
+    assert nv_disabled.identity != nv_default.identity
+    assert nv_disabled.to_dict()["stochastic_rounding"] is False
+    assert mx_default.uses_backward_stochastic_rounding is False
+    with pytest.raises(ValueError, match="nvfp4"):
+        resolve_recipe("mlp-v1", {"precision": "mxfp8", "stochastic_rounding": True})
+    with pytest.raises(ValueError, match="boolean"):
+        resolve_recipe("mlp-v1", {"precision": "nvfp4", "stochastic_rounding": 1})
+
+
+def test_bf16_fc1_layers_shielding_contract_and_state_invariants():
+    from qorerl.recipes.state import RecipeState, down_proj_name, gate_up_proj_name
+
+    base = resolve_recipe("mlp-v1", {"precision": "nvfp4"})
+    empty = resolve_recipe("mlp-v1", {"precision": "nvfp4", "bf16_fc1_layers": []})
+    shielded = resolve_recipe("mlp-v1", {"precision": "nvfp4", "bf16_fc1_layers": [35, 1, 7]})
+    assert empty.bf16_fc1_layers is None
+    assert empty.identity == base.identity
+    assert shielded.bf16_fc1_layers == (1, 7, 35)
+    assert shielded.identity != base.identity
+    assert shielded.to_dict()["schema"] == 2
+    assert shielded.to_dict()["bf16_fc1_layers"] == [1, 7, 35]
+    assert shielded.projections_for_layer(0) == ("gate_up_proj", "down_proj")
+    assert shielded.projections_for_layer(1) == ("down_proj",)
+    assert shielded.projections_for_layer(35) == ("down_proj",)
+
+    with pytest.raises(ValueError, match="exceed model's 35 layers"):
+        shielded.select_layers(35)
+    assert shielded.select_layers(36) == tuple(range(36))
+
+    # Rejects down_proj-only presets, duplicates, negative indices, and out-of-scope subsets.
+    for down_only in ("mlp-down-v1", "hadamard-mlp-down-v1", "smoothquant-mlp-down-v1"):
+        with pytest.raises(ValueError, match="full-MLP"):
+            resolve_recipe(down_only, {"precision": "nvfp4", "bf16_fc1_layers": [1]})
+    with pytest.raises(ValueError, match="distinct nonnegative"):
+        resolve_recipe("mlp-v1", {"precision": "nvfp4", "bf16_fc1_layers": [1, 1]})
+    with pytest.raises(ValueError, match="subset of low-precision layers"):
+        resolve_recipe("mlp-v1", {"precision": "nvfp4", "layers": [0, 2], "bf16_fc1_layers": [1]})
+
+    state = RecipeState(resolve_recipe("mlp-v1", {"precision": "nvfp4", "bf16_fc1_layers": [1]}))
+    w = torch.ones((64, 64), dtype=torch.bfloat16)
+    assert state.add_target(0, w, projection="gate_up_proj") == gate_up_proj_name(0)
+    assert state.add_target(0, w, projection="down_proj") == down_proj_name(0)
+    assert state.add_target(1, w, projection="down_proj") == down_proj_name(1)
+    with pytest.raises(ValueError, match="shielded in BF16"):
+        state.add_target(1, w, projection="gate_up_proj")
+    assert state.report()["bf16_shielded_targets"] == [gate_up_proj_name(1)]

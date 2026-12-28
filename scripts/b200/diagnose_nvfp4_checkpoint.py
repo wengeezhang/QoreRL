@@ -43,9 +43,10 @@ from qorerl.recipes.calibration import (
     channel_activation_stat,
     channel_block_occupancy,
     channel_block_ratios,
+    discover_bf16_fc1_layers,
 )
 from qorerl.recipes.smoothquant import apply_smoothquant_candidate
-from qorerl.recipes.state import smooth_input, smooth_weight
+from qorerl.recipes.state import gate_up_proj_name, smooth_input, smooth_weight
 from qorerl.training.config import TrainConfig
 from qorerl.training.contracts import TrainingBatch, Trajectory
 
@@ -182,8 +183,14 @@ def _relative_l2_and_cosine_stream(
 
 
 @contextlib.contextmanager
-def _projection_intervention(learner, active_projections: set[str], *, capture_dict: dict | None = None):
-    """Route only `active_projections` through low-precision linear while keeping matched RMSNorm."""
+def _projection_intervention(
+    learner,
+    active_projections: set[str],
+    *,
+    capture_dict: dict | None = None,
+    bf16_bypass_targets: set[str] | None = None,
+):
+    """Route only `active_projections` (minus `bf16_bypass_targets`) through low-precision linear."""
     inst = learner.recipe_installation
     orig_linear = inst.linear
     call_counts = {"low_precision": {}, "bf16_bypass": {}}
@@ -197,7 +204,8 @@ def _projection_intervention(learner, active_projections: set[str], *, capture_d
             x_norm = self_inst._post_norm_input(module, x, name)
             if capture_dict is not None and name not in capture_dict:
                 capture_dict[name] = x_norm.detach().reshape(-1, x_norm.shape[-1]).cpu()
-            if proj in active_projections:
+            bypass = bf16_bypass_targets is not None and name in bf16_bypass_targets
+            if proj in active_projections and not bypass:
                 call_counts["low_precision"][name] = call_counts["low_precision"].get(name, 0) + 1
                 tx = self_inst.state.transform_input(x_norm, name)
                 tw = self_inst.state.transform_weight(module.weight, name)
@@ -222,7 +230,8 @@ def _projection_intervention(learner, active_projections: set[str], *, capture_d
                 proj = "gate_up_proj" if name.endswith(".mlp.gate_up_proj.weight") else "down_proj"
                 if capture_dict is not None and name not in capture_dict:
                     capture_dict[name] = x.detach().reshape(-1, x.shape[-1]).cpu()
-                if proj in active_projections and name in installation.state.targets:
+                bypass = bf16_bypass_targets is not None and name in bf16_bypass_targets
+                if proj in active_projections and not bypass and name in installation.state.targets:
                     call_counts["low_precision"][name] = call_counts["low_precision"].get(name, 0) + 1
                     tx = installation.state.transform_input(x, name)
                     tw = installation.state.transform_weight(module.weight, name)
@@ -346,7 +355,15 @@ def run_diagnostic(args) -> dict:
     recipe_opts = (
         {"allow_layer_expansion": True}
         if is_cpu
-        else {"precision": "nvfp4", "allow_layer_expansion": True}
+        else {
+            "precision": "nvfp4",
+            "allow_layer_expansion": True,
+            **(
+                {"stochastic_rounding": False}
+                if getattr(args, "disable_stochastic_rounding", False)
+                else {}
+            ),
+        }
     )
     cfg_kwargs = {}
     if not is_cpu:
@@ -452,16 +469,31 @@ def run_diagnostic(args) -> dict:
             torch.cuda.empty_cache()
 
         print("[Diag] Starting Phase 1: 4-way matched-weight NVFP4 interventions...", flush=True)
-        # ---------------- Phase 1: 4-Way Matched-Weight Precision Intervention (R-10) ----------------
+        # ---------------- Phase 1: Matched-Weight Precision Intervention + Recipe #2 Shield ----------------
+        shield_threshold = float(getattr(args, "shield_outlier_threshold", 25.0))
+        shield_fc1_layers, shield_diagnostics = discover_bf16_fc1_layers(
+            captured_activations,
+            shield_outlier_threshold=shield_threshold,
+            activation_quantile=args.activation_quantile,
+            sparse_channel_ratio=args.sparse_channel_ratio,
+            min_channel_occupancy=args.min_channel_occupancy,
+            precision="mxfp8" if is_cpu else "nvfp4",
+            quant_block_size=block_sz,
+            max_rows=args.max_rows,
+        )
+        shield_target_names = {gate_up_proj_name(idx) for idx in shield_fc1_layers}
         arms_spec = {
-            "fc1_only_nvfp4": {"gate_up_proj"},
-            "fc2_only_nvfp4": {"down_proj"},
-            "full_mlp_nvfp4": {"gate_up_proj", "down_proj"},
+            "fc1_only_nvfp4": ({"gate_up_proj"}, None),
+            "fc2_only_nvfp4": ({"down_proj"}, None),
+            "full_mlp_nvfp4": ({"gate_up_proj", "down_proj"}, None),
+            "recipe2_bf16_fc1_shield_nvfp4": ({"gate_up_proj", "down_proj"}, shield_target_names),
         }
         phase1_arms = {}
         with torch.no_grad():
-            for arm_name, active_set in arms_spec.items():
-                with _projection_intervention(learner, active_set) as call_log:
+            for arm_name, (active_set, bypass_set) in arms_spec.items():
+                with _projection_intervention(
+                    learner, active_set, bf16_bypass_targets=bypass_set
+                ) as call_log:
                     arm_logits = learner.logits(ids).detach()
                 kl_val = _tensor_kl(arm_logits, bf16_logits_1, logit_mask)
                 l2_cos = _relative_l2_and_cosine(arm_logits[logit_mask], bf16_logits_1[logit_mask])
@@ -479,12 +511,17 @@ def run_diagnostic(args) -> dict:
         k1 = phase1_arms["fc1_only_nvfp4"]["kl_vs_bf16"]
         k2 = phase1_arms["fc2_only_nvfp4"]["kl_vs_bf16"]
         k12 = phase1_arms["full_mlp_nvfp4"]["kl_vs_bf16"]
+        k_r2 = phase1_arms["recipe2_bf16_fc1_shield_nvfp4"]["kl_vs_bf16"]
         phase1 = {
             "arms": phase1_arms,
             "k1_fc1_only": k1,
             "k2_fc2_only": k2,
             "k12_full_mlp": k12,
             "interaction_k12_minus_k1_minus_k2": float(k12 - k1 - k2),
+            "bf16_fc1_shield_layers": shield_fc1_layers,
+            "bf16_fc1_shield_threshold": shield_threshold,
+            "k_recipe2_bf16_fc1_shield": k_r2,
+            "recipe2_kl_reduction_vs_full_mlp": float((k12 - k_r2) / k12) if k12 > 0 else 0.0,
         }
 
         print("[Diag] Starting Phase 2: GPU activation/16x16 tile anatomy & SmoothQuant...", flush=True)
@@ -624,6 +661,11 @@ def run_diagnostic(args) -> dict:
                 for fam, items in anatomy_by_family.items()
             },
             "tile_16x16_reconstruction": tile_comparison,
+            "recipe2_bf16_fc1_discovery": {
+                "selected_layers": shield_fc1_layers,
+                "threshold": shield_threshold,
+                "per_layer": shield_diagnostics,
+            },
         }
 
         if args.output:
@@ -684,6 +726,7 @@ def run_diagnostic(args) -> dict:
             s_override: dict[str, torch.Tensor] | None,
             *,
             ref_tensors: dict | None = None,
+            bf16_bypass_targets: set[str] | None = None,
         ):
             _restore_exact_learner_state()
             base_factors = {
@@ -714,7 +757,9 @@ def run_diagnostic(args) -> dict:
                         grad_hooks.callback(param.register_post_accumulate_grad_hook(_acc_hook).remove)
 
                     with torch.enable_grad():
-                        with _projection_intervention(learner, active_projs) as call_log:
+                        with _projection_intervention(
+                            learner, active_projs, bf16_bypass_targets=bf16_bypass_targets
+                        ) as call_log:
                             logits = learner.logits(ids)
                             targets = torch.roll(ids, shifts=-1, dims=1)
                             loss = _chunked_masked_ce(logits, targets, loss_mask)
@@ -781,6 +826,12 @@ def run_diagnostic(args) -> dict:
 
         ref_step = _run_grad_and_one_step(set(), None, ref_tensors=None)
         nvfp4_s1_step = _run_grad_and_one_step({"gate_up_proj", "down_proj"}, None, ref_tensors=ref_step)
+        nvfp4_bf16_shield_step = _run_grad_and_one_step(
+            {"gate_up_proj", "down_proj"},
+            None,
+            ref_tensors=ref_step,
+            bf16_bypass_targets=shield_target_names,
+        )
         nvfp4_sq_step = (
             _run_grad_and_one_step({"gate_up_proj", "down_proj"}, eval_factors, ref_tensors=ref_step)
             if eval_factors
@@ -824,11 +875,21 @@ def run_diagnostic(args) -> dict:
 
         phase3 = {
             "bf16_loss": ref_step["loss"],
+            "backward_stochastic_rounding": bool(
+                not is_cpu and learner.recipe_state.spec.uses_backward_stochastic_rounding
+            ),
             "nvfp4_s1_vs_bf16": {
                 "loss": nvfp4_s1_step["loss"],
                 "low_precision_calls": nvfp4_s1_step["low_precision_calls"],
                 "canonical_grad": nvfp4_s1_step["canonical_grad"],
                 "one_step_delta_w": nvfp4_s1_step["one_step_delta_w"],
+            },
+            "nvfp4_bf16_shield_vs_bf16": {
+                "bf16_fc1_layers": shield_fc1_layers,
+                "loss": nvfp4_bf16_shield_step["loss"],
+                "low_precision_calls": nvfp4_bf16_shield_step["low_precision_calls"],
+                "canonical_grad": nvfp4_bf16_shield_step["canonical_grad"],
+                "one_step_delta_w": nvfp4_bf16_shield_step["one_step_delta_w"],
             },
             "nvfp4_sq_vs_bf16": (
                 {
@@ -896,6 +957,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-channel-occupancy", type=float, default=0.5)
     p.add_argument("--max-singleton-layers", type=int, default=12)
     p.add_argument("--two-stage-refine-top-layers", type=int, default=4)
+    p.add_argument(
+        "--shield-outlier-threshold",
+        type=float,
+        default=25.0,
+        help="Intra-microblock P95 outlier threshold for Recipe #2 BF16 fc1 shielding discovery.",
+    )
+    p.add_argument(
+        "--disable-stochastic-rounding",
+        action="store_true",
+        help="Disable NVFP4 backward gradient stochastic rounding for Phase-3 ablation.",
+    )
     return p
 
 
@@ -914,10 +986,14 @@ def main() -> None:
                 "k2_fc2_only": p1["k2_fc2_only"],
                 "k12_full_mlp": p1["k12_full_mlp"],
                 "interaction_k12_minus_k1_minus_k2": p1["interaction_k12_minus_k1_minus_k2"],
+                "bf16_fc1_shield_layers": p1["bf16_fc1_shield_layers"],
+                "k_recipe2_bf16_fc1_shield": p1["k_recipe2_bf16_fc1_shield"],
+                "recipe2_kl_reduction_vs_full_mlp": p1["recipe2_kl_reduction_vs_full_mlp"],
                 "calibration_status": p2["calibration_status"],
                 "selected_candidate": p2["selected_candidate"],
                 "heldout_kl_gain": p2["heldout_kl_relative_improvement"],
                 "nvfp4_s1_grad_cosine": p3["nvfp4_s1_vs_bf16"]["canonical_grad"]["cosine"],
+                "nvfp4_bf16_shield_grad_cosine": p3["nvfp4_bf16_shield_vs_bf16"]["canonical_grad"]["cosine"],
                 "nvfp4_sq_grad_cosine": (
                     p3["nvfp4_sq_vs_bf16"]["canonical_grad"]["cosine"]
                     if p3["nvfp4_sq_vs_bf16"] is not None

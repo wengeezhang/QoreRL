@@ -2421,3 +2421,93 @@ def test_pure_intra_block_layer_score_and_per_token_x_ratio_symmetry():
         precision="nvfp4",
     )
     assert factors[name][15].item() == pytest.approx(4.0)
+
+
+def test_discover_bf16_fc1_layers_and_tiered_recipe2_plus_recipe1_composition():
+    """Recipe #2 discovery selects persistent >=25x fc1 layers; SmoothQuant calibrates remaining fc1."""
+    from qorerl.engines.torch_test import TestLearner, TestRollout
+    from qorerl.recipes.calibration import discover_bf16_fc1_layers
+    from qorerl.recipes.state import down_proj_name, gate_up_proj_name
+    from qorerl.training.config import TrainConfig
+    from qorerl.training.contracts import TrainingBatch, Trajectory
+
+    # 1) Probe discovery:
+    # - L0 fc1: moderate 12x persistent -> NOT shielded (< 25x), handled by SmoothQuant
+    # - L1 fc1: heavy 64x persistent (80% occupancy) -> SHIELDED in BF16
+    # - L2 fc1: 100x burst on only 10% tokens -> NOT shielded (occupancy 0.10 < 0.50)
+    # - L35 fc1: heavy 128x persistent (100% occupancy) -> SHIELDED in BF16
+    # - L2 down_proj: 3480x SwiGLU post-gate zero-median artifact -> IGNORED (not fc1)
+    l0 = torch.ones((40, 32), dtype=torch.bfloat16)
+    l0[:, 3] = 12.0
+    l1 = torch.ones((40, 32), dtype=torch.bfloat16)
+    l1[:32, 7] = 64.0
+    l2_burst = torch.ones((40, 32), dtype=torch.bfloat16)
+    l2_burst[:4, 0] = 100.0
+    l35 = torch.ones((40, 32), dtype=torch.bfloat16)
+    l35[:, 15] = 128.0
+    l2_down = torch.zeros((40, 32), dtype=torch.bfloat16)
+    l2_down[:, :7] = 0.001
+    l2_down[:, 15] = 3.5
+
+    samples = {
+        gate_up_proj_name(0): l0,
+        gate_up_proj_name(1): l1,
+        gate_up_proj_name(2): l2_burst,
+        gate_up_proj_name(35): l35,
+        down_proj_name(2): l2_down,
+    }
+    selected, diag = discover_bf16_fc1_layers(samples, shield_outlier_threshold=25.0, precision="nvfp4")
+    assert selected == [1, 35]
+    assert [row["layer"] for row in diag] == [0, 1, 2, 35]
+    capped, _ = discover_bf16_fc1_layers(
+        samples, shield_outlier_threshold=25.0, precision="nvfp4", max_shield_layers=1
+    )
+    assert capped == [35]
+
+    # 2) Tiered Recipe #2 + Recipe #1 on TestLearner/TestRollout:
+    # Shield L0 fc1 (65,536x gain) in native BF16; keep L0 down_proj + L1/L2 (fc1 + down_proj) in MXFP8,
+    # and run SmoothQuant strictly on the remaining unshielded fc1 projections (L1 & L2).
+    cfg = TrainConfig(
+        learner_backend="torch_test",
+        rollout_backend="torch_test",
+        model="cpu-fixture",
+        recipe_id="mxfp8-smoothquant-mlp-v1",
+        recipe_options={"bf16_fc1_layers": [0], "allow_layer_expansion": True},
+        recipe_calibration={
+            "evaluation_scope": "model_logits",
+            "candidate_strategy": "selective",
+            "factor_mode": "continuous",
+            "alpha": 0.5,
+            "alpha_candidates": [0.5],
+            "include_all_fitted": False,
+            "include_fc1_fitted": True,
+            "candidate_projections": ["gate_up_proj"],
+            "sampling_strategy": "balanced",
+            "max_rows": 24,
+            "min_relative_improvement": 0.0,
+        },
+    )
+    learner = TestLearner(cfg)
+    rollout = TestRollout(cfg)
+    assert gate_up_proj_name(0) not in learner.recipe_state.targets
+    assert down_proj_name(0) in learner.recipe_state.targets
+    assert gate_up_proj_name(1) in learner.recipe_state.targets
+    assert gate_up_proj_name(2) in learner.recipe_state.targets
+
+    snap0 = learner.export_weights()
+    assert rollout.install_weights(snap0) == learner.policy_version
+
+    pv = learner.policy_version
+    trajs = [
+        Trajectory(g, s, (1, 4 + g, 5 + s), (6, 7, 8, 9, 2), (-0.5,) * 5, "1", "stop", pv)
+        for g in range(6)
+        for s in range(2)
+    ]
+    batch = TrainingBatch(trajs, torch.ones(len(trajs)), torch.zeros(len(trajs)), pv)
+    prep = learner.prepare_candidate(batch, force_refresh=True)
+    assert gate_up_proj_name(0) not in {row["target"] for row in prep.evidence}
+    if prep.candidate is not None:
+        assert gate_up_proj_name(0) not in prep.candidate["scales"]
+        new_pv = learner.apply_candidate(prep.candidate)
+        snap1 = learner.export_weights()
+        assert rollout.install_weights(snap1) == new_pv

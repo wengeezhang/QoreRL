@@ -492,3 +492,97 @@ def test_smoothquant_rollout_requires_worker_ack_of_exact_scale_identity(stub_ru
 
     rollout.llm = SimpleNamespace(collective_rpc=acknowledge)
     assert rollout.install_weights(snapshot) == snapshot.policy_version
+
+
+def test_vllm_nvfp4_bf16_fc1_shielding_keeps_shielded_fc1_unquantized_and_refits_weights(monkeypatch):
+    from qorerl.recipes import te_nvfp4
+    from qorerl.recipes.state import RecipeState, down_proj_name, gate_up_proj_name
+
+    monkeypatch.setattr(adapter, "_validate_weight", lambda weight, name: None)
+    monkeypatch.setattr(adapter, "version", {"vllm": "0.32.0"}.__getitem__)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.model_executor.layers.linear",
+        SimpleNamespace(
+            RowParallelLinear=_Linear,
+            MergedColumnParallelLinear=_Linear,
+            ColumnParallelLinear=_Linear,
+            UnquantizedLinearMethod=_Unquantized,
+        ),
+    )
+    monkeypatch.setattr(te_nvfp4, "validate_native_nvfp4", lambda: {"backend": "te_nvfp4_stub"})
+    packed_shapes = []
+
+    def pack(weight):
+        packed_shapes.append(tuple(weight.shape))
+        return SimpleNamespace(weight=weight.detach().clone())
+
+    monkeypatch.setattr(te_nvfp4, "pack_nvfp4_weight", pack)
+    monkeypatch.setattr(
+        te_nvfp4,
+        "nvfp4_linear_from_packed",
+        lambda x, packed, bias: F.linear(x, packed.weight, bias),
+    )
+    monkeypatch.setattr(te_nvfp4, "nvfp4_packed_nbytes", lambda _: 8224)
+    import torch.nn.functional as F
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(model_type="qwen3", num_hidden_layers=2)
+    model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True))
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList()
+    for _ in range(2):
+        layer = torch.nn.Module()
+        layer.mlp = torch.nn.Module()
+        layer.mlp.gate_up_proj = _Linear()
+        layer.mlp.down_proj = _Linear()
+        model.model.layers.append(layer)
+
+    def load_weights(items):
+        params = dict(model.named_parameters())
+        loaded = set()
+        for k, v in items:
+            with torch.no_grad():
+                params[k].copy_(v)
+            loaded.add(k)
+        return loaded
+
+    model.load_weights = load_weights
+    recipe = resolve_recipe("mlp-v1", {"precision": "nvfp4", "bf16_fc1_layers": [0]})
+    installed = adapter.install(model, recipe)
+
+    # Layer 0 gate_up_proj stays _Unquantized (native BF16); the other 3 projections get NVFP4 carriers.
+    assert isinstance(model.model.layers[0].mlp.gate_up_proj.quant_method, _Unquantized)
+    assert len(installed.methods) == 3
+    assert len(packed_shapes) == 3
+    assert set(installed.state.targets) == {
+        down_proj_name(0),
+        gate_up_proj_name(1),
+        down_proj_name(1),
+    }
+
+    # Refitting canonical weights updates the shielded BF16 fc1 weight AND repacks the 3 NVFP4 carriers.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **kw: self)
+    source_state = RecipeState(recipe)
+    for idx in range(2):
+        for proj in recipe.projections_for_layer(idx):
+            mod = getattr(model.model.layers[idx].mlp, proj)
+            source_state.add_target(idx, mod.weight, projection=proj)
+    new_tensors = {k: torch.randn_like(v) for k, v in model.named_parameters()}
+    ext = WeightLoaderExtension()
+    ext.model_runner = SimpleNamespace(model=model)
+    ext.qorerl_recipe_installation = installed
+    loaded_count = ext.qorerl_load_weights(
+        encode_weight_tensors(new_tensors),
+        encode_recipe_state(source_state.to_dict()),
+        source_state.active_identity,
+    )
+    assert loaded_count == 4
+    assert len(packed_shapes) == 6
+    torch.testing.assert_close(
+        model.model.layers[0].mlp.gate_up_proj.weight,
+        new_tensors[gate_up_proj_name(0)],
+        rtol=0,
+        atol=0,
+    )

@@ -27,6 +27,8 @@ class RecipeSpec:
     seed: int = 0
     allow_layer_expansion: bool = False
     smoothquant_layers: tuple[int, ...] | None = None
+    stochastic_rounding: bool | None = None
+    bf16_fc1_layers: tuple[int, ...] | None = None
 
     @property
     def precision(self):
@@ -53,10 +55,26 @@ class RecipeSpec:
         return self.name.endswith(("-" + FULL_MLP, "-" + FULL_HADAMARD, "-" + FULL_SMOOTHQUANT))
 
     @property
+    def uses_backward_stochastic_rounding(self) -> bool:
+        if self.precision != "nvfp4":
+            return False
+        return True if self.stochastic_rounding is None else bool(self.stochastic_rounding)
+
+    @property
     def target_projections(self):
         if not self.is_low_precision:
             return ()
         return ("gate_up_proj", "down_proj") if self.uses_full_mlp else ("down_proj",)
+
+    def is_bf16_shielded(self, index: int, projection: str) -> bool:
+        return (
+            projection == "gate_up_proj"
+            and self.bf16_fc1_layers is not None
+            and index in self.bf16_fc1_layers
+        )
+
+    def projections_for_layer(self, index: int) -> tuple[str, ...]:
+        return tuple(p for p in self.target_projections if not self.is_bf16_shielded(index, p))
 
     @property
     def candidate_handler(self):
@@ -79,7 +97,15 @@ class RecipeSpec:
         return {
             # Schema 1 expansion could promote BF16 layers. Those checkpoints cannot be resumed
             # under the fixed low-precision scope. Legacy fixed recipes retain their identities.
-            "schema": 2 if self.allow_layer_expansion or self.smoothquant_layers is not None else 1,
+            "schema": (
+                2
+                if (
+                    self.allow_layer_expansion
+                    or self.smoothquant_layers is not None
+                    or self.bf16_fc1_layers is not None
+                )
+                else 1
+            ),
             "name": self.name,
             "scope": (
                 "mlp" if self.uses_full_mlp else ("mlp.down_proj" if self.is_low_precision else "baseline")
@@ -93,6 +119,16 @@ class RecipeSpec:
             **(
                 {"smoothquant_layers": list(self.smoothquant_layers)}
                 if self.smoothquant_layers is not None
+                else {}
+            ),
+            **(
+                {"stochastic_rounding": False}
+                if self.precision == "nvfp4" and self.stochastic_rounding is False
+                else {}
+            ),
+            **(
+                {"bf16_fc1_layers": list(self.bf16_fc1_layers)}
+                if self.bf16_fc1_layers is not None
                 else {}
             ),
         }
@@ -109,7 +145,14 @@ class RecipeSpec:
         if type(num_layers) is not int or num_layers < 1:
             raise ValueError("Recipe requires a model with a positive layer count")
         selected = tuple(range(num_layers)) if self.layers is None else self.layers
-        if any(index >= num_layers for index in (*selected, *(self.smoothquant_layers or ()))):
+        if any(
+            index >= num_layers
+            for index in (
+                *selected,
+                *(self.smoothquant_layers or ()),
+                *(self.bf16_fc1_layers or ()),
+            )
+        ):
             raise ValueError(f"Recipe layer indices exceed model's {num_layers} layers")
         return selected
 
@@ -163,18 +206,36 @@ def resolve_recipe(name, options=None):
     if not isinstance(precision, str) or precision not in FORMATS:
         raise ValueError(f"Unsupported precision {precision!r}; choose from {sorted(FORMATS)}")
     allowed = {"layers", "precision"}
+    if precision == "nvfp4":
+        allowed.add("stochastic_rounding")
+    elif "stochastic_rounding" in options:
+        raise ValueError("stochastic_rounding is only supported for nvfp4 recipes")
     if preset in (HADAMARD, FULL_HADAMARD):
         allowed.update(("block_size", "seed"))
     if preset in (SMOOTHQUANT, FULL_SMOOTHQUANT):
         allowed.update(("allow_layer_expansion", "smoothquant_layers"))
+    if preset in (FULL_MLP, FULL_HADAMARD, FULL_SMOOTHQUANT):
+        allowed.add("bf16_fc1_layers")
+    elif "bf16_fc1_layers" in options:
+        raise ValueError("bf16_fc1_layers requires a full-MLP recipe (*-mlp-v1)")
     if set(options) - allowed:
         raise ValueError(f"Unsupported options for {name}: {sorted(set(options) - allowed)}")
+    raw_sr = options.get("stochastic_rounding")
+    if raw_sr is not None and type(raw_sr) is not bool:
+        raise ValueError("stochastic_rounding must be a boolean")
+    # Default for NVFP4 is True; normalize explicit True to None so default identities stay stable.
+    sr_opt = False if (precision == "nvfp4" and raw_sr is False) else None
     layers = _indices(options, "layers")
     initial = _indices(options, "smoothquant_layers", allow_empty=True)
     if initial is not None and layers is not None and not set(initial) <= set(layers):
         raise ValueError("smoothquant_layers must be a subset of low-precision layers")
     if initial == layers:
         initial = None
+    bf16_fc1 = _indices(options, "bf16_fc1_layers", allow_empty=True)
+    if bf16_fc1 == ():
+        bf16_fc1 = None
+    if bf16_fc1 is not None and layers is not None and not set(bf16_fc1) <= set(layers):
+        raise ValueError("bf16_fc1_layers must be a subset of low-precision layers")
     is_hadamard = preset in (HADAMARD, FULL_HADAMARD)
     block_size = options.get("block_size", 128) if is_hadamard else None
     if is_hadamard and (
@@ -187,4 +248,6 @@ def resolve_recipe(name, options=None):
     expand = options.get("allow_layer_expansion", False)
     if type(expand) is not bool:
         raise ValueError("allow_layer_expansion must be a boolean")
-    return RecipeSpec(f"{precision}-{preset}", layers, block_size, seed, expand, initial)
+    return RecipeSpec(
+        f"{precision}-{preset}", layers, block_size, seed, expand, initial, sr_opt, bf16_fc1
+    )

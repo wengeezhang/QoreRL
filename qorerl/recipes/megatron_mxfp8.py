@@ -88,7 +88,18 @@ def install(model, recipe, num_layers):
     if recipe.precision == "nvfp4":
         from qorerl.recipes.te_nvfp4 import native_nvfp4_linear, validate_native_nvfp4
 
-        backend, linear = validate_native_nvfp4(), native_nvfp4_linear
+        use_sr = recipe.uses_backward_stochastic_rounding
+        backend = (
+            validate_native_nvfp4()
+            if use_sr
+            else validate_native_nvfp4(stochastic_rounding=False)
+        )
+        if use_sr:
+            linear = native_nvfp4_linear
+        else:
+
+            def linear(x, weight):
+                return native_nvfp4_linear(x, weight, backward_stochastic_rounding=False)
     else:
         backend, linear = validate_native_mxfp8(), native_mxfp8_linear
     # Bridge applies this BF16 wrapper independently of wrap_with_ddp=False.
@@ -113,7 +124,7 @@ def install(model, recipe, num_layers):
         mlp = layers[index].mlp
         if type(mlp).__name__ != "MLP":
             raise ValueError("Recipe requires standard MCore MLP modules")
-        for projection in recipe.target_projections:
+        for projection in recipe.projections_for_layer(index):
             if projection == "gate_up_proj":
                 module = mlp.linear_fc1
                 if not te_col_types or not isinstance(module, te_col_types):

@@ -493,7 +493,7 @@ def apply_candidate(cfg, state, artifact, *, initial=False):
         if initial_layers is not None and smoothing_factors.keys() - {
             mlp_projection_name(i, proj)
             for i in initial_layers
-            for proj in recipe.target_projections
+            for proj in recipe.projections_for_layer(i)
         }:
             raise ValueError("Startup artifact names a layer outside the initial SmoothQuant targets")
     apply_smoothquant_candidate(state, smoothing_factors)

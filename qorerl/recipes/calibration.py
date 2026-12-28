@@ -1,8 +1,10 @@
 """Configuration and activation observation for recipe calibration."""
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import torch
 
@@ -505,6 +507,131 @@ def discover(samples, config, *, precision: str | None = None):
         for event in outlier_report(samples, config, precision=precision)
         if event["status"] == "discovered"
     }
+
+
+_FC1_TARGET_RE = re.compile(r"model\.layers\.(\d+)\.mlp\.gate_up_proj\.weight$")
+
+
+@torch.no_grad()
+def discover_bf16_fc1_layers(
+    samples,
+    *,
+    shield_outlier_threshold: float = 25.0,
+    activation_quantile: float | None = 0.95,
+    sparse_channel_ratio: float = 4.0,
+    min_channel_occupancy: float = 0.5,
+    precision: str | None = "nvfp4",
+    quant_block_size: int | None = None,
+    max_rows: int | None = None,
+    max_shield_layers: int | None = None,
+) -> tuple[list[int], list[dict]]:
+    """Identify heavy persistent-outlier fc1 (gate_up_proj) layers for BF16 precision shielding.
+
+    Uses the pure intra-microblock (1x16 NVFP4 / 1x32 MXFP8) per-token ratio aggregated at
+    ``activation_quantile`` across tokens and filtered by ``min_channel_occupancy`` at
+    ``sparse_channel_ratio``. Any ``down_proj`` samples in ``samples`` are ignored so SwiGLU
+    post-gate zero-median artifacts never trigger false positives.
+    """
+    if not isinstance(samples, Mapping) or not samples:
+        raise ValueError("BF16 fc1 discovery requires named activation samples")
+    if (
+        type(shield_outlier_threshold) not in (int, float)
+        or not math.isfinite(shield_outlier_threshold)
+        or shield_outlier_threshold < 1.0
+    ):
+        raise ValueError("shield_outlier_threshold must be a finite number >= 1.0")
+    if activation_quantile is not None and (
+        type(activation_quantile) not in (int, float)
+        or not math.isfinite(activation_quantile)
+        or not 0.0 < activation_quantile <= 1.0
+    ):
+        raise ValueError("activation_quantile must be a finite number in (0, 1] or None")
+    if (
+        type(sparse_channel_ratio) not in (int, float)
+        or not math.isfinite(sparse_channel_ratio)
+        or sparse_channel_ratio < 1.0
+    ):
+        raise ValueError("sparse_channel_ratio must be a finite number >= 1.0")
+    if (
+        type(min_channel_occupancy) not in (int, float)
+        or not math.isfinite(min_channel_occupancy)
+        or not 0.0 < min_channel_occupancy <= 1.0
+    ):
+        raise ValueError("min_channel_occupancy must be a finite number in (0, 1]")
+    if max_rows is not None and (type(max_rows) is not int or max_rows < 1):
+        raise ValueError("max_rows must be a positive integer or None")
+    if max_shield_layers is not None and (type(max_shield_layers) is not int or max_shield_layers < 0):
+        raise ValueError("max_shield_layers must be a nonnegative integer or None")
+
+    block_cfg = SimpleNamespace(quant_block_size=quant_block_size)
+    block_size = resolve_quant_block_size(block_cfg, precision)
+
+    fc1_entries = []
+    for name, tensor in samples.items():
+        if not isinstance(name, str):
+            raise ValueError("Activation samples must have string module names")
+        match = _FC1_TARGET_RE.fullmatch(name)
+        if match is not None:
+            fc1_entries.append((int(match[1]), name, tensor))
+    fc1_entries.sort(key=lambda item: item[0])
+
+    diagnostics = []
+    for layer_idx, name, x in fc1_entries:
+        if (
+            not isinstance(x, torch.Tensor)
+            or x.ndim != 2
+            or not x.is_floating_point()
+            or x.shape[1] == 0
+        ):
+            raise ValueError(f"Expected 2D floating-point activation matrix for {name}")
+        rows = x[:max_rows].detach() if max_rows is not None else x.detach()
+        if not torch.isfinite(rows).all().item():
+            raise ValueError(f"Nonfinite activation rows for {name}")
+        if len(rows) == 0 or rows.abs().max().item() == 0:
+            max_eligible_ratio = 0.0
+            max_occ = 0.0
+            persistent_count = 0
+            extreme_count = 0
+        else:
+            maxima = channel_activation_stat(rows, activation_quantile)
+            x_ratio = channel_block_ratios(rows, block_size, activation_quantile)
+            occ = channel_block_occupancy(rows, block_size, sparse_channel_ratio)
+            eligible = (maxima > 0) & (occ >= float(min_channel_occupancy))
+            max_eligible_ratio = (
+                float(x_ratio[eligible].max().item()) if eligible.any().item() else 0.0
+            )
+            max_occ = float(occ.max().item())
+            persistent_count = int((eligible & (x_ratio >= float(sparse_channel_ratio))).sum().item())
+            extreme_count = int(
+                (eligible & (x_ratio >= float(shield_outlier_threshold))).sum().item()
+            )
+        diagnostics.append(
+            {
+                "layer": layer_idx,
+                "target": name,
+                "rows": len(rows),
+                "quant_block_size": block_size,
+                "max_eligible_block_ratio": max_eligible_ratio,
+                "max_channel_occupancy": max_occ,
+                "persistent_outlier_channels": persistent_count,
+                "extreme_outlier_channels": extreme_count,
+                "threshold": float(shield_outlier_threshold),
+                "selected": False,
+            }
+        )
+
+    qualified = [
+        row for row in diagnostics if row["max_eligible_block_ratio"] >= float(shield_outlier_threshold)
+    ]
+    if max_shield_layers is not None and len(qualified) > max_shield_layers:
+        qualified = sorted(
+            qualified,
+            key=lambda row: (-row["max_eligible_block_ratio"], row["layer"]),
+        )[:max_shield_layers]
+    selected_set = {row["layer"] for row in qualified}
+    for row in diagnostics:
+        row["selected"] = row["layer"] in selected_set
+    return sorted(selected_set), diagnostics
 
 
 def make_scale_artifact(scales, *, model, model_revision, recipe_id):
