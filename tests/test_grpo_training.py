@@ -223,3 +223,42 @@ def test_max_logprob_gap_excludes_prompt_and_padding():
 def test_reject_unsupported_config(kwargs):
     with pytest.raises(ValueError):
         TrainConfig(**kwargs)
+
+
+def test_pre_update_signed_tail_diagnostics_capture_pos_and_neg_spikes():
+    batch = example_batch()
+    learner = CPULearner(cpu_config(micro_batch_size=2, update_epochs=1))
+    # Inject exact signed Δlog p spikes into behavior_log_probs before update:
+    # behavior_log_probs[seq][resp_idx] = learner_logp - desired_delta.
+    micro = collate_microbatch(batch, [0, 1, 2, 3], 0, "cpu")
+    with torch.no_grad():
+        lp = (
+            learner.logits(micro.input_ids)
+            .log_softmax(-1)
+            .gather(-1, micro.labels[..., None])
+            .squeeze(-1)
+        )
+    new_trajs = []
+    for i, traj in enumerate(batch.trajectories):
+        resp_pos = micro.response_mask[i].nonzero().flatten().tolist()
+        beh = [float(lp[i, p].item()) for p in resp_pos]
+        if i == 1:
+            # Positive spike: delta = +5.0 at resp_pos[0]
+            beh[0] = float(lp[i, resp_pos[0]].item()) - 5.0
+        elif i == 3:
+            # Negative spike: delta = -8.0 at resp_pos[-1]
+            beh[-1] = float(lp[i, resp_pos[-1]].item()) + 8.0
+        new_trajs.append(replace(traj, behavior_log_probs=tuple(beh)))
+    spiked = replace(batch, trajectories=tuple(new_trajs))
+    metrics = learner.update(spiked)
+    assert metrics["pre_update_log_ratio_max"] == pytest.approx(5.0, abs=1e-4)
+    assert metrics["pre_update_log_ratio_min"] == pytest.approx(-8.0, abs=1e-4)
+    assert metrics["pre_update_abs_log_ratio_max"] == pytest.approx(8.0, abs=1e-4)
+    pos_top = metrics["pre_update_tail_pos"][0]
+    neg_top = metrics["pre_update_tail_neg"][0]
+    assert pos_top["seq_idx"] == 1
+    assert pos_top["delta"] == pytest.approx(5.0, abs=1e-4)
+    assert pos_top["token_id"] == int(spiked.trajectories[1].response_ids[0])
+    assert neg_top["seq_idx"] == 3
+    assert neg_top["delta"] == pytest.approx(-8.0, abs=1e-4)
+    assert neg_top["token_id"] == int(spiked.trajectories[3].response_ids[-1])

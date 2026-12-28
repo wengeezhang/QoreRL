@@ -40,6 +40,7 @@ class CalibrationConfig:
     logits_metric: str = "kl"
     max_logits_relative_l2: float | None = None
     max_logits_kl: float | None = None
+    max_logits_relative_l2_regression: float | None = None
     sampling_strategy: str = "prefix"
     position_sampling: str = "contiguous"
     candidate_strategy: str = "all"
@@ -50,11 +51,17 @@ class CalibrationConfig:
     cache_prefix_activations: bool = True
     frozen_probe_max_rows: int = 0
     include_all_fitted: bool = True
+    include_fc1_fitted: bool = False
     min_select_group_improve_fraction: float = 0.0
     min_factor_log2_drift: float = 0.0
     two_stage_refine_top_layers: int | None = None
     drift_trigger_kl_ratio: float | None = None
     drift_trigger_metric_ratio: float | None = None
+    activation_quantile: float | None = None
+    sparse_channel_ratio: float | None = None
+    quant_block_size: int | None = None
+    min_channel_occupancy: float | None = None
+    candidate_projections: tuple[str, ...] | None = None
 
     def __post_init__(self):
         if self.evaluation_scope not in ("local", "model_logits"):
@@ -77,6 +84,30 @@ class CalibrationConfig:
             raise ValueError("cache_prefix_activations must be boolean")
         if type(self.include_all_fitted) is not bool:
             raise ValueError("include_all_fitted must be boolean")
+        if type(self.include_fc1_fitted) is not bool:
+            raise ValueError("include_fc1_fitted must be boolean")
+        if self.activation_quantile is not None and (
+            type(self.activation_quantile) not in (int, float)
+            or not math.isfinite(self.activation_quantile)
+            or not 0.0 < self.activation_quantile <= 1.0
+        ):
+            raise ValueError("activation_quantile must be a finite number in (0, 1] or None")
+        if self.sparse_channel_ratio is not None and (
+            type(self.sparse_channel_ratio) not in (int, float)
+            or not math.isfinite(self.sparse_channel_ratio)
+            or self.sparse_channel_ratio < 1.0
+        ):
+            raise ValueError("sparse_channel_ratio must be a finite number >= 1.0 or None")
+        if self.quant_block_size is not None and (
+            type(self.quant_block_size) is not int or self.quant_block_size < 2
+        ):
+            raise ValueError("quant_block_size must be an integer >= 2 or None")
+        if self.min_channel_occupancy is not None and (
+            type(self.min_channel_occupancy) not in (int, float)
+            or not math.isfinite(self.min_channel_occupancy)
+            or not 0.0 < self.min_channel_occupancy <= 1.0
+        ):
+            raise ValueError("min_channel_occupancy must be a finite number in (0, 1] or None")
         if (
             type(self.min_select_group_improve_fraction) not in (int, float)
             or not math.isfinite(self.min_select_group_improve_fraction)
@@ -84,9 +115,36 @@ class CalibrationConfig:
         ):
             raise ValueError("min_select_group_improve_fraction must be a finite number in [0, 1]")
         if self.max_singleton_layers is not None and (
-            type(self.max_singleton_layers) is not int or self.max_singleton_layers < 1
+            type(self.max_singleton_layers) is not int or self.max_singleton_layers < 0
         ):
-            raise ValueError("max_singleton_layers must be a positive integer or None")
+            raise ValueError("max_singleton_layers must be a nonnegative integer or None")
+        if (
+            self.max_singleton_layers == 0
+            and not self.include_all_fitted
+            and not self.include_fc1_fitted
+        ):
+            raise ValueError(
+                "max_singleton_layers=0 requires include_all_fitted or include_fc1_fitted"
+            )
+        if self.candidate_projections is not None:
+            if isinstance(self.candidate_projections, list):
+                object.__setattr__(self, "candidate_projections", tuple(self.candidate_projections))
+            if (
+                not isinstance(self.candidate_projections, tuple)
+                or not self.candidate_projections
+                or any(
+                    p not in ("gate_up_proj", "down_proj") for p in self.candidate_projections
+                )
+                or len(set(self.candidate_projections)) != len(self.candidate_projections)
+            ):
+                raise ValueError(
+                    "candidate_projections must be a nonempty sequence of distinct projections in "
+                    "('gate_up_proj', 'down_proj')"
+                )
+            if self.include_fc1_fitted and "gate_up_proj" not in self.candidate_projections:
+                raise ValueError(
+                    "include_fc1_fitted=True requires 'gate_up_proj' in candidate_projections"
+                )
         if self.max_rows_per_group is not None and (
             type(self.max_rows_per_group) is not int or self.max_rows_per_group < 1
         ):
@@ -152,6 +210,8 @@ class CalibrationConfig:
                 raise ValueError("frozen_probe_max_rows requires model_logits evaluation")
             if not self.include_all_fitted:
                 raise ValueError("include_all_fitted applies to selective model_logits evaluation")
+            if self.include_fc1_fitted:
+                raise ValueError("include_fc1_fitted requires selective model_logits evaluation")
             if self.min_select_group_improve_fraction > 0:
                 raise ValueError(
                     "min_select_group_improve_fraction requires selective model_logits evaluation"
@@ -162,6 +222,8 @@ class CalibrationConfig:
                 raise ValueError("two_stage_refine_top_layers requires selective model_logits evaluation")
             if self.drift_trigger_kl_ratio is not None:
                 raise ValueError("drift_trigger_kl_ratio requires model_logits evaluation")
+            if self.candidate_projections is not None:
+                raise ValueError("candidate_projections requires model_logits evaluation")
         if self.drift_trigger_kl_ratio is not None and self.frozen_probe_max_rows == 0:
             raise ValueError("drift_trigger_kl_ratio requires frozen_probe_max_rows > 0")
         if self.factor_mode == "both" and self.candidate_strategy != "selective":
@@ -170,6 +232,8 @@ class CalibrationConfig:
             raise ValueError("alpha_candidates requires selective candidate_strategy")
         if not self.include_all_fitted and self.candidate_strategy != "selective":
             raise ValueError("include_all_fitted=False requires selective candidate_strategy")
+        if self.include_fc1_fitted and self.candidate_strategy != "selective":
+            raise ValueError("include_fc1_fitted=True requires selective candidate_strategy")
         if self.min_select_group_improve_fraction > 0 and self.candidate_strategy != "selective":
             raise ValueError("min_select_group_improve_fraction requires selective candidate_strategy")
         if self.min_factor_log2_drift > 0 and self.candidate_strategy != "selective":
@@ -188,6 +252,8 @@ class CalibrationConfig:
             raise ValueError("max_logits_relative_l2 requires model_logits evaluation")
         if self.evaluation_scope == "local" and self.max_logits_kl is not None:
             raise ValueError("max_logits_kl requires model_logits evaluation")
+        if self.evaluation_scope == "local" and self.max_logits_relative_l2_regression is not None:
+            raise ValueError("max_logits_relative_l2_regression requires model_logits evaluation")
         if type(self.refresh_every_optimizer_steps) is not int or self.refresh_every_optimizer_steps < 0:
             raise ValueError("refresh_every_optimizer_steps must be a nonnegative integer")
         if self.first_refresh_optimizer_steps is not None:
@@ -238,6 +304,9 @@ class CalibrationConfig:
         bound = self.max_logits_kl
         if bound is not None and (type(bound) not in (int, float) or not math.isfinite(bound) or bound < 0):
             raise ValueError("max_logits_kl must be a finite nonnegative number or None")
+        bound = self.max_logits_relative_l2_regression
+        if bound is not None and (type(bound) not in (int, float) or not math.isfinite(bound) or bound < 0):
+            raise ValueError("max_logits_relative_l2_regression must be a finite nonnegative number or None")
 
     @classmethod
     def from_dict(cls, options):
@@ -251,8 +320,89 @@ class CalibrationConfig:
         return cls(**options)
 
 
+_PRECISION_BLOCK_SIZES = {"nvfp4": 16, "mxfp8": 32}
+
+
+def resolve_quant_block_size(config, precision: str | None = None) -> int:
+    """Resolve and validate micro-block width against the active quantization format (NVFP4=16, MXFP8=32)."""
+    configured = getattr(config, "quant_block_size", None) if config is not None else None
+    expected = _PRECISION_BLOCK_SIZES.get(precision) if isinstance(precision, str) else None
+    if configured is not None:
+        if type(configured) is not int or configured < 2:
+            raise ValueError("quant_block_size must be an integer >= 2")
+        if expected is not None and configured != expected:
+            raise ValueError(
+                f"quant_block_size={configured} does not match {precision.upper()} block size {expected}"
+            )
+        return configured
+    return expected if expected is not None else 16
+
+
+def block_medians(vec: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Compute per-microblock channel median baseline, rejecting non-divisible widths."""
+    width = vec.numel()
+    if type(block_size) is not int or block_size < 2:
+        raise ValueError(f"block_size must be an integer >= 2, got {block_size!r}")
+    if width < block_size or width % block_size != 0:
+        raise ValueError(
+            f"Channel width {width} is not divisible by quantization block_size {block_size}"
+        )
+    blocks = vec.reshape(-1, block_size)
+    return blocks.median(dim=-1, keepdim=True).values.expand_as(blocks).reshape(width)
+
+
+def channel_activation_stat(rows: torch.Tensor, quantile: float | None = None) -> torch.Tensor:
+    """Compute per-channel activation amplitude across tokens (amax or tail-robust quantile)."""
+    abs_rows = rows.abs().double()
+    if quantile is None or quantile >= 1.0 or len(abs_rows) < 2:
+        return abs_rows.amax(0)
+    return torch.quantile(abs_rows, float(quantile), dim=0)
+
+
+def channel_block_ratios(
+    rows: torch.Tensor, block_size: int, quantile: float | None = None
+) -> torch.Tensor:
+    """Compute per-token 1D micro-block ratios first, then aggregate across tokens (amax or quantile)."""
+    width = rows.shape[1]
+    if type(block_size) is not int or block_size < 2 or width < block_size or width % block_size != 0:
+        raise ValueError(
+            f"Channel width {width} is not divisible by quantization block_size {block_size}"
+        )
+    if len(rows) == 0:
+        return torch.zeros(width, dtype=torch.float64, device=rows.device)
+    abs_rows = rows.abs().double().reshape(len(rows), width // block_size, block_size)
+    med = abs_rows.median(dim=-1, keepdim=True).values.clamp_min(1e-12)
+    token_ratios = (abs_rows / med).reshape(len(rows), width)
+    if quantile is None or quantile >= 1.0 or len(token_ratios) < 2:
+        return token_ratios.amax(0)
+    return torch.quantile(token_ratios, float(quantile), dim=0)
+
+
+def channel_block_occupancy(
+    rows: torch.Tensor, block_size: int, ratio_threshold: float
+) -> torch.Tensor:
+    """Fraction of fit positions where each channel dominates its 1D activation micro-block median."""
+    width = rows.shape[1]
+    if type(block_size) is not int or block_size < 2 or width < block_size or width % block_size != 0:
+        raise ValueError(
+            f"Channel width {width} is not divisible by quantization block_size {block_size}"
+        )
+    if len(rows) == 0:
+        return torch.zeros(width, dtype=torch.float64, device=rows.device)
+    abs_rows = rows.abs().double().reshape(len(rows), width // block_size, block_size)
+    med = abs_rows.median(dim=-1, keepdim=True).values.clamp_min(1e-12)
+    dominant = (abs_rows > 0) & ((abs_rows / med) >= float(ratio_threshold))
+    return dominant.double().mean(dim=0).reshape(width)
+
+
 def activation_windows(
-    samples, config, *, explicit_targets=None, fit_indices=None, eval_indices=None
+    samples,
+    config,
+    *,
+    explicit_targets=None,
+    fit_indices=None,
+    eval_indices=None,
+    precision: str | None = None,
 ):
     """Yield per-channel maxima, held-out rows, and discovery evidence for each observed module.
 
@@ -265,6 +415,8 @@ def activation_windows(
         raise ValueError("Activation samples must have nonempty module names")
     if (fit_indices is None) != (eval_indices is None):
         raise ValueError("Supply both fit_indices and eval_indices or neither")
+    sparse_ratio = getattr(config, "sparse_channel_ratio", None)
+    block_size = resolve_quant_block_size(config, precision) if sparse_ratio is not None else None
     for name in sorted(samples):
         x = samples[name]
         if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.dtype != torch.bfloat16 or x.shape[1] == 0:
@@ -279,55 +431,78 @@ def activation_windows(
         else:
             fit_rows = len(rows) if config.discovery_only else len(rows) // 2
             fit, heldout = rows[:fit_rows], rows[fit_rows:]
-        maxima = fit.abs().amax(0).double() if len(fit) else None
+        maxima = (
+            channel_activation_stat(fit, getattr(config, "activation_quantile", None)) if len(fit) else None
+        )
         require_outlier = config.discover_outliers or (
             explicit_targets is not None and name not in explicit_targets
         )
-        score, reason = None, None
+        score, block_score, max_occ, reason = None, None, None, None
         if maxima is None:
             status, reason = "insufficient_rows", "empty_fit_window"
         elif maxima.max().item() == 0:
             status, reason = "insufficient_signal", "all_zero_fit_window"
         else:
-            score = (maxima.max() / maxima.mean()).item()
+            if sparse_ratio is not None:
+                x_ratio = channel_block_ratios(
+                    fit, block_size, getattr(config, "activation_quantile", None)
+                )
+                occ = channel_block_occupancy(fit, block_size, sparse_ratio)
+                max_occ = occ.max().item()
+                min_occ = getattr(config, "min_channel_occupancy", None)
+                if min_occ is not None:
+                    eligible = (maxima > 0) & (occ >= float(min_occ))
+                    block_score = (
+                        float(x_ratio[eligible].max().item()) if eligible.any().item() else 0.0
+                    )
+                else:
+                    block_score = float(x_ratio.max().item())
+                score = block_score
+            else:
+                score = (maxima.max() / maxima.mean()).item()
             selected = not require_outlier or score >= config.outlier_threshold
             status = "discovered" if selected else "not_selected"
+        event = {
+            "target": name,
+            "selection": "outlier" if require_outlier else "explicit",
+            "outlier_score": score,
+            "threshold": config.outlier_threshold,
+            "alpha": config.alpha,
+            "fit_rows": fit_rows,
+            "heldout_rows": len(heldout),
+            "status": status,
+            "reason": reason,
+            "current_relative_l2": None,
+            "candidate_relative_l2": None,
+            "relative_improvement": None,
+        }
+        if block_score is not None:
+            event["block_outlier_score"] = block_score
+        if max_occ is not None:
+            event["max_channel_occupancy"] = max_occ
         yield (
             name,
             maxima,
             heldout,
-            {
-                "target": name,
-                "selection": "outlier" if require_outlier else "explicit",
-                "outlier_score": score,
-                "threshold": config.outlier_threshold,
-                "alpha": config.alpha,
-                "fit_rows": fit_rows,
-                "heldout_rows": len(heldout),
-                "status": status,
-                "reason": reason,
-                "current_relative_l2": None,
-                "candidate_relative_l2": None,
-                "relative_improvement": None,
-            },
+            event,
         )
 
 
 @torch.no_grad()
-def outlier_report(samples, config):
+def outlier_report(samples, config, *, precision: str | None = None):
     """Score named BF16 [token, channel] activations without requiring model weights or a recipe.
 
     Discovery-only windows use all bounded rows. When a caller also plans to
     evaluate a candidate, the scorer reserves a disjoint held-out suffix.
     """
-    return [event for _, _, _, event in activation_windows(samples, config)]
+    return [event for _, _, _, event in activation_windows(samples, config, precision=precision)]
 
 
-def discover(samples, config):
+def discover(samples, config, *, precision: str | None = None):
     """Return the selected module names and scores for an activation window."""
     return {
         event["target"]: event["outlier_score"]
-        for event in outlier_report(samples, config)
+        for event in outlier_report(samples, config, precision=precision)
         if event["status"] == "discovered"
     }
 

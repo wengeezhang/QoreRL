@@ -88,6 +88,7 @@ def grpo_loss(
     clip_epsilon_high=None,
     loss_reduction="sequence_mean",
     chunk_tokens=512,
+    tail_k=0,
 ):
     if loss_reduction not in ("sequence_mean", "token_mean"):
         raise ValueError("loss_reduction must be 'sequence_mean' or 'token_mean'")
@@ -113,12 +114,43 @@ def grpo_loss(
         loss = masked_terms.sum() / lengths.sum()
     else:
         loss = (masked_terms.sum(-1) / lengths).mean()
+    delta_masked = delta.detach()[mask]
+    clipped_mask = (raw > clipped) & mask
     metrics = {
         "loss": loss.detach().item(),
         "ratio_sum": ratio.detach()[mask].sum().item(),
-        "abs_log_ratio_sum": delta.detach()[mask].abs().sum().item(),
-        "abs_log_ratio_max": delta.detach()[mask].abs().max().item(),
-        "clipped_tokens": ((raw > clipped) & mask).sum().item(),
+        "abs_log_ratio_sum": delta_masked.abs().sum().item(),
+        "abs_log_ratio_max": delta_masked.abs().max().item(),
+        "log_ratio_min": delta_masked.min().item(),
+        "log_ratio_max": delta_masked.max().item(),
+        "clipped_tokens": clipped_mask.sum().item(),
         "tokens": lengths.sum().item(),
     }
+    if tail_k > 0:
+        coords = mask.nonzero(as_tuple=False)
+        k = min(int(tail_k), int(delta_masked.numel()))
+        _, pos_idx = torch.topk(delta_masked, k=k, largest=True)
+        _, neg_idx = torch.topk(delta_masked, k=k, largest=False)
+
+        def _pack_tail(idx_tensor):
+            records = []
+            for flat_i in idx_tensor.tolist():
+                r_i, p_i = coords[flat_i].tolist()
+                records.append(
+                    {
+                        "row": int(r_i),
+                        "pos": int(p_i),
+                        "token_id": int(batch.labels[r_i, p_i].item()),
+                        "delta": float(delta[r_i, p_i].detach().item()),
+                        "ratio": float(ratio[r_i, p_i].detach().item()),
+                        "log_p_learner": float(log_probs[r_i, p_i].detach().item()),
+                        "log_p_rollout": float(batch.behavior_log_probs[r_i, p_i].detach().item()),
+                        "advantage": float(batch.advantages[r_i].detach().item()),
+                        "clipped": bool(clipped_mask[r_i, p_i].item()),
+                    }
+                )
+            return records
+
+        metrics["tail_pos"] = _pack_tail(pos_idx)
+        metrics["tail_neg"] = _pack_tail(neg_idx)
     return loss, metrics

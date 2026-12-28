@@ -18,12 +18,12 @@ from qorerl.training.objective import compute_group_advantages
 from qorerl.training.tasks import CopyTask, exact_match_rewards
 
 
-def setup(*, recipe_options=None, **calibration):
+def setup(*, recipe_id="mxfp8-smoothquant-mlp-down-v1", recipe_options=None, **calibration):
     cfg = TrainConfig(
         learner_backend="torch_test",
         rollout_backend="torch_test",
         model="cpu-fixture",
-        recipe_id="mxfp8-smoothquant-mlp-down-v1",
+        recipe_id=recipe_id,
         group_size=8,
         max_new_tokens=1,
         recipe_options=recipe_options or {},
@@ -244,7 +244,13 @@ def test_individually_better_projections_can_fail_the_joint_gate(monkeypatch):
         {
             "evaluation_scope": "model_logits",
             "candidate_strategy": "selective",
+            "max_singleton_layers": -1,
+        },
+        {
+            "evaluation_scope": "model_logits",
+            "candidate_strategy": "selective",
             "max_singleton_layers": 0,
+            "include_all_fitted": False,
         },
         {
             "evaluation_scope": "model_logits",
@@ -1371,3 +1377,1047 @@ def test_drift_trigger_kl_ratio_fast_skips_calm_windows_and_fires_on_spike(monke
         )
     with pytest.raises(ValueError, match="drift_trigger_metric_ratio"):
         CalibrationConfig(drift_trigger_metric_ratio=0.9)
+
+
+def test_recipe_state_identity_smoothing_bypass_avoids_noop_transforms():
+    """Targets with all-1.0 smoothing factors return input/weight tensors without division/copy."""
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState, down_proj_name, gate_up_proj_name
+
+    spec = resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4", "allow_layer_expansion": True})
+    state = RecipeState(spec)
+    w_fc1 = torch.ones((64, 32), dtype=torch.bfloat16)
+    w_down = torch.ones((32, 64), dtype=torch.bfloat16)
+    n_fc1 = state.add_target(0, w_fc1, projection="gate_up_proj")
+    n_down = state.add_target(0, w_down, projection="down_proj")
+    assert n_fc1 == gate_up_proj_name(0) and n_down == down_proj_name(0)
+
+    x_fc1 = torch.full((4, 32), 3.0, dtype=torch.bfloat16)
+    x_down = torch.full((4, 64), 5.0, dtype=torch.bfloat16)
+    # Initial all-ones factors bypass division/multiplication completely.
+    assert state.transform_input(x_fc1, n_fc1) is x_fc1
+    assert state.transform_weight(w_fc1, n_fc1) is w_fc1
+    assert state.transform_input(x_down, n_down) is x_down
+    assert state.transform_weight(w_down, n_down) is w_down
+
+    # Activating sparse scaling on fc1 only leaves down_proj on the zero-overhead fast path.
+    sparse_fc1 = torch.ones(32, dtype=torch.float32)
+    sparse_fc1[3] = 4.0
+    state.install_smoothing_factors({**state.smoothing_factors, n_fc1: sparse_fc1})
+    tx_fc1 = state.transform_input(x_fc1, n_fc1)
+    tw_fc1 = state.transform_weight(w_fc1, n_fc1)
+    assert tx_fc1 is not x_fc1 and tw_fc1 is not w_fc1
+    assert tx_fc1[0, 3].item() == pytest.approx(0.75)
+    assert tw_fc1[0, 3].item() == pytest.approx(4.0)
+    assert state.transform_input(x_down, n_down) is x_down
+    assert state.transform_weight(w_down, n_down) is w_down
+
+    # Resetting back to all-ones restores fast-path identity bypass.
+    state.install_smoothing_factors({**state.smoothing_factors, n_fc1: torch.ones(32, dtype=torch.float32)})
+    assert state.transform_input(x_fc1, n_fc1) is x_fc1
+    assert state.transform_weight(w_fc1, n_fc1) is w_fc1
+
+    # R-11: Verify forward/backward gradient equivalence and non-mutation of canonical weights.
+    from qorerl.recipes.state import smooth_input, smooth_weight
+
+    w_snapshot = w_fc1.clone()
+    x1 = x_fc1.detach().clone().requires_grad_(True)
+    w1 = w_fc1.detach().clone().requires_grad_(True)
+    loss1 = (state.transform_input(x1, n_fc1) @ state.transform_weight(w1, n_fc1).T).square().sum()
+    loss1.backward()
+
+    ones = torch.ones(32, dtype=torch.float32)
+    x2 = x_fc1.detach().clone().requires_grad_(True)
+    w2 = w_fc1.detach().clone().requires_grad_(True)
+    loss2 = (smooth_input(x2, ones) @ smooth_weight(w2, ones).T).square().sum()
+    loss2.backward()
+
+    assert torch.equal(x1.grad, x2.grad)
+    assert torch.equal(w1.grad, w2.grad)
+    assert torch.equal(w1.detach(), w_snapshot)
+    assert torch.equal(w_fc1, w_snapshot)
+
+
+def test_quantile_and_sparse_block_scaling_ignore_sink_spikes_and_target_persistent_channels():
+    """Quantile + sparse block scaling reject 1-token sink spikes and scale persistent channels."""
+    from qorerl.recipes.calibration import activation_windows
+    from qorerl.recipes.smoothquant import _fit_smoothing_factor
+    from qorerl.recipes.state import down_proj_name, gate_up_proj_name
+
+    torch.manual_seed(7)
+    n_sink = down_proj_name(16)
+    n_pers = gate_up_proj_name(2)
+    x_sink = torch.randn((128, 32), dtype=torch.bfloat16).abs().clamp_min(0.5)
+    x_sink[0, 5] = 3000.0  # 1-token SwiGLU sink spike (<5% of fit tokens)
+
+    x_pers = torch.ones((128, 32), dtype=torch.bfloat16)
+    x_pers[:, 2] = 32.0  # All-token persistent RMSNorm channel outlier (32x neighbors)
+    x_pers[:, 19] = 16.0  # Second micro-block persistent outlier (16x neighbors)
+    x_pers[0, 11] = 2000.0  # Coexisting 1-token spike inside persistent layer
+
+    cfg = CalibrationConfig(
+        outlier_threshold=4.0,
+        alpha=0.5,
+        max_rows=128,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+    )
+    win = {
+        name: (maxima, ev)
+        for name, maxima, _, ev in activation_windows({n_sink: x_sink, n_pers: x_pers}, cfg)
+    }
+    assert win[n_sink][1]["status"] == "not_selected"
+    assert win[n_sink][1]["outlier_score"] < 4.0
+    assert win[n_pers][1]["status"] == "discovered"
+    assert win[n_pers][1]["outlier_score"] > 10.0
+
+    w_pers = torch.full((64, 32), 0.1, dtype=torch.bfloat16)
+    s_fit = _fit_smoothing_factor(
+        win[n_pers][0],
+        w_pers,
+        torch.ones(32, dtype=torch.float32),
+        0.5,
+        power_of_two=True,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+    )
+    # Only the 2 persistent channels (2 and 19) are scaled; 30 healthy/spike-only channels stay exact 1.0!
+    changed = torch.nonzero(s_fit != 1.0, as_tuple=False).flatten().tolist()
+    assert changed == [2, 19]
+    assert s_fit[11].item() == 1.0
+    assert s_fit[2].item() >= 4.0 and s_fit[19].item() >= 4.0
+
+    with pytest.raises(ValueError, match="activation_quantile"):
+        CalibrationConfig(activation_quantile=0.0)
+    with pytest.raises(ValueError, match="sparse_channel_ratio"):
+        CalibrationConfig(sparse_channel_ratio=0.5)
+    with pytest.raises(ValueError, match="quant_block_size"):
+        CalibrationConfig(quant_block_size=1)
+    with pytest.raises(ValueError, match="min_channel_occupancy"):
+        CalibrationConfig(min_channel_occupancy=0.0)
+    with pytest.raises(ValueError, match="include_fc1_fitted"):
+        CalibrationConfig(evaluation_scope="local", include_fc1_fitted=True)
+
+
+def test_full_mlp_two_stage_reserves_fc1_quota_screens_gentle_alpha_and_emits_all_fc1(monkeypatch, tmp_path):
+    """Full-MLP two-stage uses elastic 1/4 floor, continuous min(alpha) fc1 screening, and all_fc1."""
+    import json
+    from types import SimpleNamespace
+
+    from qorerl.observability.viewer import load_report
+    from qorerl.recipes import smoothquant_model
+    from qorerl.recipes.state import down_proj_name, gate_up_proj_name
+
+    cfg, learner, _ = setup(
+        recipe_id="smoothquant-mlp-v1",
+        recipe_options={"layers": [0, 1, 2], "allow_layer_expansion": True},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="both",
+        alpha=0.5,
+        alpha_candidates=(0.25, 0.5),
+        max_singleton_layers=4,
+        two_stage_refine_top_layers=2,
+        include_all_fitted=False,
+        include_fc1_fitted=True,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        min_channel_occupancy=0.5,
+        quant_block_size=32,
+        min_relative_improvement=0.01,
+    )
+    fc1_names = [gate_up_proj_name(i) for i in (0, 1, 2)]
+    down_names = [down_proj_name(i) for i in (0, 1, 2)]
+    trajectories = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay = CalibrationReplay(learner, trajectories, 16)
+
+    def fake_fit(*args, power_of_two=False, alpha=None, **kwargs):
+        base_scale = 4.0 if power_of_two else 3.25
+        val = base_scale if alpha == 0.5 else (base_scale - 1.5)
+        factors = {}
+        ev = []
+        for n in down_names:
+            w_in = learner.recipe_state.targets[n][1]
+            vec = torch.ones(w_in, dtype=torch.float32)
+            vec[0] = val
+            factors[n] = vec
+            # Artificially huge down_proj outlier scores that previously monopolized 100% of Top-M slots!
+            ev.append({"target": n, "status": "fitted", "outlier_score": 500.0, "action": "refresh"})
+        for idx, n in enumerate(fc1_names):
+            w_in = learner.recipe_state.targets[n][1]
+            vec = torch.ones(w_in, dtype=torch.float32)
+            vec[0] = val + 0.25 * idx
+            factors[n] = vec
+            ev.append({"target": n, "status": "fitted", "outlier_score": 60.0 - idx, "action": "refresh"})
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", fake_fit)
+    monkeypatch.setattr(
+        smoothquant_model,
+        "_live_outlier_scores",
+        lambda *_a, **_kw: {**{n: 500.0 for n in down_names}, **{n: 60.0 for n in fc1_names}},
+    )
+    result = smoothquant_model.prepare_candidate(
+        cfg, learner.recipe_state, learner.recipe_installation, replay
+    )
+    cands = result.comparison["candidates"]
+    # First 4 candidates are Stage-1 coarse singletons: elastic 1/4 floor reserves 1 fc1 + 3 down!
+    # And R-04: Stage-1 screens fc1 in continuous@a0.25 (avoiding power-of-two rounding dead zone).
+    stage1 = cands[:4]
+    stage1_fc1 = [c for c in stage1 if c["label"].startswith("only_L") and "_fc1:" in c["label"]]
+    stage1_down = [c for c in stage1 if c["label"].startswith("only_L") and "_down:" in c["label"]]
+    assert len(stage1_fc1) == 1 and len(stage1_down) == 3
+    assert all(c["factor_mode"] == "continuous" and c["alpha"] == 0.25 for c in stage1_fc1)
+    assert all(c["factor_mode"] == "power_of_two" and c["alpha"] == 0.5 for c in stage1_down)
+
+    # Multi-layer all_fc1 candidates exist across all 4 specs and contain strictly gate_up_proj targets.
+    fc1_subsets = [c for c in cands if c["kind"] == "projection_subset"]
+    assert len(fc1_subsets) == 4
+    for sub_c in fc1_subsets:
+        assert sub_c["label"].startswith("all_fc1:")
+        assert set(sub_c["targets"]) == set(fc1_names)
+
+    # Verify observability report loader accepts the new metadata and projection_subset kind cleanly.
+    run_dir = tmp_path / "run_fc1_report"
+    run_dir.mkdir()
+    (run_dir / "summary.json").write_text(json.dumps({"status": "completed"}))
+    (run_dir / "calibration.jsonl").write_text(
+        json.dumps(
+            {
+                "event": "evaluated",
+                "evaluation_id": "eval_fc1_1",
+                "step": 1,
+                "policy": {"weight_version": 1, "recipe_id": learner.recipe_state.spec.identity},
+                "optimizer_steps": 1,
+                "evaluation_seconds": 1.2,
+                "evidence": result.evidence,
+                "comparison": result.comparison,
+            }
+        )
+        + "\n"
+    )
+    report = load_report(run_dir)
+    assert not report["warnings"], f"Unexpected viewer warnings: {report['warnings']}"
+
+
+def test_codex_m0023_counterexamples_16x16_occupancy_deadzone_and_refinement(monkeypatch):
+    """Regression suite covering R-02 (16x16 tiles), R-04, R-05, R-07, R-08, and Top-12 elastic quota."""
+    from types import SimpleNamespace
+
+    from qorerl.recipes import smoothquant_model
+    from qorerl.recipes.calibration import (
+        activation_windows,
+        channel_activation_stat,
+        channel_block_occupancy,
+        resolve_quant_block_size,
+    )
+    from qorerl.recipes.smoothquant import _fit_smoothing_factor
+    from qorerl.recipes.state import down_proj_name, gate_up_proj_name
+
+    # 1) R-02: Precision block-size binding (NVFP4=16, MXFP8=32) & non-divisible rejection
+    assert resolve_quant_block_size(CalibrationConfig(), "nvfp4") == 16
+    assert resolve_quant_block_size(CalibrationConfig(), "mxfp8") == 32
+    with pytest.raises(ValueError, match="MXFP8 block size 32"):
+        resolve_quant_block_size(CalibrationConfig(quant_block_size=16), "mxfp8")
+    with pytest.raises(ValueError, match="NVFP4 block size 16"):
+        resolve_quant_block_size(CalibrationConfig(quant_block_size=32), "nvfp4")
+    with pytest.raises(ValueError, match="not divisible"):
+        _fit_smoothing_factor(
+            torch.ones(24, dtype=torch.float64),
+            torch.ones((32, 24), dtype=torch.bfloat16),
+            torch.ones(24, dtype=torch.float32),
+            0.5,
+            sparse_channel_ratio=4.0,
+            quant_block_size=16,
+        )
+
+    # R-02: 16x16 2D weight tile + gate/up asymmetry restraints S_0 when W_gate has heavy 16x16 tiles
+    x_stat = torch.ones(32, dtype=torch.float64)
+    x_stat[0] = 16.0
+    w_sym = torch.ones((64, 32), dtype=torch.bfloat16)
+    w_asym = torch.ones((64, 32), dtype=torch.bfloat16)
+    w_asym[:32, 0] = 8.0  # Gate half has 8x weight column inside its 16x16 tiles; Up half is 1.0
+    s_sym = _fit_smoothing_factor(
+        x_stat,
+        w_sym,
+        torch.ones(32),
+        0.5,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+        weight_2d_tiles=True,
+        is_fused_gate_up=True,
+    )
+    s_asym = _fit_smoothing_factor(
+        x_stat,
+        w_asym,
+        torch.ones(32),
+        0.5,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+        weight_2d_tiles=True,
+        is_fused_gate_up=True,
+    )
+    assert s_sym[0].item() == pytest.approx(4.0)
+    assert s_asym[0].item() == pytest.approx((16.0 / 8.0) ** 0.5, rel=1e-3)
+    assert s_asym[0].item() < s_sym[0].item()
+
+    # 2) R-04: Gentle alpha=0.25 continuous avoids power-of-two dead zone (r_x=4.8, r_w=1.15)
+    x_dz = torch.ones(32, dtype=torch.float64)
+    x_dz[0] = 4.8
+    w_dz = torch.ones((32, 32), dtype=torch.bfloat16)
+    w_dz[:, 0] = 1.15
+    s_cont, diag_cont = _fit_smoothing_factor(
+        x_dz,
+        w_dz,
+        torch.ones(32),
+        0.25,
+        power_of_two=False,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+        return_diagnostics=True,
+    )
+    assert s_cont[0].item() > 1.32
+    assert diag_cont["masked_channels"] == 1 and diag_cont["non_identity_channels"] == 1
+    assert diag_cont["max_factor_log2_drift"] > 0.40
+
+    # 3) R-05: 10% occupancy burst has P95=100 but is rejected by min_channel_occupancy=0.5,
+    # and intra-block outlier [1, 0.01..0.01] + [1..1] (global_score < 2) is discovered via block score!
+    y_burst = torch.ones((100, 32), dtype=torch.bfloat16)
+    y_burst[:, 0] = 0.0
+    y_burst[:10, 0] = 100.0
+    q_burst = channel_activation_stat(y_burst, 0.95)
+    occ_burst = channel_block_occupancy(y_burst, 16, 4.0)
+    assert q_burst[0].item() == pytest.approx(100.0)
+    assert occ_burst[0].item() == pytest.approx(0.10)
+    s_burst = _fit_smoothing_factor(
+        q_burst,
+        torch.ones((32, 32), dtype=torch.bfloat16),
+        torch.ones(32),
+        0.5,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+        occupancy=occ_burst,
+        min_channel_occupancy=0.5,
+    )
+    assert (s_burst == 1.0).all().item()
+
+    v_blk = torch.ones((16, 32), dtype=torch.bfloat16)
+    v_blk[:, 1:16] = 0.01
+    cfg_blk = CalibrationConfig(
+        discovery_only=True,
+        outlier_threshold=4.0,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        quant_block_size=16,
+    )
+    ((_, _, _, ev_blk),) = list(activation_windows({gate_up_proj_name(0): v_blk}, cfg_blk))
+    assert ev_blk["status"] == "discovered"
+    assert ev_blk["block_outlier_score"] > 50.0
+
+    # 4) Top-12 elastic 1/4 floor quota (3 fc1 + 3 down + 6 free = 9 fc1 + 3 down when fc1 dominates)
+    fc1_18 = [gate_up_proj_name(i) for i in range(18)]
+    down_18 = [down_proj_name(i) for i in range(18)]
+    all_36 = sorted(fc1_18 + down_18, key=smoothquant_model._layer_index)
+    ev_36 = [
+        {
+            "target": n,
+            "outlier_score": (80.0 - i) if n in fc1_18 else (20.0 - i * 0.5),
+        }
+        for i, n in enumerate(all_36)
+    ]
+    fac_36 = {n: torch.tensor([2.0], dtype=torch.float32) for n in all_36}
+    top12 = smoothquant_model._select_singleton_targets(
+        all_36, fac_36, ev_36, {}, 12, min_factor_log2_drift=0.25
+    )
+    assert len(top12) == 12
+    assert sum(n.endswith(".mlp.gate_up_proj.weight") for n in top12) == 9
+    assert sum(n.endswith(".mlp.down_proj.weight") for n in top12) == 3
+
+    # 5) R-07 & R-08: Codex 9-target counterexample (mixed Stage-1 pool L2.fc1 included in prefix set,
+    # and Stage-1 winner L0.fc1 is evaluated across all eligible Stage-2 specs regardless of per-spec Top-K)
+    fc1_9 = [gate_up_proj_name(i) for i in range(6)]
+    down_9 = [down_proj_name(i + 6) for i in range(3)]
+    names_9 = fc1_9 + down_9
+    ev_9 = [{"target": n, "status": "fitted", "outlier_score": 1.0} for n in names_9]
+    fac_a = {
+        n: torch.tensor([2.0**v], dtype=torch.float32)
+        for n, v in zip(names_9, [1.2, 1.1, 1.0, 0.5, 0.5, 0.5, 10.0, 9.0, 8.0])
+    }
+    fac_b = {
+        n: torch.tensor([2.0**v], dtype=torch.float32)
+        for n, v in zip(names_9, [0.5, 0.5, 0.5, 12.0, 11.0, 10.0, 0.8, 0.7, 0.6])
+    }
+    cfg_pool = CalibrationConfig(
+        evaluation_scope="model_logits",
+        candidate_strategy="selective",
+        factor_mode="both",
+        alpha=0.5,
+        alpha_candidates=(0.25, 0.5),
+        max_singleton_layers=5,
+        two_stage_refine_top_layers=2,
+        min_factor_log2_drift=0.25,
+    )
+    mixed_pool = smoothquant_model._build_two_stage_pool(
+        {("continuous", 0.25): (fac_a, ev_9), ("power_of_two", 0.5): (fac_b, ev_9)},
+        {},
+        cfg_pool,
+        fc1_primary_spec=("continuous", 0.25),
+        primary_spec=("power_of_two", 0.5),
+    )
+    assert fc1_9[2] in mixed_pool  # R-08: L2.fc1 is now pre-computed and added to needed_prefix_layers
+    assert smoothquant_model._is_eligible_for_refinement(fc1_9[0], fac_b, {}, 0.25)
+
+    fc1_3 = [gate_up_proj_name(i) for i in range(3)]
+    down_3 = [down_proj_name(i) for i in range(3)]
+    cfg3_all, learner3, _ = setup(
+        recipe_id="smoothquant-mlp-v1",
+        recipe_options={"layers": [0, 1, 2], "allow_layer_expansion": True},
+        sampling_strategy="balanced",
+        candidate_strategy="selective",
+        factor_mode="both",
+        alpha=0.5,
+        alpha_candidates=(0.25, 0.5),
+        max_singleton_layers=3,
+        two_stage_refine_top_layers=3,
+        include_all_fitted=False,
+        include_fc1_fitted=False,
+        min_factor_log2_drift=0.25,
+    )
+    trajs3 = [
+        SimpleNamespace(group_id=g, sample_id=0, prompt_ids=(1, 4 + g), response_ids=(5, 6, 7, 8, 2))
+        for g in range(4)
+    ]
+    replay3 = CalibrationReplay(learner3, trajs3, 16)
+    recorded_prefixes = []
+    orig_run_selective = replay3.run_selective
+
+    def spy_run_selective(*a, **kw):
+        if kw.get("record_prefix_layers"):
+            recorded_prefixes.extend(kw["record_prefix_layers"])
+        return orig_run_selective(*a, **kw)
+
+    monkeypatch.setattr(replay3, "run_selective", spy_run_selective)
+
+    def counterexample_fit(*_a, power_of_two=False, alpha=None, **_kw):
+        is_fc1_stage1 = (not power_of_two) and alpha == 0.25
+        fc1_drifts = [1.4, 1.2, 0.3] if is_fc1_stage1 else [0.5, 0.5, 12.0]
+        down_drifts = [0.4, 0.4, 0.4] if is_fc1_stage1 else [10.0, 9.0, 8.0]
+        factors, ev = {}, []
+        for n, d in zip(fc1_3, fc1_drifts):
+            w_in = learner3.recipe_state.targets[n][1]
+            v = torch.ones(w_in, dtype=torch.float32)
+            v[0] = float(2.0**d)
+            factors[n] = v
+            ev.append({"target": n, "status": "fitted", "outlier_score": 10.0, "action": "refresh"})
+        for n, d in zip(down_3, down_drifts):
+            w_in = learner3.recipe_state.targets[n][1]
+            v = torch.ones(w_in, dtype=torch.float32)
+            v[0] = float(2.0**d)
+            factors[n] = v
+            ev.append({"target": n, "status": "fitted", "outlier_score": 10.0, "action": "refresh"})
+        return factors, ev
+
+    monkeypatch.setattr(smoothquant_model, "_fit_joint_factors", counterexample_fit)
+    monkeypatch.setattr(
+        smoothquant_model,
+        "_live_outlier_scores",
+        lambda *_a, **_kw: {n: 10.0 for n in fc1_3 + down_3},
+    )
+    res_ce_all = smoothquant_model.prepare_candidate(
+        cfg3_all, learner3.recipe_state, learner3.recipe_installation, replay3
+    )
+    labels_all = {c["label"] for c in res_ce_all.comparison["candidates"]}
+    assert 0 in recorded_prefixes
+    # R-07: L0.fc1 MUST be evaluated in all 4 specs even though it is excluded from power_of_two@0.5 Top-3!
+    for expected_label in (
+        "only_L0_fc1:continuous@a0.25",
+        "only_L0_fc1:power_of_two@a0.25",
+        "only_L0_fc1:continuous@a0.5",
+        "only_L0_fc1:power_of_two@a0.5",
+    ):
+        assert expected_label in labels_all, f"Missing Stage-2 winner {expected_label} in {labels_all}"
+
+
+def test_codex_m0025_winner_evidence_discovery_precision_isolation_and_greedy_pair():
+    """Verify M0025 fixes: winner evidence backfill, MXFP8 discovery precision, isolation, greedy pair."""
+    from types import SimpleNamespace as NS
+    from unittest.mock import patch
+
+    from qorerl.observability.calibration import _evidence
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.smoothquant import prepare_smoothquant_candidate
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    bf = torch.bfloat16
+    # 1) R-02: discovery_only respects precision='mxfp8' (block 32, rejecting explicit block 16)
+    rows = torch.ones((20, 32), dtype=bf)
+    rows[:, 1:16] = 0.01
+    t_down = "model.layers.1.mlp.down_proj.weight"
+    cfg_auto = CalibrationConfig(discovery_only=True, sparse_channel_ratio=4.0, quant_block_size=None)
+    _, rep_auto = prepare_smoothquant_candidate({}, {t_down: rows}, {}, cfg_auto, precision="mxfp8")
+    assert rep_auto[0]["status"] == "not_selected"
+    cfg_bad = CalibrationConfig(discovery_only=True, sparse_channel_ratio=4.0, quant_block_size=16)
+    with pytest.raises(ValueError, match="MXFP8 block size 32"):
+        prepare_smoothquant_candidate({}, {t_down: rows}, {}, cfg_bad, precision="mxfp8")
+
+    class SyntheticReplay:
+        fit_indices = list(range(20))
+        heldout_indices = [22, 23]
+        select_group_ids = [13, 14]
+        fit_rows, select_rows, heldout_rows = 20, 2, 2
+        reference_execution = "cpu_fixture"
+
+        def __init__(self, samples, distance):
+            self.samples, self.distance = samples, distance
+            self.boundaries, self.holds = set(), 0
+
+        def run_splits(self, **_kw):
+            raise AssertionError("expected selective replay")
+
+        def run_selective(
+            self,
+            *,
+            reference,
+            state,
+            collect_inputs,
+            need_select,
+            need_heldout,
+            record_prefix_layers,
+            start_layer,
+        ):
+            self.boundaries.update(record_prefix_layers)
+            if state is not None and need_heldout:
+                self.holds += 1
+            if state is not None:
+                assert start_layer in self.boundaries
+            d = 0.0 if reference else (1.0 if state is None else self.distance(state.smoothing_factors))
+            logits = torch.tensor([[1.0, d], [1.0, d]])
+            return (
+                self.samples if collect_inputs else {},
+                logits if need_select else torch.empty(0, 0),
+                logits if need_heldout else torch.empty(0, 0),
+            )
+
+    def mk_cfg(**kw):
+        cal = dict(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            factor_mode="both",
+            alpha=0.5,
+            alpha_candidates=(0.25, 0.5),
+            sparse_channel_ratio=4.0,
+            activation_quantile=0.95,
+            min_channel_occupancy=0.5,
+            min_factor_log2_drift=0.25,
+            min_select_group_improve_fraction=0.6,
+            max_singleton_layers=12,
+            two_stage_refine_top_layers=4,
+            include_all_fitted=False,
+            include_fc1_fitted=True,
+            sampling_strategy="balanced",
+        )
+        return NS(calibration=CalibrationConfig(**(cal | kw)), model="synthetic", model_revision="v1")
+
+    # 2) R-04: Winner evidence backfill matches winning payload (drift 0.75, non-identity count 1)
+    st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w = torch.ones((64, 32), dtype=bf)
+    name = st.add_target(0, w, projection="gate_up_proj")
+    x = torch.ones((24, 32), dtype=bf)
+    x[:, 0] = 8.0
+    x[:2, 1] = 100.0
+    x[20:, 2] = 100.0
+    rp1 = SyntheticReplay({name: x}, lambda f: abs(f[name][0].item() - 8.0**0.25))
+    res1 = sm.prepare_candidate(mk_cfg(), st, NS(weights={name: w}), rp1)
+    ev1 = _evidence(res1.evidence[0])
+    s1 = torch.tensor(res1.candidate["scales"][name])
+    assert ev1["alpha"] == pytest.approx(0.25)
+    assert ev1["max_factor_log2_drift"] == pytest.approx(float(s1.log2().abs().max()))
+
+    x2 = x.clone()
+    w2 = w.clone()
+    x2[:, 0] = 4.0
+    w2[:, 0] = 2.5
+    x2[:, 1] = 16.0
+    rp2 = SyntheticReplay({name: x2}, lambda f: abs(f[name][0].item() - 1.0) + abs(f[name][1].item() - 4.0))
+    res2 = sm.prepare_candidate(mk_cfg(), st, NS(weights={name: w2}), rp2)
+    ev2 = _evidence(res2.evidence[0])
+    s2 = torch.tensor(res2.candidate["scales"][name])
+    assert int((s2 != 1).sum()) == 1
+    assert ev2["non_identity_channels"] == 1 and ev2["masked_channels"] == 2
+
+    # 3) R-07: Invalid sibling isolation keeps valid Stage-1 winner across secondary spec
+    st3 = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w3 = torch.ones((64, 32), dtype=bf)
+    winner = st3.add_target(0, w3, projection="gate_up_proj")
+    sibling = st3.add_target(1, w3, projection="gate_up_proj")
+    x3 = torch.ones((24, 32), dtype=bf)
+    x3[:, 0] = 8.0
+    orig_fit = sm._fit_joint_factors
+
+    def injected_fit(*a, **kw):
+        factors, ev = orig_fit(*a, **kw)
+        if kw["power_of_two"] and kw["alpha"] == 0.25:
+            del factors[sibling]
+            next(row for row in ev if row["target"] == sibling).update(status="invalid_candidate")
+        return factors, ev
+
+    def eval_winner_specs():
+        rp_s = SyntheticReplay({winner: x3, sibling: x3}, lambda f: 0.01 if f[winner][0] > 1 else 1.1)
+        out = sm.prepare_candidate(mk_cfg(), st3, NS(weights={winner: w3, sibling: w3}), rp_s)
+        return {c["label"] for c in out.comparison["candidates"] if c["targets"] == [winner]}
+
+    base_specs = eval_winner_specs()
+    with patch.object(sm, "_fit_joint_factors", injected_fit):
+        isolated_specs = eval_winner_specs()
+    assert base_specs == isolated_specs and "only_L0_fc1:power_of_two@a0.25" in isolated_specs
+
+    # 4) R-09: Bounded greedy stepwise subset finds optimal 2-layer pair when 3-layer union degrades
+    st4 = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    names4 = [st4.add_target(i, w3, projection="gate_up_proj") for i in range(3)]
+
+    def pair_delta(f):
+        subset = tuple(i for i, n in enumerate(names4) if f[n][0] > 1)
+        return {(0,): 0.4, (1,): 0.5, (2,): 0.6, (0, 1): 0.0}.get(subset, 1.2)
+
+    rp4 = SyntheticReplay(dict.fromkeys(names4, x3), pair_delta)
+    out4 = sm.prepare_candidate(mk_cfg(), st4, NS(weights=dict.fromkeys(names4, w3)), rp4)
+    sizes4 = sorted({len(rec["targets"]) for rec in out4.comparison["candidates"]})
+    assert sizes4 == [1, 2, 3] and rp4.holds == 1
+    assert out4.comparison["targets"] == names4[:2]
+
+
+def test_single_checkpoint_nvfp4_diagnostic_dryrun_covers_all_four_phases(tmp_path):
+    """End-to-end CPU dry-run of scripts/b200/diagnose_nvfp4_checkpoint.py covering Phases 0..3."""
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts/b200/diagnose_nvfp4_checkpoint.py"
+    spec = importlib.util.spec_from_file_location("diagnose_nvfp4_checkpoint", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    out_json = tmp_path / "diag_report.json"
+    args = mod.build_parser().parse_args(["--backend", "torch_test", "--output", str(out_json)])
+    report = mod.run_diagnostic(args)
+
+    assert out_json.exists()
+    assert report["phase0_determinism"]["self_replay_kl"] == 0.0
+    p1 = report["phase1_precision_interventions"]
+    assert p1["arms"]["fc1_only_nvfp4"]["low_precision_target_count"] == 3
+    assert p1["arms"]["fc2_only_nvfp4"]["low_precision_target_count"] == 3
+    assert p1["arms"]["full_mlp_nvfp4"]["low_precision_target_count"] == 6
+    assert p1["interaction_k12_minus_k1_minus_k2"] == pytest.approx(
+        p1["k12_full_mlp"] - p1["k1_fc1_only"] - p1["k2_fc2_only"]
+    )
+    p2 = report["phase2_anatomy_and_smoothquant"]
+    for audit_row in p2["payload_evidence_audit"].values():
+        assert audit_row["matches_evidence"] is True
+    p3 = report["phase3_backward_and_update_fidelity"]
+    assert p3["nvfp4_s1_vs_bf16"]["canonical_grad"]["finite"] is True
+    assert p3["nvfp4_s1_vs_bf16"]["one_step_delta_w"]["finite"] is True
+    assert p3["local_projection_backward"]["nvfp4_s1_vs_bf16"]["dW"]["finite"] is True
+
+
+def test_candidate_projections_and_zero_singletons_emit_only_all_fc1():
+    """candidate_projections=('gate_up_proj',) + max_singleton_layers=0 evaluates only all_fc1."""
+    from types import SimpleNamespace as NS
+
+    from qorerl.observability.calibration import _comparison
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import CalibrationConfig
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    with pytest.raises(ValueError, match="max_singleton_layers=0 requires"):
+        CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            max_singleton_layers=0,
+            include_all_fitted=False,
+            include_fc1_fitted=False,
+        )
+    with pytest.raises(ValueError, match="candidate_projections"):
+        CalibrationConfig(candidate_projections=("invalid_proj",))
+
+    bf = torch.bfloat16
+    st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w = torch.ones((64, 32), dtype=bf)
+    fc1_names = [st.add_target(i, w, projection="gate_up_proj") for i in range(2)]
+    down_names = [st.add_target(i, w, projection="down_proj") for i in range(2)]
+
+    x = torch.ones((24, 32), dtype=bf)
+    x[:, 0] = 16.0
+    samples = {n: x for n in (*fc1_names, *down_names)}
+    weights = {n: w for n in (*fc1_names, *down_names)}
+
+    base = torch.arange(16, dtype=bf).repeat(12, 1)
+
+    class Replay:
+        reference_execution = "cpu_fixture"
+        fit_rows, select_rows, heldout_rows = 12, 6, 6
+        fit_indices = list(range(12))
+        heldout_indices = list(range(18, 24))
+        select_group_ids = [0, 0, 0, 1, 1, 1]
+        precision = "nvfp4"
+        sequences = _initial_sequences = (1,)
+
+        def run_splits(self, **_kw):
+            raise AssertionError("expected selective replay")
+
+        def run_selective(self, *, state=None, reference=False, collect_inputs=False, **kw):
+            smoothed = state and all(state.smoothing_factors[n][0] > 1 for n in fc1_names)
+            d = 0.0 if reference else (0.1 if smoothed else 1.0)
+            out = base.clone()
+            out[:, 0] = base[:, 0] + d
+            s = {k: v.clone() for k, v in samples.items()} if collect_inputs else {}
+            sel = out[:6] if kw.get("need_select") else None
+            hold = out[6:] if kw.get("need_heldout") else None
+            return s, sel, hold
+
+    cfg = NS(
+        calibration=CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            factor_mode="continuous",
+            alpha=0.25,
+            alpha_candidates=(0.25,),
+            activation_quantile=0.95,
+            sparse_channel_ratio=4.0,
+            min_channel_occupancy=0.5,
+            min_factor_log2_drift=0.25,
+            min_select_group_improve_fraction=0.5,
+            max_singleton_layers=0,
+            include_all_fitted=False,
+            include_fc1_fitted=True,
+            candidate_projections=("gate_up_proj",),
+            sampling_strategy="balanced",
+        ),
+        model="synthetic",
+        model_revision="v1",
+    )
+    out = sm.prepare_candidate(cfg, st, NS(weights=weights), Replay())
+    assert out.comparison["status"] == "proposed"
+    assert [c["label"] for c in out.comparison["candidates"]] == ["all_fc1"]
+    assert set(out.candidate["scales"]) == set(fc1_names)
+    parsed = _comparison(out.comparison)
+    assert parsed["max_singleton_layers"] == 0
+    assert parsed["candidate_projections"] == ["gate_up_proj"]
+
+
+def test_paired_frozen_probe_triggers_refresh_and_allows_rollback_to_identity():
+    """Step-5 blindspot regression: active S worse than S=1 on same W must not skip and can roll back."""
+    from types import SimpleNamespace as NS
+
+    from qorerl.observability.calibration import _comparison
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import CalibrationConfig
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    bf = torch.bfloat16
+    st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+    w = torch.ones((64, 32), dtype=bf)
+    fc1_names = [st.add_target(i, w, projection="gate_up_proj") for i in range(2)]
+    stale_s = torch.ones(32, dtype=torch.float32)
+    stale_s[0] = 2.0
+    st.install_smoothing_factors({n: stale_s.clone() for n in fc1_names})
+
+    # Activations are calm (no outlier > 4), so no new smoothing factor beats S=1,
+    # while stale_s hurts logits compared to S=1.
+    x = torch.ones((24, 32), dtype=bf)
+    samples = {n: x for n in fc1_names}
+    weights = {n: w for n in fc1_names}
+    base = torch.arange(16, dtype=torch.float32).repeat(12, 1)
+
+    class Replay:
+        reference_execution = "cpu_fixture"
+        fit_rows, select_rows, heldout_rows = 12, 6, 6
+        fit_indices = list(range(12))
+        heldout_indices = list(range(18, 24))
+        select_group_ids = [0, 0, 0, 1, 1, 1]
+        precision = "nvfp4"
+        sequences = _initial_sequences = (1,)
+        frozen_probe = {
+            "plan": [("dummy",)],
+            "rows": 8,
+            "sequences": 2,
+            "digest": "fbb4d4304842fe03",
+            "last_kl": 0.03458,
+        }
+
+        def run_splits(self, **_kw):
+            raise AssertionError("expected selective replay")
+
+        def run_frozen_probe(self, *, state=None, reference=False):
+            active = st if state is None else state
+            has_stale = any(bool((active.smoothing_factors[n] != 1.0).any()) for n in fc1_names)
+            out = base[:8].clone()
+            if not reference:
+                # Stale S gives KL ~0.03723 (< 1.15 * 0.03458 = 0.03977), while S=1 gives lower KL!
+                out[:, 0] += 0.55 if has_stale else 0.15
+            return out
+
+        def run_selective(self, *, state=None, reference=False, collect_inputs=False, **kw):
+            active = st if state is None else state
+            has_stale = any(bool((active.smoothing_factors[n] != 1.0).any()) for n in fc1_names)
+            out = base.clone()
+            if not reference:
+                out[:, 0] += 0.8 if has_stale else 0.1
+            s = {k: v.clone() for k, v in samples.items()} if collect_inputs else {}
+            return (
+                s,
+                out[:6] if kw.get("need_select") else None,
+                out[6:] if kw.get("need_heldout") else None,
+            )
+
+    cfg = NS(
+        calibration=CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            factor_mode="continuous",
+            alpha=0.25,
+            alpha_candidates=(0.25,),
+            min_select_group_improve_fraction=1.0,
+            max_singleton_layers=0,
+            include_all_fitted=False,
+            include_fc1_fitted=True,
+            candidate_projections=("gate_up_proj",),
+            sampling_strategy="balanced",
+            frozen_probe_max_rows=8,
+            drift_trigger_kl_ratio=1.15,
+        ),
+        model="synthetic",
+        model_revision="v1",
+    )
+    replay = Replay()
+    # Set last_kl high enough that cur_kl / last_kl < 1.15 (mimicking Step-5 1.077x < 1.15x).
+    probe0 = sm._evaluate_frozen_probe(st, replay)
+    assert probe0["current_kl"] > probe0["uncalibrated_kl"]
+    assert probe0["paired_kl_delta"] > 0
+    assert probe0["paired_kl_ratio"] > 1.0
+    replay.frozen_probe["last_kl"] = probe0["current_kl"] / 1.08
+
+    out = sm.prepare_candidate(cfg, st, NS(weights=weights), replay)
+    assert out.comparison["reason"] != "drift_below_trigger_threshold"
+    assert out.comparison["status"] == "proposed"
+    assert out.comparison["selected_candidate"] == "reset_to_identity"
+    assert out.candidate is not None
+    for vec in out.candidate["scales"].values():
+        assert all(v == 1.0 for v in vec)
+    parsed = _comparison(out.comparison)
+    assert parsed["status"] == "proposed"
+    assert parsed["frozen_probe"]["paired_kl_delta"] > 0
+    assert parsed["frozen_probe"]["paired_kl_ratio"] > 1.0
+
+
+def test_gate_safety_codex_p0_boundaries_and_l2_regression_cap():
+    """Verify fail-closed group checks, unified aggregate drift, config validation, and L2 cap."""
+    from copy import deepcopy
+    from types import SimpleNamespace as NS
+
+    from qorerl.observability.calibration import _comparison
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import CalibrationConfig
+    from qorerl.recipes.spec import resolve_recipe
+    from qorerl.recipes.state import RecipeState
+
+    # Config validation checks.
+    with pytest.raises(ValueError, match="candidate_projections"):
+        CalibrationConfig(evaluation_scope="local", candidate_projections=("gate_up_proj",))
+    with pytest.raises(ValueError, match="include_fc1_fitted"):
+        CalibrationConfig(
+            evaluation_scope="model_logits",
+            candidate_strategy="selective",
+            include_fc1_fitted=True,
+            candidate_projections=("down_proj",),
+        )
+    with pytest.raises(ValueError, match="max_logits_relative_l2_regression"):
+        CalibrationConfig(evaluation_scope="local", max_logits_relative_l2_regression=0.05)
+
+    def _run(
+        *,
+        n=2,
+        groups=2,
+        min_drift=0.25,
+        all_fitted=False,
+        mixed=False,
+        improve=True,
+        l2_reg_cap=None,
+        l2_worsen=False,
+    ):
+        st = RecipeState(resolve_recipe("smoothquant-mlp-v1", {"precision": "nvfp4"}))
+        w = torch.ones((64, 32), dtype=torch.bfloat16)
+        names = [
+            st.add_target(i, w, projection=p) for p in ("gate_up_proj", "down_proj") for i in range(n)
+        ]
+        X = {k: torch.ones((24, 32), dtype=torch.bfloat16) for k in names}
+        for i, k in enumerate(names):
+            X[k][:, 0] = 6.0 if (mixed and i == 1) else 16.0
+        cfg = NS(
+            model="synthetic",
+            model_revision="v1",
+            calibration=CalibrationConfig(
+                evaluation_scope="model_logits",
+                candidate_strategy="selective",
+                alpha=0.25,
+                alpha_candidates=(0.25,),
+                activation_quantile=0.95,
+                sparse_channel_ratio=4.0,
+                min_channel_occupancy=0.5,
+                min_factor_log2_drift=min_drift,
+                min_select_group_improve_fraction=1.0,
+                max_singleton_layers=0,
+                include_all_fitted=all_fitted,
+                include_fc1_fitted=True,
+                candidate_projections=("gate_up_proj",),
+                sampling_strategy="balanced",
+                max_logits_relative_l2_regression=l2_reg_cap,
+            ),
+        )
+
+        class Replay:
+            reference_execution = "cpu_fixture"
+            fit_rows, select_rows, heldout_rows = 12, 6, 6
+            fit_indices = list(range(12))
+            heldout_indices = list(range(18, 24))
+            select_group_ids = [i % groups for i in range(6)] if groups else []
+            precision = "nvfp4"
+            sequences = _initial_sequences = (1,)
+
+            def run_splits(self, **_kw):
+                raise AssertionError("expected selective replay")
+
+            def run_selective(self, *, state=None, reference=False, collect_inputs=False, **kw):
+                smoothed = state and any(bool((state.smoothing_factors[k] != 1.0).any()) for k in names)
+                logits = torch.arange(16, dtype=torch.float32).repeat(12, 1)
+                if not reference:
+                    if not smoothed:
+                        logits[:, 0] += 1.0
+                    elif improve:
+                        logits[:, 0] += 0.1
+                        if l2_worsen:
+                            # Constant shift leaves softmax/KL unchanged while increasing logits L2!
+                            logits += 2.0
+                    else:
+                        logits[:, 0] += 2.0
+                return (
+                    deepcopy(X) if collect_inputs else {},
+                    logits[:6] if kw.get("need_select") else None,
+                    logits[6:] if kw.get("need_heldout") else None,
+                )
+
+        return sm.prepare_candidate(cfg, st, NS(weights={k: w for k in names}), Replay())
+
+    # 1) Missing or single select group must fail closed, never auto-propose.
+    assert _run(groups=1).comparison["reason"] == "insufficient_select_groups"
+    assert _run(groups=0).comparison["reason"] == "insufficient_select_groups"
+    # 2) Overall non-improvement must not be masked by group-consistency reason.
+    assert _run(improve=False).comparison["reason"] == "no_candidate_improved_kl_on_select"
+    # 3) Single eligible layer with max_singleton_layers=0 reports insufficient targets, not low drift.
+    assert _run(n=1).comparison["reason"] == "insufficient_targets_for_aggregate_candidate"
+    # 4) Unified drift enforcement blocks both all_fc1 and all_fitted when below threshold or mixed.
+    assert (
+        _run(min_drift=10.0, all_fitted=True).comparison["reason"]
+        == "all_candidates_below_min_factor_drift"
+    )
+    assert _run(min_drift=0.85, mixed=True).comparison["reason"] == "all_candidates_below_min_factor_drift"
+    # 5) Identical all_fc1 & all_fitted target sets are deduplicated to one candidate.
+    same = _run(all_fitted=True)
+    assert same.comparison["status"] == "proposed"
+    assert [c["label"] for c in same.comparison["candidates"]] == ["all_fc1"]
+    # 6) Held-out L2 regression guard blocks KL-improving candidates that inflate logits L2.
+    blocked = _run(l2_reg_cap=0.05, l2_worsen=True)
+    assert blocked.comparison["status"] == "error_cap_exceeded"
+    assert blocked.comparison["reason"] == "above_max_logits_relative_l2_regression"
+    assert blocked.candidate is None
+    # 7) Observability parser rejects projection conflicts and single_layer under max_singleton_layers=0.
+    bad_proj = deepcopy(same.comparison)
+    bad_proj["candidate_projections"] = ["down_proj"]
+    with pytest.raises(ValueError, match="candidate_projections"):
+        _comparison(bad_proj)
+    bad_single = deepcopy(same.comparison)
+    bad_single["candidates"][0]["kind"] = "single_layer"
+    with pytest.raises(ValueError, match="max_singleton_layers=0"):
+        _comparison(bad_single)
+
+
+def test_pure_intra_block_layer_score_and_per_token_x_ratio_symmetry():
+    """Sparse discovery uses occupancy-filtered intra-block ratios; x_ratio computes token ratios first."""
+    from qorerl.recipes import smoothquant_model as sm
+    from qorerl.recipes.calibration import (
+        CalibrationConfig,
+        activation_windows,
+        block_medians,
+        channel_activation_stat,
+        channel_block_ratios,
+    )
+    from qorerl.recipes.state import gate_up_proj_name
+
+    name = gate_up_proj_name(0)
+
+    # 1a) Uniform blocks with different inter-block amplitude: block 0 is all 20.0, blocks 1..7 are all 1.0.
+    # Global max/mean = 20 / 3.375 = 5.93 >= 4.0, yet every 16-channel block is completely uniform (1.0x)!
+    uniform_blocks = torch.ones((32, 128), dtype=torch.bfloat16)
+    uniform_blocks[:, :16] = 20.0
+    cfg = CalibrationConfig(
+        discovery_only=True,
+        outlier_threshold=4.0,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        min_channel_occupancy=0.5,
+        quant_block_size=16,
+    )
+    ((_, _, _, ev_uniform),) = list(activation_windows({name: uniform_blocks}, cfg))
+    assert ev_uniform["status"] == "not_selected"
+    assert ev_uniform["outlier_score"] == pytest.approx(0.0)
+
+    # 1b) 10% burst impostor (P95 = 100.0, occ = 0.10 < 0.5) must NOT trigger layer discovery.
+    burst = torch.ones((100, 32), dtype=torch.bfloat16)
+    burst[:10, 0] = 100.0
+    ((_, _, _, ev_burst),) = list(activation_windows({name: burst}, cfg))
+    assert ev_burst["status"] == "not_selected"
+    assert ev_burst["outlier_score"] == pytest.approx(0.0)
+    assert sm._live_outlier_scores({name: burst}, cfg, fit_indices=list(range(100)))[name] == pytest.approx(
+        0.0
+    )
+
+    # 2) Per-token intra-block ratio BEFORE cross-token P95:
+    # 18 quiet tokens have [1.0 x 15, 16.0] (16x intra-block), 2 loud tokens have [16.0 x 15, 64.0] (4x).
+    # Old P95(X)/median(P95(X)) gave 64 / 16 = 4.0x; true per-token P95(ratio) recovers 16.0x (S = 4.0).
+    varying_norm = torch.ones((20, 32), dtype=torch.bfloat16)
+    varying_norm[:18, 15] = 16.0
+    varying_norm[18:, :15] = 16.0
+    varying_norm[18:, 15] = 64.0
+    old_p95 = channel_activation_stat(varying_norm, 0.95)
+    old_ratio = (old_p95 / block_medians(old_p95, 16))[15].item()
+    new_ratio = channel_block_ratios(varying_norm, 16, 0.95)[15].item()
+    assert old_ratio == pytest.approx(4.0)
+    assert new_ratio == pytest.approx(16.0)
+
+    fit_cfg = CalibrationConfig(
+        evaluation_scope="model_logits",
+        candidate_strategy="selective",
+        alpha=0.5,
+        outlier_threshold=4.0,
+        activation_quantile=0.95,
+        sparse_channel_ratio=4.0,
+        min_channel_occupancy=0.5,
+        quant_block_size=16,
+        max_rows=40,
+    )
+    w = torch.ones((32, 32), dtype=torch.bfloat16)
+    factors, _ = sm._fit_joint_factors(
+        {name: torch.cat([varying_norm, varying_norm], dim=0)},
+        {name: w},
+        {},
+        fit_cfg,
+        fit_indices=list(range(20)),
+        eval_indices=list(range(20, 40)),
+        precision="nvfp4",
+    )
+    assert factors[name][15].item() == pytest.approx(4.0)

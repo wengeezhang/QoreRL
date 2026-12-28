@@ -61,22 +61,18 @@ def _select_positions(shared_start: int, available_len: int, take: int, *, mode:
 
 def _group_response_branches(items, *, prefer_completed=False):
     """Deduplicate response-input suffixes within one prompt group."""
-    first_index = None
     if prefer_completed:
-        first_index = next(
-            (
-                i
-                for i, (full, prompt_len, completed) in enumerate(items)
-                if len(full) > prompt_len and completed
-            ),
-            None,
+        ordered = (
+            [it for it in items if len(it[0]) > it[1] and it[2]]
+            + [it for it in items if len(it[0]) > it[1] and not it[2]]
+            + [it for it in items if len(it[0]) <= it[1]]
         )
-    if first_index is None:
+    else:
         first_index = next((i for i, item in enumerate(items) if len(item[0]) > item[1]), 0)
-    ordered = [items[first_index], *(item for i, item in enumerate(items) if i != first_index)]
+        ordered = [items[first_index], *(item for i, item in enumerate(items) if i != first_index)]
     trie, branches = {}, []
     for item in ordered:
-        full, prompt_len = item[0], item[1]
+        full, prompt_len, completed = item[0], item[1], bool(item[2])
         resp = full[prompt_len:]
         node, shared = trie, 0
         for token in resp:
@@ -88,8 +84,40 @@ def _group_response_branches(items, *, prefer_completed=False):
         for token in resp[shared:]:
             node[token] = {}
             node = node[token]
-        branches.append((full, prompt_len, shared, new_rows))
+        branches.append((full, prompt_len, shared, new_rows, completed))
     return (ordered[0][0], ordered[0][1]), branches
+
+
+def _distribute_branch_quotas(branches, resp_quota, *, prefer_completed=False):
+    """Water-fill response row quota evenly across branches, preferring completed chains first."""
+    quotas = [0] * len(branches)
+    remaining = int(resp_quota)
+    if remaining <= 0:
+        return quotas
+    tiers = (
+        (
+            [i for i, b in enumerate(branches) if b[3] > 0 and b[4]],
+            [i for i, b in enumerate(branches) if b[3] > 0 and not b[4]],
+        )
+        if prefer_completed
+        else ([i for i, b in enumerate(branches) if b[3] > 0],)
+    )
+    for tier in tiers:
+        unfinished = list(tier)
+        while remaining > 0 and unfinished:
+            share = max(1, remaining // len(unfinished))
+            next_unfinished = []
+            for idx in unfinished:
+                if remaining == 0:
+                    break
+                room = branches[idx][3] - quotas[idx]
+                take = min(room, share, remaining)
+                quotas[idx] += take
+                remaining -= take
+                if quotas[idx] < branches[idx][3]:
+                    next_unfinished.append(idx)
+            unfinished = next_unfinished
+    return quotas
 
 
 def calibration_entries(
@@ -203,6 +231,26 @@ def calibration_entries(
             continue
         full0, prompt_len = first
         need_prompt = min(prompt_len, max(0, quota - total_resp))
+        if position_sampling == "strided" and len(branches) > 1:
+            branch_quotas = _distribute_branch_quotas(
+                branches, quota - need_prompt, prefer_completed=prefer_completed
+            )
+            shared0 = prompt_len - need_prompt
+            available0 = len(full0) - shared0
+            take0 = min(need_prompt + branch_quotas[0], available0)
+            if take0 > 0:
+                pos0 = _select_positions(shared0, available0, take0, mode=position_sampling)
+                yield full0[: pos0[-1] + 1], shared0, pos0, group_id, prompt_len
+            for b_idx, (full_k, prompt_k, shared_resp, new_resp, _) in enumerate(
+                branches[1:], start=1
+            ):
+                take_k = branch_quotas[b_idx]
+                if take_k <= 0 or new_resp <= 0:
+                    continue
+                shared_k = prompt_k + shared_resp
+                pos_k = _select_positions(shared_k, new_resp, take_k, mode=position_sampling)
+                yield full_k[: pos_k[-1] + 1], shared_k, pos_k, group_id, prompt_k
+            continue
         shared0 = prompt_len - need_prompt
         available0 = len(full0) - shared0
         take0 = min(quota, available0)
@@ -211,7 +259,7 @@ def calibration_entries(
             pos0 = _select_positions(shared0, available0, take0, mode=position_sampling)
             yield full0[: pos0[-1] + 1], shared0, pos0, group_id, prompt_len
             left -= len(pos0)
-        for full_k, prompt_k, shared_resp, new_resp in branches[1:]:
+        for full_k, prompt_k, shared_resp, new_resp, _ in branches[1:]:
             if left <= 0:
                 break
             if new_resp <= 0:
@@ -448,7 +496,8 @@ class SingleRankGRPOLearner:
         if not samples:
             return CandidatePreparation(None, [])
         if config.discovery_only:
-            return CandidatePreparation(None, outlier_report(samples, config))
+            precision = getattr(self.cfg.recipe, "precision", None)
+            return CandidatePreparation(None, outlier_report(samples, config, precision=precision))
         candidate, evidence = handler.prepare_candidate(
             self.cfg, self.recipe_state, self.recipe_installation, samples
         )
@@ -480,6 +529,10 @@ class SingleRankGRPOLearner:
         active = bool(batch.advantages.count_nonzero())
         pre_update = dict(ratio_sum=0.0, abs_log_ratio_sum=0.0, clipped_tokens=0, tokens=0)
         pre_update_max = 0.0
+        pre_update_log_ratio_min = float("inf")
+        pre_update_log_ratio_max = float("-inf")
+        pre_update_tail_pos = []
+        pre_update_tail_neg = []
         probe = getattr(self, "recipe_probe", None)
         observations, probe_seconds = [], 0.0
         if probe is not None:
@@ -531,6 +584,7 @@ class SingleRankGRPOLearner:
                                 clip_epsilon_high=clip_epsilon_high,
                                 loss_reduction=loss_reduction,
                                 chunk_tokens=chunk_tokens,
+                                tail_k=4 if epoch == 0 else 0,
                             )
                         if epoch == 0:
                             # No optimizer step has happened yet. Same snapshot and
@@ -538,6 +592,24 @@ class SingleRankGRPOLearner:
                             for key in pre_update:
                                 pre_update[key] += stats[key]
                             pre_update_max = max(pre_update_max, stats["abs_log_ratio_max"])
+                            pre_update_log_ratio_min = min(
+                                pre_update_log_ratio_min, stats["log_ratio_min"]
+                            )
+                            pre_update_log_ratio_max = max(
+                                pre_update_log_ratio_max, stats["log_ratio_max"]
+                            )
+                            for rec in stats.get("tail_pos", ()):
+                                rec_copy = dict(rec)
+                                rec_copy["seq_idx"] = int(indices[rec_copy.pop("row")])
+                                pre_update_tail_pos.append(rec_copy)
+                            for rec in stats.get("tail_neg", ()):
+                                rec_copy = dict(rec)
+                                rec_copy["seq_idx"] = int(indices[rec_copy.pop("row")])
+                                pre_update_tail_neg.append(rec_copy)
+                            pre_update_tail_pos.sort(key=lambda r: r["delta"], reverse=True)
+                            pre_update_tail_pos = pre_update_tail_pos[:4]
+                            pre_update_tail_neg.sort(key=lambda r: r["delta"])
+                            pre_update_tail_neg = pre_update_tail_neg[:4]
                         fraction = (
                             (stats["tokens"] / total_response_tokens)
                             if loss_reduction == "token_mean"
@@ -596,6 +668,10 @@ class SingleRankGRPOLearner:
             "pre_update_ratio_mean": pre_update["ratio_sum"] / pre_update["tokens"],
             "pre_update_abs_log_ratio_mean": pre_update["abs_log_ratio_sum"] / pre_update["tokens"],
             "pre_update_abs_log_ratio_max": pre_update_max,
+            "pre_update_log_ratio_min": pre_update_log_ratio_min,
+            "pre_update_log_ratio_max": pre_update_log_ratio_max,
+            "pre_update_tail_pos": pre_update_tail_pos,
+            "pre_update_tail_neg": pre_update_tail_neg,
             "pre_update_clip_fraction": pre_update["clipped_tokens"] / pre_update["tokens"],
             "gradient_norm": last_norm,
             "optimizer_steps": self.optimizer_steps,

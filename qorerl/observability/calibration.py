@@ -125,6 +125,18 @@ def _evidence(row):
         if current_relative_l2 and candidate_relative_l2 is not None
         else None
     )
+    for key in (
+        "block_outlier_score",
+        "max_channel_occupancy",
+        "max_factor_log2_drift",
+        "masked_channels",
+        "non_identity_channels",
+    ):
+        if key in row and row[key] is not None:
+            is_int = key.endswith("_channels")
+            if not _number(row[key], integer=is_int):
+                raise ValueError(f"invalid {key}")
+            result[key] = row[key]
     return result
 
 
@@ -189,7 +201,13 @@ def _candidate_record(row, *, metric="relative_l2"):
     if (
         not isinstance(label, str)
         or not 0 < len(label) <= 256
-        or kind not in ("single_layer", "positive_subset", "all_layers")
+        or kind not in (
+            "single_layer",
+            "positive_subset",
+            "all_layers",
+            "projection_subset",
+            "reset_identity",
+        )
         or mode not in ("continuous", "power_of_two")
         or status not in ("evaluated", "invalid_candidate")
         or type(selected) is not bool
@@ -308,6 +326,17 @@ def _frozen_probe(value):
             raise ValueError(f"invalid frozen_probe {key}")
         result[key] = item
     cur_kl, cand_kl = result["current_kl"], result["candidate_kl"]
+    uncal_kl = result["uncalibrated_kl"]
+    if "paired_kl_delta" in value and value["paired_kl_delta"] is not None:
+        delta = value["paired_kl_delta"]
+        if type(delta) not in (int, float) or not math.isfinite(delta):
+            raise ValueError("invalid frozen_probe paired_kl_delta")
+    if "paired_kl_ratio" in value and value["paired_kl_ratio"] is not None:
+        if not _number(value["paired_kl_ratio"]):
+            raise ValueError("invalid frozen_probe paired_kl_ratio")
+    if cur_kl is not None and uncal_kl is not None:
+        result["paired_kl_delta"] = float(cur_kl - uncal_kl)
+        result["paired_kl_ratio"] = float(cur_kl / uncal_kl) if uncal_kl > 0 else None
     result["kl_relative_improvement"] = (
         (cur_kl - cand_kl) / cur_kl if cur_kl and cand_kl is not None else None
     )
@@ -346,8 +375,9 @@ def _comparison(value):
         "min_relative_improvement",
         "max_logits_relative_l2",
         "max_logits_kl",
+        "max_logits_relative_l2_regression",
     ):
-        if key == "max_logits_kl" and key not in value:
+        if key in ("max_logits_kl", "max_logits_relative_l2_regression") and key not in value:
             continue
         item = value.get(key)
         if item is not None and not _number(item, integer=key.endswith("rows")):
@@ -381,9 +411,19 @@ def _comparison(value):
         result["factor_mode"] = value["factor_mode"]
     if "max_singleton_layers" in value:
         max_single = value["max_singleton_layers"]
-        if max_single is not None and (not _number(max_single, integer=True) or max_single < 1):
+        if max_single is not None and not _number(max_single, integer=True):
             raise ValueError("invalid max_singleton_layers")
         result["max_singleton_layers"] = max_single
+    if "candidate_projections" in value and value["candidate_projections"] is not None:
+        raw_projs = value["candidate_projections"]
+        if (
+            not isinstance(raw_projs, list)
+            or not raw_projs
+            or any(p not in ("gate_up_proj", "down_proj") for p in raw_projs)
+            or len(set(raw_projs)) != len(raw_projs)
+        ):
+            raise ValueError("invalid comparison candidate_projections")
+        result["candidate_projections"] = list(raw_projs)
     if "alpha_candidates" in value:
         raw_alphas = value["alpha_candidates"]
         if (
@@ -398,6 +438,30 @@ def _comparison(value):
         if type(value["include_all_fitted"]) is not bool:
             raise ValueError("invalid comparison include_all_fitted")
         result["include_all_fitted"] = value["include_all_fitted"]
+    if "include_fc1_fitted" in value:
+        if type(value["include_fc1_fitted"]) is not bool:
+            raise ValueError("invalid comparison include_fc1_fitted")
+        result["include_fc1_fitted"] = value["include_fc1_fitted"]
+    if "activation_quantile" in value and value["activation_quantile"] is not None:
+        aq = value["activation_quantile"]
+        if not _number(aq) or not 0 < aq <= 1:
+            raise ValueError("invalid comparison activation_quantile")
+        result["activation_quantile"] = float(aq)
+    if "sparse_channel_ratio" in value and value["sparse_channel_ratio"] is not None:
+        scr = value["sparse_channel_ratio"]
+        if not _number(scr) or scr < 1:
+            raise ValueError("invalid comparison sparse_channel_ratio")
+        result["sparse_channel_ratio"] = float(scr)
+    if "quant_block_size" in value and value["quant_block_size"] is not None:
+        qbs = value["quant_block_size"]
+        if not _number(qbs, integer=True) or qbs < 2:
+            raise ValueError("invalid comparison quant_block_size")
+        result["quant_block_size"] = int(qbs)
+    if "min_channel_occupancy" in value and value["min_channel_occupancy"] is not None:
+        occ = value["min_channel_occupancy"]
+        if not _number(occ) or not 0 < occ <= 1:
+            raise ValueError("invalid comparison min_channel_occupancy")
+        result["min_channel_occupancy"] = float(occ)
     if "min_select_group_improve_fraction" in value:
         frac = value["min_select_group_improve_fraction"]
         if not _number(frac) or frac > 1:
@@ -430,7 +494,27 @@ def _comparison(value):
         parsed_candidates = [_candidate_record(item, metric=metric) for item in raw_candidates]
         if sum(1 for item in parsed_candidates if item["selected"]) > 1:
             raise ValueError("multiple selected candidates")
+        if result.get("max_singleton_layers") == 0 and any(
+            item["kind"] == "single_layer" for item in parsed_candidates
+        ):
+            raise ValueError("single_layer candidate conflicts with max_singleton_layers=0")
         result["candidates"] = parsed_candidates
+    if "candidate_projections" in result:
+        allowed_suffixes = tuple(f".mlp.{p}.weight" for p in result["candidate_projections"])
+        non_reset_selected = any(
+            c["selected"] and c["kind"] != "reset_identity" for c in result.get("candidates", [])
+        )
+        reset_selected = any(
+            c["selected"] and c["kind"] == "reset_identity" for c in result.get("candidates", [])
+        )
+        if result["targets"] and (non_reset_selected or not reset_selected):
+            if any(not t.endswith(allowed_suffixes) for t in result["targets"]):
+                raise ValueError("comparison targets conflict with candidate_projections")
+        for item in result.get("candidates", []):
+            if item["kind"] != "reset_identity" and any(
+                not t.endswith(allowed_suffixes) for t in item["targets"]
+            ):
+                raise ValueError("candidate targets conflict with candidate_projections")
     if "local_shadow" in value and value["local_shadow"] is not None:
         result["local_shadow"] = _local_shadow(value["local_shadow"], current, cur_kl)
     if "frozen_probe" in value and value["frozen_probe"] is not None:
@@ -439,6 +523,13 @@ def _comparison(value):
     if result["status"] == "proposed":
         max_l2 = result.get("max_logits_relative_l2")
         max_kl = result.get("max_logits_kl")
+        max_l2_reg = result.get("max_logits_relative_l2_regression")
+        l2_reg_ok = (
+            max_l2_reg is None
+            or current is None
+            or current <= 0
+            or (candidate is not None and ((candidate - current) / current) <= max_l2_reg)
+        )
         if metric == "kl":
             kl_gain = result.get("kl_relative_improvement")
             valid = bool(
@@ -453,6 +544,7 @@ def _comparison(value):
                 and kl_gain >= result["min_relative_improvement"]
                 and (max_kl is None or cand_kl <= max_kl)
                 and (max_l2 is None or (candidate is not None and candidate <= max_l2))
+                and l2_reg_ok
             )
             if result.get("candidate_strategy") == "selective":
                 chosen = [c for c in result.get("candidates", []) if c["selected"]]
@@ -478,6 +570,7 @@ def _comparison(value):
                 and result["relative_improvement"] >= result["min_relative_improvement"]
                 and (max_l2 is None or candidate <= max_l2)
                 and (max_kl is None or (cand_kl is not None and cand_kl <= max_kl))
+                and l2_reg_ok
             )
             if result.get("candidate_strategy") == "selective":
                 chosen = [c for c in result.get("candidates", []) if c["selected"]]
